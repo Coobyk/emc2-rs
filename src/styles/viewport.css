@@ -1,0 +1,89 @@
+/* The window frame, the translucent sidebar and the floating working
+   viewport. The sidebar is a lighter tint over the frame mat; the toolbar and
+   the strips around the viewport are one continuous mat, so the viewport reads
+   as a document floating in the window rather than a pane pinned to its edges.
+   The viewport clips its panes, so nothing here needs a blur or per-pane
+   clipping. */
+:root {
+  --radius-pane: 12px;
+  --frame-gap: 8px;
+  --viewport-edge: var(--line);
+  --viewport-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+:root[data-scheme="dark"] {
+  --frame: color-mix(in srgb, var(--bg) 88%, black);
+}
+:root[data-scheme="light"] {
+  --frame: color-mix(in srgb, var(--surface) 52%, var(--bg));
+  --viewport-edge: var(--line-2);
+  --viewport-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.app-viewport {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+@media (width >= 760px) {
+  /* The mat: one continuous surface behind the toolbar and around the
+     viewport. The sidebar floats its tint over it. */
+  :root:not([data-glass]) .app { background: var(--frame); }
+  :root:not([data-glass]) :is(.app-main, .app-toolbar) { background: transparent; }
+  .sidebar { border-right: 0; }
+  .app-toolbar { border-bottom: 0; }
+  /* The sidebar, header and mat are one continuous surface in opaque and
+     material windows alike; the viewport is the only distinct surface. */
+  :root:not([data-glass]) .app .sidebar { background: transparent; }
+  .app-viewport {
+    position: relative;
+    margin: var(--frame-gap);
+    overflow: hidden;
+    border: 1px solid var(--viewport-edge);
+    border-radius: var(--radius-pane);
+    background: var(--rebuild-canvas);
+    box-shadow: var(--viewport-shadow);
+    transition: margin 450ms var(--spring), border-radius 450ms var(--spring);
+  }
+  /* The user's choice: the viewport may sit flush against the right and
+     bottom window edges, keeping its separation from the header and sidebar. */
+  .app.frame-flush .app-viewport {
+    margin-right: 0;
+    margin-bottom: 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-radius: var(--radius-pane) 0 0 0;
+    box-shadow: none;
+  }
+
+  /* Under an OS material the chrome — sidebar, header and the mat around the
+     viewport — is one continuous transparent surface. The viewport stays a
+     solid surface, so mail never composits over the desktop. */
+  :root[data-glass] .app-viewport {
+    background: var(--rebuild-canvas);
+    box-shadow: none;
+  }
+}
+/* The docked composer rests on the viewport's bottom edge, not the window's. */
+@media (min-width: 761px) {
+  :root .app .dialog-backdrop:has(> .compose-dialog) {
+    right: calc(16px + var(--frame-gap));
+    bottom: calc(var(--frame-gap) + 1px);
+  }
+  :root .app.frame-flush .dialog-backdrop:has(> .compose-dialog) {
+    right: 16px;
+    bottom: 1px;
+  }
+  :root .app .dialog-backdrop:has(.compose-expanded) {
+    inset: 0;
+    display: grid;
+    place-content: center;
+  }
+}
+@media (width >= 760px) and (prefers-reduced-transparency: reduce) {
+  :root[data-glass] .app { background: var(--frame); }
+  :root[data-glass] .app-viewport { background: var(--rebuild-canvas); box-shadow: var(--viewport-shadow); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-viewport { transition: none; }
+}

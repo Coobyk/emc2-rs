@@ -43,14 +43,17 @@
    inheriting the global :disabled opacity. */
 .sidebar-group > button:disabled:not(.active) { opacity: 1; color: var(--disabled-ink, var(--text-4)); }
 .sidebar-group > button:disabled:not(.active) > :is(svg, .drafts-mark, .sidebar-count) { color: inherit; }
-/* Selection is the accent-soft fill with its own ink, never an outline. */
-.sidebar-group:not(.sidebar-accounts) > button.active { color: var(--accent-soft-ink); font-weight: 600; }
+/* Selection is a raised pill of the working surface with a hairline edge,
+   never an outline; ink and icons stay neutral, the accent keeps to Compose
+   and the count pills. */
+.sidebar-group:not(.sidebar-accounts) > button.active { color: var(--text); font-weight: 600; }
 /* The drafts mark paints with currentColor, so it takes the icons' muted ink. */
 .sidebar-group > button > .drafts-mark { color: var(--text-3); }
-.sidebar-group:not(.sidebar-accounts) > button.active > :is(svg, .drafts-mark) { color: var(--accent-soft-ink); }
-.sidebar-group button.active .sidebar-count { color: var(--accent-soft-ink); }
-.sidebar-group .sliding-wash { background: var(--accent-soft); box-shadow: none; }
-.sidebar-count { min-width: 18px; padding: 1px 0; text-align: right; }
+.sidebar-group:not(.sidebar-accounts) > button.active > :is(svg, .drafts-mark) { color: var(--text); }
+.sidebar-group .sliding-wash {
+  background: var(--rebuild-canvas);
+  box-shadow: inset 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.06);
+}
 /* The account scope's 2px accent tick is a rounded bar inset from the row's
    top and bottom, so it reads as a marker rather than a border. */
 .sidebar-accounts button.active { box-shadow: none; }
@@ -462,6 +465,18 @@ section.work-calendar[data-layout="month"] > .calendar-day-title { margin: 10px 
 /* A zero badge recedes to the quietest ink; a real count keeps ink. */
 :is(.sidebar-count, .tab-count)[data-zero] { color: var(--text-4); }
 .inbox-tabs button:not(.active) .tab-count:not([data-zero]) { color: var(--text-3); }
+/* Pill counts sit after the shared tabular-numeral rule so the accent-soft
+   treatment is not overridden. */
+.sidebar-count {
+  min-width: 18px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-soft-ink);
+  font-size: calc(11px * var(--text-scale, 1));
+  font-weight: 600;
+  text-align: center;
+}
 .row time {
   font-family: inherit;
   font-size: calc(12px * var(--text-scale, 1));
@@ -560,9 +575,9 @@ section.work-calendar[data-layout="month"] > .calendar-day-title { margin: 10px 
   :root[data-glass] .app :is(.dialog.compose-dialog, .compose-dialog .compose-footer) { background: var(--surface); }
   /* The window floats over the mail, so Glass no longer clips or hides the
      panes behind it; an inline reply lives inside the reader. */
-  :root[data-glass] .app:has(.compose-dialog) .app-main > :is(.mail-view, .work-pane, .settings-pane, .search-help) { clip-path: none; visibility: visible; }
+  :root[data-glass] .app:has(.compose-dialog) .app-viewport > :is(.mail-view, .work-pane, .settings-pane, .search-help) { clip-path: none; visibility: visible; }
   :root[data-glass] .app:has(.compose-dialog) .draft-list { visibility: visible; }
-  .app:has(.compose-with-context) .app-main > :is(.mail-view, .work-pane, .settings-pane, .search-help),
+  .app:has(.compose-with-context) .app-viewport > :is(.mail-view, .work-pane, .settings-pane, .search-help),
   .app:has(.compose-with-context) .draft-list { visibility: visible; }
   .compose-dialog > .compose-reply-layout { display: flex; flex-direction: column; }
   /* Notices raised while composing sit at the bottom left, as Gmail's do,
