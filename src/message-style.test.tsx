@@ -28,6 +28,15 @@ test("opaque sticky date captions cover the rows scrolling beneath them", () => 
   } finally { dom.window.close(); }
 });
 
+test("the interface bundles Inter before platform fallbacks", () => {
+  const entry = readFileSync(new URL("./main.tsx", import.meta.url), "utf8");
+  assert.match(entry, /@fontsource-variable\/inter/);
+  assert.match(entry, /@fontsource-variable\/inter\/wght-italic\.css/);
+  assert.match(stylesheet(), /--font-ui:\s*"Inter Variable",\s*Inter,/);
+  const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { dependencies: Record<string, string> };
+  assert.equal(packageJson.dependencies["@fontsource-variable/inter"], "5.3.0");
+});
+
 test("the list width re-evaluates the text scale where the preference lives", () => {
   // --text-scale is written inline on .app, so --list-width must be declared
   // there; the :root expression would always resolve with the fallback.
@@ -57,17 +66,17 @@ test("rendered mail rows keep their gutter across checkbox states after the comp
         const checkbox = dom.window.document.querySelector(".mail-select");
         assert.ok(row, context);
         assert.equal(checkbox?.getAttribute("aria-checked"), state === "absent" ? undefined : String(state === "checked"), context);
-        // Rows start one inset from the pane edge whether or not a checkbox
-        // exists; the checkbox sits at the far right of the row, as the
-        // owner asked, so the sender avatar and text never move.
-        assert.equal(dom.window.getComputedStyle(row).paddingLeft, "var(--row-gutter, 16px)", context);
+        // Rows without selection use the plain inset. When selection is
+        // available, content moves behind a persistent left rail whose
+        // checkbox aligns with Select all.
+        assert.equal(dom.window.getComputedStyle(row).paddingLeft, state === "absent" ? "var(--row-gutter, 16px)" : "calc(var(--row-gutter, 16px) + var(--row-select-room))", context);
         assert.equal(dom.window.getComputedStyle(dom.window.document.querySelector(".list")!)
           .getPropertyValue("--row-gutter"), "var(--row-inset)", context);
         if (checkbox) {
           const style = dom.window.getComputedStyle(checkbox);
           assert.equal(style.position, "absolute", context);
-          assert.equal(style.left, "auto", context);
-          assert.equal(style.right, "12px", context);
+          assert.equal(style.left, "calc(var(--row-inset, var(--select-gutter)) + 7px * var(--text-scale, 1))", context);
+          assert.equal(style.right, "auto", context);
           assert.equal(style.top, "50%", context);
           assert.equal(style.transform, "translateY(-50%)", context);
         }
@@ -131,7 +140,7 @@ test("unread dots badge the avatar corner in every layout and the account dot st
   } finally { dom.window.close(); }
 });
 
-test("Inbox categories show the active name full width and every name on one row beside the reader", () => {
+test("Inbox categories keep every readable name on one row while the bar has room", () => {
   const dom = new JSDOM("<!doctype html>");
   try {
     dom.window.document.head.insertAdjacentHTML("beforeend", `<style>${stylesheet()}</style>`);
@@ -154,15 +163,7 @@ test("Inbox categories show the active name full width and every name on one row
         const style = dom.window.getComputedStyle(label);
         const selected = button.getAttribute("aria-current") === "page";
         assert.equal(button.title, label.textContent);
-        if (reading === "split") {
-          assert.equal(style.position, "static", `split: ${button.title} keeps its name on the row`);
-        } else {
-          assert.equal(style.position === "absolute", !selected, `full: ${button.title}`);
-          if (!selected) {
-            assert.equal(style.clipPath, "inset(50%)");
-            assert.notEqual(style.display, "none", "the category name remains accessible");
-          }
-        }
+        assert.equal(style.position, "static", `${reading}: ${button.title} keeps its name on the row`);
         assert.ok(button.querySelector("svg"));
         assert.notEqual(dom.window.getComputedStyle(button.querySelector(".tab-count")!).display, "none");
       }
@@ -175,9 +176,9 @@ test("the split category strip never wraps or caps to the list column, and falls
   assert.doesNotMatch(css, /\.inbox-tabs[^{]*\{[^}]*repeat\(3/, "the three-column grid is gone");
   assert.doesNotMatch(css, /max-width:\s*calc\(var\(--list-width\)/, "the list-column cap is gone");
   assert.doesNotMatch(css, /\.mail-view:has\(\.workspace\.split\)\s+\.mail-category-bar\s+\.rail-select/, "no select-all midline offset remains");
-  assert.match(css, /\.mail-view:has\(\.workspace\.split\)\s+\.inbox-tabs\s*\{[^}]*flex-wrap:\s*nowrap/, "the strip stays on one row");
+  assert.match(css, /\.mail-view\s+\.inbox-tabs\s*\{[^}]*flex-wrap:\s*nowrap/, "the strip stays on one row");
   assert.match(css, /\.mail-category-bar\s*\{[^}]*container-type:\s*inline-size[^}]*container-name:\s*category-bar/, "the bar is a named size container");
-  assert.match(css, /@container\s+category-bar\s*\(max-width:\s*60em\)\s*\{\s*\.mail-view:has\(\.workspace\.split\)\s+\.inbox-tabs\s+button:not\(\.active\)\s+\.tab-label\s*\{[^}]*clip-path:\s*inset\(50%\)/,
+  assert.match(css, /@container\s+category-bar\s*\(max-width:\s*60em\)\s*\{\s*\.mail-view\s+\.inbox-tabs\s+button:not\(\.active\)\s+\.tab-label\s*\{[^}]*clip-path:\s*inset\(50%\)/,
     "only inactive names hide when one row cannot fit");
 });
 
@@ -310,13 +311,28 @@ test("provider marks keep brand colors and Inbox tab buttons carry their categor
   }
 });
 
+test("the brand shape is scoped to composer and sidebar selection while Send later stays secondary", () => {
+  const css = stylesheet();
+  assert.match(css, /\.sidebar-primary > \.primary-button\.new-message:first-of-type\s*\{[^}]*border-radius:\s*var\(--radius-mark-sm\)/s);
+  assert.match(css, /\.sidebar-group \.sliding-wash\s*\{[^}]*border-radius:\s*var\(--radius-mark-sm\)/s);
+  assert.match(css, /\.sidebar-group \.sliding-wash\s*\{[^}]*background:\s*var\(--accent-soft\)/s);
+  assert.match(css, /\.app-search-toolbar \.search\s*\{[^}]*flex:\s*0 1 560px[^}]*max-width:\s*560px/s);
+  assert.match(css, /\.app-toolbar :is\(\.icon, \.commands-button\)\s*\{[^}]*flex-shrink:\s*0[^}]*width:\s*32px[^}]*height:\s*32px/s);
+  assert.match(css, /@container \(max-width: 900px\)\s*\{\s*\.app-search-toolbar \.search\s*\{\s*min-width:\s*120px/s);
+  assert.match(css, /\.compose-dialog \.compose-actions > \.compose-send\s*\{[^}]*border-radius:\s*var\(--radius-mark-sm\)/s);
+  assert.match(css, /\.compose-dialog \.compose-actions > \.compose-schedule\s*\{(?=[^}]*border:\s*1px solid var\(--line-2\))(?=[^}]*background:\s*transparent)/s);
+  assert.match(css, /width:\s*min\(720px, calc\(100vw - 40px\)\);\s*height:\s*min\(700px, calc\(100dvh - 96px\)\);/s);
+  assert.match(css, /\.compose-dialog \.compose-body-scope\s*\{[^}]*flex:\s*1 0 auto[^}]*min-height:\s*0/s);
+  assert.doesNotMatch(css, /\.sliding-hover/);
+});
+
 test("the working viewport is one clipped rounded surface inset from the window frame", () => {
   const entry = readFileSync(new URL("./style.css", import.meta.url), "utf8");
   assert.match(entry, /frontend-rebuild\.css";\s*@import "\.\/styles\/viewport\.css";\s*@import "\.\/styles\/responsive\.css"/,
     "viewport rules load after the rebuild layout and before the phone overrides");
   const css = readFileSync(new URL("./styles/viewport.css", import.meta.url), "utf8");
   const desktop = css.slice(css.indexOf("@media (width >= 760px)"));
-  assert.match(desktop, /\.app-viewport\s*\{[^}]*margin:\s*var\(--frame-gap\);[^}]*overflow:\s*hidden;[^}]*border-radius:\s*var\(--radius-pane\)/s,
+  assert.match(desktop, /\.app-viewport\s*\{[^}]*margin:\s*var\(--frame-gap\);[^}]*overflow:\s*hidden;[^}]*border-radius:\s*var\(--radius-window\)/s,
     "the viewport clips its panes inside a uniform gap that separates it from the header and sidebar");
   assert.match(desktop, /\.app\.frame-flush \.app-viewport\s*\{[^}]*margin-right:\s*0;[^}]*margin-bottom:\s*0;/s,
     "the flush choice drops only the right and bottom window-edge gaps");
@@ -326,4 +342,5 @@ test("the working viewport is one clipped rounded surface inset from the window 
     "the sidebar and toolbar share the frame without hairlines");
   assert.doesNotMatch(css, /backdrop-filter|mask|filter:/, "the frame adds no blur or mask");
   assert.ok(css.indexOf(".app-viewport {") < css.indexOf("@media (width >= 760px)"), "phone widths keep a flush column");
+  assert.match(css, /--radius-window:\s*8px/);
 });

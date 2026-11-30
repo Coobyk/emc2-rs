@@ -179,7 +179,7 @@ test("select-all over Sent mail offers only the actions Sent supports", async ()
     await ui.render(messages.slice(0, 3).map(mail => ({ ...mail, direction: "sent" as const })), "sent");
     await ui.key("local-0", "a", { ctrlKey: true });
     assert.match(ui.count()!, /^3 messages selected/);
-    assert.deepEqual([...document.querySelectorAll(".rail-tools button")].map(button => button.textContent), ["Pin", "Unpin", "Move to Trash"]);
+    assert.deepEqual([...document.querySelectorAll(".rail-tools button")].map(button => button.textContent), ["Pin", "Move to Trash"]);
     assert.equal(ui.button("Pin").disabled, false);
     assert.equal(ui.button("Move to Trash").disabled, false);
   } finally { await ui.close(); }
@@ -208,6 +208,18 @@ test("custom selection bindings and existing arrow shortcuts retain their owners
   } finally { await ui.close(); }
 });
 
+test("a newly relevant action cannot change the focused operation", async () => {
+  const ui = await mount();
+  try {
+    await ui.render(messages.slice(0, 2).map((mail, index) => ({ ...mail, unread: index === 0 })));
+    const checkbox = (index: number) => document.querySelectorAll<HTMLButtonElement>('.mail-row [role="checkbox"]')[index];
+    await act(async () => checkbox(0).click());
+    await act(async () => ui.button("Snooze").focus());
+    await act(async () => checkbox(1).click());
+    assert.equal(document.activeElement?.textContent, "Snooze", "inserting Mark as unread must not move focus onto Done");
+  } finally { await ui.close(); }
+});
+
 test("selection stays available during sync while bulk actions wait for it", async () => {
   const calls: unknown[] = [];
   const ui = await mount(async <T,>(...args: unknown[]) => { calls.push(args); return { results: [] } as T; }, async () => {}, undefined, true);
@@ -215,9 +227,9 @@ test("selection stays available during sync while bulk actions wait for it", asy
     assert.equal(ui.master().disabled, false);
     await act(async () => document.querySelector<HTMLButtonElement>('.mail-row [role="checkbox"]')!.click());
     assert.match(ui.count()!, /^1 messages selected/);
-    assert.equal(ui.button("Archive").disabled, true);
+    assert.equal(ui.button("Done").disabled, true);
     assert.ok(document.body.textContent!.includes("Waiting for sync…"));
-    await ui.click("Archive"); assert.equal(calls.length, 0);
+    await ui.click("Done"); assert.equal(calls.length, 0);
   } finally { await ui.close(); }
 });
 

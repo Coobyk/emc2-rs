@@ -14,6 +14,15 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+### Changed
+
+- Handled stays visible before first use and explains its empty state; workspace, contacts, assistant and settings empty states now share one clearer treatment.
+- Inter Variable is bundled as the interface typeface across macOS, Windows and Linux, with platform UI fonts as fallbacks.
+- Settings sections are grouped more clearly, include visible descriptions and can be filtered from the section rail.
+- Settings uses a larger floating window, ordinary interface controls use neutral symmetric corners while the brand mark shape stays scoped to Compose, Send and sidebar selection; the desktop composer is a larger floating panel resizable from every edge and corner. The inset working viewport now follows platform window-corner conventions with a restrained application-panel cap instead of one fixed radius.
+- The main toolbar centers a bounded search field with search and Commands shortcuts inside it, uses compact evenly spaced controls, and gives sidebar selection a quiet accent tint.
+- Mail browsing uses the full viewport until a message opens; empty mail states center in the pane, row selection aligns with Select all, selection actions stay in the existing summary rail, and Inbox category names remain readable whenever the rail has room.
+
 ### Fixed
 
 - The Workspace, Mail and Accounts section headings no longer sit on a raised bar; their scroll cover matches the window frame in opaque windows and stays transparent under macOS materials. ([#297](https://github.com/collection-of-things/emc2/pull/297))

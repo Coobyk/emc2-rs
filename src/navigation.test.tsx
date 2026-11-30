@@ -1036,7 +1036,7 @@ test("Unread reader navigation keeps the opened message as an ordering anchor", 
 test("sidebar destinations have distinct decorative navigation glyphs", async () => {
   const app = await mount(false, (state) => { state.messages[0].snoozedUntil = Date.now() + 86400000; });
   try {
-    const labels = ["Today", "Calendar", "Projects", "Agent review", "Contacts", "Inbox", "Snoozed", "Archive", "Sent", "All cached", "Drafts"];
+    const labels = ["Today", "Calendar", "Projects", "Agent review", "Contacts", "Inbox", "Snoozed", "Handled", "Archive", "Sent", "All cached", "Drafts"];
     const glyphs = labels.map((label) => {
       const button = app.button(label);
       assert.ok(button.closest("#sidebar"), `${label} belongs in the sidebar`);
@@ -1058,6 +1058,29 @@ test("sidebar destinations have distinct decorative navigation glyphs", async ()
       return svg.innerHTML;
     });
     assert.equal(new Set(glyphs).size, labels.length, "each sidebar destination has a distinct rendered glyph");
+  } finally { await app.close(); }
+});
+
+test("Handled stays visible with an explanatory empty state", async () => {
+  const app = await mount();
+  try {
+    const handled = app.button("Handled");
+    assert.ok(handled.closest("#sidebar"), "Handled remains visible before its first use");
+    await app.click(handled);
+    assert.equal(handled.getAttribute("aria-current"), "page");
+    const empty = app.container.querySelector(".empty")!;
+    assert.match(empty.textContent!, /No emails handled yet/);
+    assert.match(empty.textContent!, /leaves the Inbox only in Emc²/);
+    await app.click(app.account("first@example.com"));
+    const scoped = app.container.querySelector(".empty")!;
+    assert.match(scoped.textContent!, /No emails handled yet/);
+    assert.match(scoped.textContent!, /leaves the Inbox only in Emc²/);
+    await app.input(app.container.querySelector<HTMLInputElement>(".search input")!, "ALPHA");
+    await app.click(app.button("Handled"));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 145)); });
+    const searched = app.container.querySelector(".empty")!;
+    assert.match(searched.textContent!, /No matching mail/);
+    assert.match(searched.textContent!, /Search all cached mail/);
   } finally { await app.close(); }
 });
 
@@ -1236,9 +1259,17 @@ test("Settings keeps mail navigation, uses a section rail and shows one section 
     assert.equal(app.container.querySelectorAll(".settings-navigation button").length, 12);
     const rail = app.container.querySelector('.settings-navigation')!;
     assert.deepEqual([...rail.querySelectorAll('[role="group"]')].map(group => group.getAttribute('aria-label')),
-      ["Connections", "Mail", "Preferences", "Advanced"]);
+      ["Connections", "Mail", "Assistants", "Preferences", "System"]);
     assert.equal(new Set([...rail.querySelectorAll('button')].map(button => button.textContent)).size, 12,
       "each existing section remains reachable once");
+    assert.match(app.container.querySelector(".settings-section-heading")!.textContent!, /Choose how mail opens/);
+    const filter = rail.querySelector<HTMLInputElement>('.settings-filter input')!;
+    await app.input(filter, "appearance");
+    assert.deepEqual([...rail.querySelectorAll("button")].map(button => button.textContent), ["Appearance"]);
+    await app.input(filter, "nothing matches this");
+    assert.equal(rail.querySelector("button"), null);
+    assert.match(rail.textContent!, /No matching settings/);
+    await app.input(filter, "");
     assert.equal(app.container.querySelector(".settings-column select"), null);
     assert.ok(app.container.querySelector("[data-interaction-settings]"));
     await app.click(app.button("Appearance"));
@@ -1254,7 +1285,7 @@ test("Settings keeps mail navigation, uses a section rail and shows one section 
 test("side by side keeps the list beside the opened email; full width opens it in place", async () => {
   const split = await mount();
   try {
-    assert.ok(split.container.querySelector(".workspace.split .reader-pane"), "side by side reserves the reader before opening mail");
+    assert.equal(split.container.querySelector(".reader-pane"), null, "side by side gives the full width to the list before opening mail");
     const rowCheckbox = () => split.container.querySelector("[id='mail-a:2']")?.closest(".mail-row")?.querySelector<HTMLButtonElement>('.mail-select[role="checkbox"]');
     await split.click(rowCheckbox()!);
     assert.equal(rowCheckbox()?.getAttribute("aria-checked"), "true");
@@ -1275,7 +1306,7 @@ test("side by side keeps the list beside the opened email; full width opens it i
     assert.equal(split.container.querySelector(".reader-pane .mail-actions")?.getAttribute("aria-label"), "Opened email actions");
     await split.click(split.button("Close email"));
     assert.equal(split.title(), undefined);
-    assert.ok(split.container.querySelector(".workspace.split .reader-pane"), "closing keeps the saved side-by-side layout");
+    assert.equal(split.container.querySelector(".reader-pane"), null, "closing returns the list to the full width");
   } finally { await split.close(); }
   const full = await mount(false, (_state, storage) =>
     storage.setItem("emc2.appearance.v1", JSON.stringify({ reading: "full" })));
@@ -3589,7 +3620,7 @@ test("a slow bulk action keeps reading and navigation available across pane remo
   try {
     app.holdBatch();
     await app.click(app.button("Select all visible (up to 200)"));
-    await app.click(app.button("Mark as unread"));
+    await app.click(app.button("Mark as read"));
     assert.equal(app.batches(), 1);
     assert.ok(!app.button("Archive").closest("[inert]"), "sidebar navigation stays interactive");
     await app.open("a:1");
@@ -3602,7 +3633,7 @@ test("a slow bulk action keeps reading and navigation available across pane remo
     await app.click(app.button("Inbox"));
     assert.equal(app.button("Select all visible (up to 200)").disabled, false, "local selection remains available");
     await app.click(app.button("Select all visible (up to 200)"));
-    assert.equal(app.button("Mark as unread").disabled, true, "remounting cannot admit a second batch");
+    assert.equal(app.button("Mark as read").disabled, true, "remounting cannot admit a second batch");
     assert.match(app.container.textContent!, /Applying message actions/);
     await app.finishBatch();
     assert.equal(app.batches(), 1);
@@ -3616,7 +3647,7 @@ test("a bulk job does not block Drafts, composing and saving, Contacts, or Setti
   try {
     app.holdBatch();
     await app.click(app.button("Select all visible (up to 200)"));
-    await app.click(app.button("Mark as unread"));
+    await app.click(app.button("Mark as read"));
     assert.equal(app.button("Drafts").disabled, false, "bulk work must not disable Drafts");
     await app.click(app.button("Drafts"));
     assert.ok(app.container.querySelector('.draft-list'));
@@ -3653,7 +3684,7 @@ test("bulk mutation locks apply to their exact messages and leave unrelated mail
   try {
     app.holdBatch();
     await app.click(app.button("Select message 1"));
-    await app.click(app.button("Mark as unread"));
+    await app.click(app.button("Mark as read"));
     await app.open("a:1");
     assert.equal(app.container.querySelector<HTMLButtonElement>('.mail-actions [aria-label="Archive"]')?.disabled, true);
     assert.equal(app.container.querySelector<HTMLButtonElement>('.mail-actions [aria-label="Reply"]')?.disabled, false);

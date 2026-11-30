@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { act } from "react";
 import { JSDOM } from "jsdom";
-import { ComposePanel, type Compose } from "./compose/ComposePanel";
+import { ComposePanel, resizeComposerBox, type Compose } from "./compose/ComposePanel";
 
 test("composer discloses empty Cc, keeps recovered recipients visible and preserves recovery controls", async () => {
   const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost" });
@@ -83,6 +83,8 @@ test("reply retains original context and file drops reuse attachment validation 
   const drop=async(files:File[])=>{const event=new dom.window.Event("drop",{bubbles:true,cancelable:true});Object.defineProperty(event,"dataTransfer",{value:{files,types:["Files"]}});await act(async()=>{document.querySelector('form')!.dispatchEvent(event);await task;});assert.equal(event.defaultPrevented,true);};
   try{
     await render(); assert.match(document.querySelector('[aria-label="Original email"]')!.textContent!,/Please confirm the delivery date/);
+    assert.equal(document.querySelectorAll(".compose-resize-handle").length, 8, "the docked composer exposes eight resize edges and corners");
+    assert.equal(document.querySelector(".compose-resize-handle")?.tagName, "SPAN", "resize affordances are not hidden tab stops");
     assert.equal(document.querySelector('[aria-label="Original email"]')?.getAttribute('tabindex'), '0', 'original email supports keyboard scrolling');
     assert.match(document.querySelector('.compose-from-row [role="combobox"]')!.textContent!,/me@example.test/);
     draft.accountId="b";await render();
@@ -185,4 +187,20 @@ test("compose shares its action-row height across the app and cleans up the obse
     dom.window.close();
     for (const [key, descriptor] of previous) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
   }
+});
+
+test("composer resize geometry works from every edge and corner within viewport bounds", () => {
+  const start = { x: 500, y: 200, width: 640, height: 500 };
+  const viewport = { width: 1440, height: 900 };
+  assert.deepEqual(resizeComposerBox(start, "e", 100, 0, viewport), { x: 500, y: 200, width: 740, height: 500 });
+  assert.deepEqual(resizeComposerBox(start, "w", 100, 0, viewport), { x: 600, y: 200, width: 540, height: 500 });
+  assert.deepEqual(resizeComposerBox(start, "s", 0, 100, viewport), { x: 500, y: 200, width: 640, height: 600 });
+  assert.deepEqual(resizeComposerBox(start, "n", 0, 100, viewport), { x: 500, y: 300, width: 640, height: 400 });
+  assert.deepEqual(resizeComposerBox(start, "se", 100, 100, viewport), { x: 500, y: 200, width: 740, height: 600 });
+  assert.deepEqual(resizeComposerBox(start, "nw", 100, 100, viewport), { x: 600, y: 300, width: 540, height: 400 });
+  assert.equal(resizeComposerBox(start, "w", 1000, 0, viewport).width, 380, "west resizing stops at the minimum width");
+  const east = resizeComposerBox({ ...start, x: 600 }, "e", 500, 0, viewport);
+  assert.equal(east.x + east.width, viewport.width - 12, "east resizing stops inside the viewport");
+  const narrowed = resizeComposerBox({ x: 900, y: 200, width: 640, height: 500 }, "se", 0, 0, { width: 1000, height: 900 });
+  assert.equal(narrowed.x + narrowed.width <= 988, true, "a resized composer is clamped back into a narrower window");
 });

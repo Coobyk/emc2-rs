@@ -41,7 +41,7 @@
   top: 0;
   left: 0;
   right: 0;
-  border-radius: var(--radius-mark-sm);
+  border-radius: var(--radius-control);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   pointer-events: none;
 }
@@ -63,33 +63,6 @@
 }
 .sidebar-accounts button.active > svg {
   color: var(--accent);
-}
-/* The hover wash glides between items under the pointer and fades when it leaves. */
-.sliding-hover {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  border-radius: var(--radius-mark-sm);
-  background: var(--hover);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 180ms var(--ease-out);
-}
-.sliding-nav.horizontal :is(.sliding-hover, .sliding-wash) {
-  top: 7px;
-  bottom: 7px;
-  right: auto;
-}
-.sliding-hover.visible {
-  opacity: 1;
-}
-.sliding-hover.animate {
-  transition:
-    opacity 180ms var(--ease-out),
-    transform 320ms var(--spring),
-    width 320ms var(--spring),
-    height 320ms var(--spring);
 }
 /* Inbox categories in the manner of Apple Mail: quiet secondary text, the
    active category strong in primary text, and a 2px accent underline that
@@ -123,9 +96,6 @@
 }
 /* The selection marker is the underline itself: it sits on the header's
    bottom hairline and is exactly as wide as the tab's content. */
-.inbox-tabs .sliding-hover {
-  display: none;
-}
 .sliding-nav.horizontal.inbox-tabs .sliding-wash {
   top: auto;
   bottom: -1px;
@@ -143,17 +113,16 @@
 .workspace.split .list-pane {
   container-type: inline-size;
 }
-/* Beside the reader the categories stay on one 28px-before-text-scale row:
-   the strip keeps the rail's single-row height and may run past the list
-   column into the space above the reader. The bar lives in .mail-view, a
-   sibling of the split workspace. */
-.mail-view:has(.workspace.split) .inbox-tabs {
+/* Categories stay on one 28px-before-text-scale row: the strip keeps the
+   rail's single-row height and may run past the list column into the space
+   above the reader. The bar lives in .mail-view, a sibling of the workspace. */
+.mail-view .inbox-tabs {
   flex: 0 1 auto;
   flex-wrap: nowrap;
   min-width: 0;
   align-items: center;
 }
-.mail-view:has(.workspace.split) .inbox-tabs button {
+.mail-view .inbox-tabs button {
   height: calc(28px * var(--text-scale, 1));
   gap: 5px;
 }
@@ -161,22 +130,13 @@
 .inbox-tabs button .tab-count {
   flex-shrink: 0;
 }
-/* Every name stays readable while the one row fits. */
-.mail-view:has(.workspace.split) .inbox-tabs button .tab-label {
-  position: static;
-  width: auto;
-  height: auto;
-  overflow: visible;
-  clip-path: none;
-  white-space: nowrap;
-}
 /* When the six named tabs cannot fit the bar — a larger text scale or a
    narrow-but-still-split window — inactive categories return to icon and
    count; the name stays on the title and for assistive technology. The em
    threshold grows with the rail's text-scaled font size: 60em covers the
    six tabs with names, counts and 24px gaps at the default scale. */
 @container category-bar (max-width: 60em) {
-  .mail-view:has(.workspace.split) .inbox-tabs button:not(.active) .tab-label {
+  .mail-view .inbox-tabs button:not(.active) .tab-label {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -193,6 +153,15 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
+/* Every name stays readable while the one row fits. */
+.mail-view .inbox-tabs button .tab-label {
+  position: static;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  clip-path: none;
+  white-space: nowrap;
+}
 /* In a tight column the other categories keep only their icon. */
 @container (max-width: 400px) {
   .inbox-tabs button:not(.active) .tab-count {
@@ -206,7 +175,7 @@
   flex-shrink: 0;
   gap: 9px;
   padding: 0 10px;
-  border-radius: var(--radius-mark-sm);
+  border-radius: var(--radius-control);
   font-size: calc(13px * var(--text-scale, 1));
   color: var(--nav-ink);
   transition: background-color 140ms var(--ease-out);
@@ -230,14 +199,17 @@
   width: calc(15px * var(--text-scale, 1));
   height: calc(15px * var(--text-scale, 1));
 }
-/* Sliding lists draw a gliding hover wash instead of a per-row background. */
-.sidebar-group:not(.sliding-nav) button:hover:not(.active, :disabled) {
+/* Row hover is direct and short; only the selection marker slides. */
+.sidebar-group button {
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.sidebar-group button:hover:not(.active, :disabled) {
   background: var(--hover);
 }
 
 .sidebar-group button:focus-visible {
   outline-offset: -1px;
-  border-radius: var(--radius-mark-sm);
+  border-radius: var(--radius-control);
 }
 .sidebar-group {
   display: flex;
@@ -307,7 +279,7 @@
 .sidebar-footer { display: flex; flex-shrink: 0; align-items: center; gap: 8px; width: var(--sidebar); padding: 8px 12px; }
 .sidebar-footer .sync { min-width: 0; margin-left: auto; padding: 6px 4px; gap: 5px; white-space: nowrap; }
 .sidebar-footer .sync > span { display: inline-flex; align-items: center; gap: 5px; }
-.sidebar-settings { order: -1; width: 32px; height: 32px; flex-shrink: 0; justify-content: center; padding: 0; border-radius: var(--radius-mark-sm); }
+.sidebar-settings { order: -1; width: 32px; height: 32px; flex-shrink: 0; justify-content: center; padding: 0; border-radius: var(--radius-control); }
 .sidebar-settings svg { color: var(--text-3); }
 .sidebar-settings:hover { background: var(--hover); }
 .sidebar-settings[aria-current="page"] { background: var(--accent-soft); color: var(--accent-soft-ink); }
