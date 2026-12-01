@@ -1,0 +1,1587 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+pub const MAIL_HTML_LIMIT: usize = 256_000;
+pub const MAIL_NODE_LIMIT: usize = 4_000;
+pub const MAIL_DEPTH_LIMIT: usize = 96;
+pub const PLAIN_QUOTE_DEPTH_LIMIT: usize = 8;
+const QUOTE_WRAP_COLUMN: usize = 60;
+const QUOTE_ATTRIBUTION_LIMIT: usize = 400;
+const PREVIEW_LINE_BUDGET: usize = 2_000;
+const PREVIEW_SCAN_LINES: usize = 20_000;
+
+pub fn embedded_image_type(content_type: &str) -> bool {
+    matches!(
+        content_type.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
+    )
+}
+
+pub fn bounded_mail_html(value: Option<&str>) -> Option<&str> {
+    value.filter(|html| html.len() <= MAIL_HTML_LIMIT && !html.trim().is_empty())
+}
+
+/// Plain-text conversion leaves image sources as `[url]`; previews drop them.
+pub fn preview_text(text: &str) -> String {
+    let bounded: String = text.chars().take(8_192).collect();
+    let mut result = String::new();
+    let mut at = 0usize;
+    let bytes = bounded.as_bytes();
+    while at < bounded.len() {
+        let Some(open) = bounded[at..].find('[').map(|pos| at + pos) else {
+            result.push_str(&bounded[at..]);
+            break;
+        };
+        let prefix_end = bounded.len().min(open + 7);
+        let prefix = bounded[open + 1..prefix_end].to_lowercase();
+        let marker = if prefix.starts_with("https:") {
+            7
+        } else if prefix.starts_with("http:") {
+            6
+        } else if prefix.starts_with("cid:") {
+            5
+        } else {
+            0
+        };
+        if marker == 0 {
+            result.push_str(&bounded[at..open + 1]);
+            at = open + 1;
+            continue;
+        }
+        let mut close = open + marker;
+        while close < bounded.len() && bytes[close] != b']' && !bytes[close].is_ascii_whitespace() {
+            close += 1;
+        }
+        if close >= bounded.len() || bytes[close] == b']' {
+            result.push_str(&bounded[at..open]);
+            result.push(' ');
+            at = close + 1;
+        } else {
+            result.push_str(&bounded[at..open + 1]);
+            at = open + 1;
+        }
+    }
+    result.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PlainTextBlock {
+    #[serde(rename = "text")]
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attribution: Option<bool>,
+    },
+    #[serde(rename = "quote")]
+    Quote { blocks: Vec<PlainTextBlock> },
+}
+
+impl PlainTextBlock {
+    fn text(text: String) -> Self {
+        Self::Text {
+            text,
+            attribution: None,
+        }
+    }
+    fn attribution(text: String) -> Self {
+        Self::Text {
+            text,
+            attribution: Some(true),
+        }
+    }
+    fn quote(blocks: Vec<PlainTextBlock>) -> Self {
+        Self::Quote { blocks }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlainLine {
+    depth: usize,
+    effective: usize,
+    text: String,
+    blank: bool,
+}
+
+fn reflow(lines: &[String], depth: usize) -> String {
+    if depth == 0 {
+        return lines.join("\n");
+    }
+    static LIST_MARKER: OnceLock<Regex> = OnceLock::new();
+    let list_marker = LIST_MARKER.get_or_init(|| Regex::new(r"^(?:[-*•+]|\d{1,3}[.)])\s").unwrap());
+    let mut parts = vec![lines.first().cloned().unwrap_or_default()];
+    let mut joined_long = false;
+    for i in 1..lines.len() {
+        let previous = &lines[i - 1];
+        let next = &lines[i];
+        let join = !list_marker.is_match(next.trim_start())
+            && (previous.ends_with(' ')
+                || previous.trim_end().chars().count() >= QUOTE_WRAP_COLUMN
+                || (joined_long
+                    && previous.trim_end().chars().count() < QUOTE_WRAP_COLUMN
+                    && next.chars().count() >= QUOTE_WRAP_COLUMN));
+        if join {
+            let last = parts.last_mut().expect("one part always exists");
+            *last = last.trim_end().to_string();
+            parts.push(format!(" {}", next.trim_start()));
+        } else {
+            parts.push(format!("\n{next}"));
+        }
+        joined_long = join && previous.trim_end().chars().count() >= QUOTE_WRAP_COLUMN;
+    }
+    parts.join("")
+}
+
+fn build_plain_blocks(
+    lines: &[PlainLine],
+    next_non_blank: &[isize],
+    start: usize,
+    end: usize,
+    depth: usize,
+) -> Vec<PlainTextBlock> {
+    let mut blocks = Vec::new();
+    let mut paragraph: Vec<String> = Vec::new();
+    fn flush(blocks: &mut Vec<PlainTextBlock>, paragraph: &mut Vec<String>, depth: usize) {
+        if !paragraph.is_empty() {
+            blocks.push(PlainTextBlock::text(reflow(paragraph, depth)));
+            paragraph.clear();
+        }
+    }
+    let next_content = |index: usize| -> Option<&PlainLine> {
+        if index < lines.len() {
+            let found = next_non_blank[index];
+            if found >= 0 && (found as usize) < end {
+                return lines.get(found as usize);
+            }
+        }
+        None
+    };
+    let mut i = start;
+    while i < end {
+        let line = &lines[i];
+        if line.effective > depth {
+            flush(&mut blocks, &mut paragraph, depth);
+            let mut stop = i;
+            while stop < end && lines[stop].effective > depth {
+                stop += 1
+            }
+            let inner = build_plain_blocks(lines, next_non_blank, i, stop, depth + 1);
+            if !inner.is_empty() {
+                blocks.push(PlainTextBlock::quote(inner));
+            }
+            i = stop;
+            continue;
+        }
+        if line.blank {
+            flush(&mut blocks, &mut paragraph, depth);
+            i += 1;
+            continue;
+        }
+        let trimmed = line.text.trim();
+        let following = next_content(i + 1);
+        static WROTE: OnceLock<Regex> = OnceLock::new();
+        let wrote = WROTE.get_or_init(|| Regex::new(r"(?i)\bwrote:$").unwrap());
+        if trimmed.chars().count() <= QUOTE_ATTRIBUTION_LIMIT
+            && wrote.is_match(trimmed)
+            && following.is_some_and(|line| line.effective > depth)
+        {
+            let lead = paragraph.last().cloned();
+            let attribution = if !trimmed.starts_with("On ")
+                && lead
+                    .as_deref()
+                    .is_some_and(|lead| lead.trim().starts_with("On "))
+            {
+                let lead = lead.unwrap_or_default();
+                let lead_trim = lead.trim();
+                format!(
+                    "{}{}{}",
+                    lead_trim,
+                    if lead_trim.ends_with('<') { "" } else { " " },
+                    trimmed
+                )
+            } else {
+                trimmed.to_string()
+            };
+            if attribution != trimmed {
+                paragraph.pop();
+            }
+            flush(&mut blocks, &mut paragraph, depth);
+            blocks.push(PlainTextBlock::attribution(attribution));
+            i += 1;
+            continue;
+        }
+        paragraph.push(line.text.clone());
+        i += 1;
+    }
+    flush(&mut blocks, &mut paragraph, depth);
+    blocks
+}
+
+/// Split a plain-text body into reply text and nested `>` quotes in one pass.
+pub fn parse_plain_text_quotes(text: &str) -> (Vec<PlainTextBlock>, Vec<PlainTextBlock>) {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<PlainLine> = normalized
+        .split('\n')
+        .map(|raw| {
+            let bytes = raw.as_bytes();
+            let mut depth = 0usize;
+            let mut at = 0usize;
+            loop {
+                let mut scan = at;
+                while scan < bytes.len() && (bytes[scan] == b' ' || bytes[scan] == b'\t') {
+                    scan += 1
+                }
+                if scan < bytes.len() && bytes[scan] == b'>' {
+                    depth += 1;
+                    at = scan + 1;
+                } else {
+                    break;
+                }
+            }
+            let mut content = &raw[at..];
+            if at > 0 && content.starts_with(' ') {
+                content = &content[1..]
+            }
+            PlainLine {
+                depth: depth.min(PLAIN_QUOTE_DEPTH_LIMIT),
+                effective: 0,
+                text: content.to_string(),
+                blank: content.trim().is_empty(),
+            }
+        })
+        .collect();
+
+    let mut previous_depth = vec![None::<usize>; lines.len()];
+    let mut next_non_blank = vec![-1isize; lines.len()];
+    let mut seen = None;
+    for (index, line) in lines.iter().enumerate() {
+        previous_depth[index] = seen;
+        if !line.blank {
+            seen = Some(line.depth)
+        }
+    }
+    let mut next = -1isize;
+    for index in (0..lines.len()).rev() {
+        if !lines[index].blank {
+            next = index as isize
+        }
+        next_non_blank[index] = next;
+    }
+    for index in 0..lines.len() {
+        if !lines[index].blank {
+            lines[index].effective = lines[index].depth;
+            continue;
+        }
+        let previous = previous_depth[index];
+        let following = if next_non_blank[index] >= 0 {
+            Some(lines[next_non_blank[index] as usize].depth)
+        } else {
+            None
+        };
+        lines[index].effective = lines[index].depth.max(
+            previous
+                .unwrap_or(lines[index].depth)
+                .min(following.unwrap_or(lines[index].depth)),
+        );
+    }
+
+    let mut blocks = build_plain_blocks(&lines, &next_non_blank, 0, lines.len(), 0);
+    let mut history = Vec::new();
+    if matches!(blocks.last(), Some(PlainTextBlock::Quote { .. })) {
+        if let Some(last) = blocks.pop() {
+            history.insert(0, last)
+        }
+        if matches!(
+            blocks.last(),
+            Some(PlainTextBlock::Text {
+                attribution: Some(true),
+                ..
+            })
+        ) && let Some(attribution) = blocks.pop()
+        {
+            history.insert(0, attribution)
+        }
+        if blocks.is_empty() {
+            blocks.append(&mut history);
+        }
+    }
+    (blocks, history)
+}
+
+fn valediction_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(?:cheers|thanks|thank you|many thanks|best|best regards|kind regards|warm regards|regards|all the best|sincerely|take care)[,.!]*$").unwrap())
+}
+
+/// Display-time preview: reply text without signatures or trailing quoted history.
+pub fn reply_preview(body: &str, preview: &str) -> String {
+    if !body.trim().is_empty() {
+        fn line_at(body: &str, pos: usize) -> (String, isize) {
+            let nl = body[pos..].find('\n').map(|at| pos + at);
+            let end = nl.unwrap_or(body.len());
+            let raw = body[pos..end].trim_end_matches('\r').to_string();
+            (raw, nl.map_or(-1, |at| at as isize + 1))
+        }
+        fn next_is_quoted(body: &str, from: isize, spent: usize) -> bool {
+            let mut pos = from;
+            let mut look = spent;
+            while look < PREVIEW_SCAN_LINES && pos >= 0 && (pos as usize) < body.len() {
+                let (raw, next) = line_at(body, pos as usize);
+                pos = next;
+                look += 1;
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                return raw.trim_start_matches([' ', '\t']).starts_with('>');
+            }
+            false
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut collected = 0usize;
+        let mut pos = 0isize;
+        let mut adjacent = false;
+        let mut scanned = 0usize;
+        while pos >= 0
+            && (pos as usize) < body.len()
+            && scanned < PREVIEW_SCAN_LINES
+            && collected <= PREVIEW_LINE_BUDGET
+        {
+            let (raw, next) = line_at(body, pos as usize);
+            pos = next;
+            scanned += 1;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || raw.trim_start_matches([' ', '\t']).starts_with('>') {
+                adjacent = false;
+                continue;
+            }
+            static WROTE: OnceLock<Regex> = OnceLock::new();
+            let wrote = WROTE.get_or_init(|| Regex::new(r"(?i)\bwrote:$").unwrap());
+            if trimmed.chars().count() <= QUOTE_ATTRIBUTION_LIMIT
+                && wrote.is_match(trimmed)
+                && next_is_quoted(body, pos, scanned + 1)
+            {
+                if adjacent
+                    && !trimmed.starts_with("On ")
+                    && lines
+                        .last()
+                        .is_some_and(|line| line.trim().starts_with("On "))
+                {
+                    lines.pop();
+                }
+                adjacent = false;
+                continue;
+            }
+            collected += raw.chars().count();
+            lines.push(raw);
+            adjacent = true;
+        }
+        let mut kept = Vec::new();
+        for line in lines {
+            if line == "--" || line == "-- " || line.starts_with("Sent from my ") {
+                break;
+            }
+            kept.push(line);
+        }
+        for i in 0..kept.len() {
+            if !valediction_re().is_match(kept[i].trim()) {
+                continue;
+            }
+            let rest: Vec<&String> = kept
+                .iter()
+                .skip(i + 1)
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            if rest.len() <= 4
+                && rest
+                    .iter()
+                    .all(|line| line.chars().count() <= QUOTE_WRAP_COLUMN)
+                && rest
+                    .iter()
+                    .all(|line| !line.trim().ends_with(['.', '?', '!', ':']))
+                && kept[..i].iter().any(|line| !line.trim().is_empty())
+            {
+                kept.truncate(i);
+                break;
+            }
+        }
+        let result: String = preview_text(&kept.join("\n")).chars().take(220).collect();
+        if !result.trim().is_empty() {
+            return result;
+        }
+    }
+    let mut flat = preview_text(preview);
+    let mut cut: Option<usize> = None;
+    let mut scan = 0usize;
+    while let Some(on) = flat
+        .get(scan..)
+        .and_then(|tail| tail.find("On "))
+        .map(|at| scan + at)
+    {
+        if let Some(wrote) = flat
+            .get(on + 3..)
+            .and_then(|tail| tail.find("wrote:"))
+            .map(|at| on + 3 + at)
+            && wrote >= on + 3
+            && wrote - on <= 300
+        {
+            cut = Some(on);
+            break;
+        }
+        scan = on + 3;
+    }
+    for marker in [" > ", " -- "] {
+        if let Some(at) = flat.find(marker)
+            && cut.is_none_or(|cut| at < cut)
+        {
+            cut = Some(if marker == " -- " { at + 1 } else { at });
+        }
+    }
+    if let Some(cut) = cut {
+        flat.truncate(cut)
+    }
+    static VALEDICTION_TAIL: OnceLock<Regex> = OnceLock::new();
+    let valediction = VALEDICTION_TAIL.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:best regards,|kind regards,|cheers,|thanks,|best,|regards,)([\s\S]{0,60})$",
+        )
+        .unwrap()
+    });
+    if let Some(found) = valediction.captures(&flat) {
+        let tail = found.get(1).map(|m| m.as_str()).unwrap_or("");
+        let whole = found.get(0).expect("capture zero exists");
+        if !tail.trim_end().ends_with(['.', '?', '!', ':'])
+            && !flat[..whole.start()].trim().is_empty()
+        {
+            flat.truncate(whole.start());
+        }
+    }
+    let result = flat.trim().to_string();
+    if result.is_empty() {
+        preview_text(preview)
+    } else {
+        result
+    }
+}
+
+/// Collapse sender padding made from invisible characters, while preserving
+/// single shaping characters and emoji joiner sequences.
+pub fn collapse_invisible_padding(text: &str) -> String {
+    static PADDING: OnceLock<Regex> = OnceLock::new();
+    let padding = PADDING.get_or_init(|| Regex::new("(?:[\u{034F}\u{200B}\u{200C}\u{2060}\u{FEFF}\u{00AD}]+[\\s\u{00A0}\u{2002}-\u{200A}\u{202F}]*){3,}").unwrap());
+    padding.replace_all(text, " ").into_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MailContentNode {
+    Text(String),
+    Element {
+        tag: String,
+        attributes: BTreeMap<String, String>,
+        children: Vec<MailContentNode>,
+    },
+}
+
+fn allowed_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div"
+            | "span"
+            | "p"
+            | "br"
+            | "hr"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "strong"
+            | "b"
+            | "em"
+            | "i"
+            | "u"
+            | "s"
+            | "del"
+            | "center"
+            | "blockquote"
+            | "pre"
+            | "code"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "caption"
+            | "colgroup"
+            | "col"
+            | "a"
+            | "img"
+            | "font"
+    )
+}
+
+fn dropped_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "head"
+            | "script"
+            | "style"
+            | "title"
+            | "iframe"
+            | "frame"
+            | "frameset"
+            | "object"
+            | "embed"
+            | "svg"
+            | "math"
+            | "form"
+            | "input"
+            | "button"
+            | "select"
+            | "option"
+            | "textarea"
+            | "template"
+            | "noscript"
+            | "audio"
+            | "video"
+            | "source"
+            | "link"
+            | "meta"
+            | "base"
+    )
+}
+
+fn allowed_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "style"
+            | "href"
+            | "src"
+            | "alt"
+            | "width"
+            | "height"
+            | "align"
+            | "valign"
+            | "bgcolor"
+            | "color"
+            | "size"
+            | "colspan"
+            | "rowspan"
+            | "cellpadding"
+            | "cellspacing"
+            | "border"
+            | "start"
+    )
+}
+
+fn void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "basefont"
+            | "br"
+            | "col"
+            | "command"
+            | "embed"
+            | "frame"
+            | "hr"
+            | "img"
+            | "input"
+            | "isindex"
+            | "keygen"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(value).map(|ch| ch.to_string());
+    }
+    if let Some(decimal) = entity.strip_prefix('#') {
+        let value = decimal.parse::<u32>().ok()?;
+        return char::from_u32(value).map(|ch| ch.to_string());
+    }
+    Some(
+        match entity {
+            "amp" => "&",
+            "lt" => "<",
+            "gt" => ">",
+            "quot" => "\"",
+            "apos" => "'",
+            "nbsp" => "\u{00a0}",
+            "copy" => "©",
+            "reg" => "®",
+            "trade" => "™",
+            "hellip" => "…",
+            "mdash" => "—",
+            "ndash" => "–",
+            "lsquo" => "‘",
+            "rsquo" => "’",
+            "ldquo" => "“",
+            "rdquo" => "”",
+            "times" => "×",
+            "divide" => "÷",
+            "plusmn" => "±",
+            "euro" => "€",
+            "pound" => "£",
+            "yen" => "¥",
+            "cent" => "¢",
+            "sect" => "§",
+            "para" => "¶",
+            "middot" => "·",
+            "bull" => "•",
+            "dagger" => "†",
+            "Dagger" => "‡",
+            "permil" => "‰",
+            "prime" => "′",
+            "Prime" => "″",
+            "larr" => "←",
+            "uarr" => "↑",
+            "rarr" => "→",
+            "darr" => "↓",
+            "harr" => "↔",
+            "minus" => "−",
+            "lowast" => "∗",
+            "radic" => "√",
+            "infin" => "∞",
+            "cap" => "∩",
+            "cup" => "∪",
+            "ne" => "≠",
+            "equiv" => "≡",
+            "le" => "≤",
+            "ge" => "≥",
+            "sum" => "∑",
+            "prod" => "∏",
+            "sub" => "⊂",
+            "sup" => "⊃",
+            "part" => "∂",
+            "int" => "∫",
+            "there4" => "∴",
+            "perp" => "⊥",
+            "dot" => "․",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
+pub fn decode_html_entities(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut at = 0usize;
+    while let Some(pos) = text[at..].find('&').map(|found| at + found) {
+        output.push_str(&text[at..pos]);
+        let tail = &text[pos + 1..];
+        let mut end = None;
+        for (offset, ch) in tail.char_indices().take(34) {
+            if ch == ';' {
+                end = Some(offset);
+                break;
+            }
+            if ch.is_whitespace() || ch == '&' || ch == '<' {
+                break;
+            }
+        }
+        if let Some(end) = end {
+            let entity = &tail[..end];
+            if let Some(decoded) = decode_entity(entity) {
+                output.push_str(&decoded);
+                at = pos + 1 + end + 1;
+                continue;
+            }
+        }
+        output.push('&');
+        at = pos + 1;
+    }
+    output.push_str(text.get(at..).unwrap_or(""));
+    output
+}
+
+#[derive(Debug)]
+enum ChildRef {
+    Text(String),
+    Element(usize),
+}
+
+#[derive(Debug)]
+struct ElementBuilder {
+    source_tag: String,
+    tag: String,
+    attributes: BTreeMap<String, String>,
+    children: Vec<ChildRef>,
+    dropped: bool,
+}
+
+fn push_text(children: &mut Vec<ChildRef>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(ChildRef::Text(last)) = children.last_mut() {
+        last.push_str(text);
+    } else {
+        children.push(ChildRef::Text(text.to_string()));
+    }
+}
+
+fn open_implies_close(open: &str, current: &str) -> bool {
+    let form = matches!(
+        current,
+        "input" | "option" | "optgroup" | "select" | "button" | "datalist" | "textarea"
+    );
+    let paragraph = current == "p";
+    let heading_or_paragraph = matches!(current, "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p");
+    match open {
+        "tr" => matches!(current, "tr" | "th" | "td"),
+        "th" => current == "th",
+        "td" => matches!(current, "thead" | "th" | "td"),
+        "body" => matches!(current, "head" | "link" | "script"),
+        "a" => current == "a",
+        "li" => current == "li",
+        "p" => paragraph,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading_or_paragraph,
+        "select" | "input" | "output" | "button" | "datalist" | "textarea" => form,
+        "option" => current == "option",
+        "optgroup" => matches!(current, "optgroup" | "option"),
+        "dd" | "dt" => matches!(current, "dd" | "dt"),
+        "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset"
+        | "figcaption" | "figure" | "footer" | "form" | "header" | "hr" | "main" | "nav" | "ol"
+        | "pre" | "section" | "table" | "ul" => paragraph,
+        "rt" | "rp" => matches!(current, "rt" | "rp"),
+        "tbody" | "tfoot" => matches!(current, "thead" | "tbody"),
+        _ => false,
+    }
+}
+
+fn find_special_close(html: &str, tag: &str) -> Option<usize> {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("</{tag}");
+    let mut at = 0usize;
+    while let Some(found) = lower[at..].find(&needle).map(|pos| at + pos) {
+        let after = found + needle.len();
+        if after >= lower.len()
+            || lower.as_bytes()[after].is_ascii_whitespace()
+            || matches!(lower.as_bytes()[after], b'/' | b'>')
+        {
+            return Some(found);
+        }
+        at = found + 1;
+    }
+    None
+}
+
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote = None::<u8>;
+    let mut at = start;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if let Some(active) = quote {
+            if byte == active {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn parse_tag(input: &str) -> Option<(String, BTreeMap<String, String>, bool)> {
+    let bytes = input.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    if at >= bytes.len() || !bytes[at].is_ascii_alphabetic() {
+        return None;
+    }
+    let start = at;
+    while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'/' {
+        at += 1;
+    }
+    let tag = input[start..at].to_ascii_lowercase();
+    let mut attributes = BTreeMap::new();
+    let mut self_closing = false;
+
+    while at < bytes.len() {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= bytes.len() {
+            break;
+        }
+        if bytes[at] == b'/' {
+            at += 1;
+            let slash_at = at;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if at >= bytes.len() {
+                self_closing = true;
+                break;
+            }
+            // In HTML a slash followed by more input is ignored as syntax and
+            // attribute parsing resumes at the next attribute name.
+            at = slash_at;
+            continue;
+        }
+
+        let name_start = at;
+        while at < bytes.len()
+            && bytes[at] != b'='
+            && bytes[at] != b'/'
+            && !bytes[at].is_ascii_whitespace()
+        {
+            at += 1;
+        }
+        if name_start == at {
+            at += 1;
+            continue;
+        }
+        let name = input[name_start..at].to_ascii_lowercase();
+        let mut value = String::new();
+        let mut scan = at;
+        while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+            scan += 1;
+        }
+        if scan < bytes.len() && bytes[scan] == b'=' {
+            scan += 1;
+            while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+                scan += 1;
+            }
+            if scan < bytes.len() && (bytes[scan] == b'"' || bytes[scan] == b'\'') {
+                let quote = bytes[scan];
+                scan += 1;
+                let value_start = scan;
+                while scan < bytes.len() && bytes[scan] != quote {
+                    scan += 1;
+                }
+                value = input[value_start..scan].to_string();
+                if scan < bytes.len() {
+                    scan += 1;
+                }
+            } else {
+                let value_start = scan;
+                while scan < bytes.len() && !bytes[scan].is_ascii_whitespace() {
+                    scan += 1;
+                }
+                value = input[value_start..scan].to_string();
+            }
+            at = scan;
+        }
+        // htmlparser2 keeps the first duplicate attribute.
+        attributes
+            .entry(name)
+            .or_insert_with(|| decode_html_entities(&value));
+    }
+    Some((tag, attributes, self_closing))
+}
+
+fn materialize(index: usize, arena: &[ElementBuilder]) -> MailContentNode {
+    let element = &arena[index];
+    MailContentNode::Element {
+        tag: element.tag.clone(),
+        attributes: element.attributes.clone(),
+        children: element
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                ChildRef::Text(text) => {
+                    Some(MailContentNode::Text(collapse_invisible_padding(text)))
+                }
+                ChildRef::Element(index) if !arena[*index].dropped => {
+                    Some(materialize(*index, arena))
+                }
+                ChildRef::Element(_) => None,
+            })
+            .collect(),
+    }
+}
+
+/// Parse sender HTML into the exact safe tree shape used by the renderer.
+/// Unknown wrappers become spans; active content and its children are discarded.
+pub fn parse_mail_content(html: &str, selectors: bool) -> Option<Vec<MailContentNode>> {
+    bounded_mail_html(Some(html))?;
+    let mut arena: Vec<ElementBuilder> = Vec::new();
+    let mut roots: Vec<ChildRef> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut count = 0usize;
+    let mut at = 0usize;
+
+    while at < html.len() {
+        if let Some(top) = stack.last().copied() {
+            let source_tag = arena[top].source_tag.as_str();
+            if source_tag == "plaintext" {
+                let raw = &html[at..];
+                if !raw.is_empty() {
+                    count += 1;
+                    if count > MAIL_NODE_LIMIT || stack.len() >= MAIL_DEPTH_LIMIT {
+                        return None;
+                    }
+                    if !arena[top].dropped {
+                        push_text(&mut arena[top].children, raw);
+                    }
+                }
+                break;
+            }
+            if matches!(
+                source_tag,
+                "script"
+                    | "style"
+                    | "title"
+                    | "textarea"
+                    | "iframe"
+                    | "noembed"
+                    | "noframes"
+                    | "xmp"
+            ) {
+                let close_at = find_special_close(&html[at..], source_tag);
+                if close_at != Some(0) {
+                    let relative_close = close_at.unwrap_or(html.len() - at);
+                    let raw = &html[at..at + relative_close];
+                    if !raw.is_empty() {
+                        count += 1;
+                        if count > MAIL_NODE_LIMIT || stack.len() >= MAIL_DEPTH_LIMIT {
+                            return None;
+                        }
+                        if !arena[top].dropped {
+                            push_text(&mut arena[top].children, raw);
+                        }
+                    }
+                    at += relative_close;
+                    continue;
+                }
+            }
+        }
+        if html[at..].starts_with("<!--") {
+            let end = html[at + 4..]
+                .find("-->")
+                .map(|pos| at + 4 + pos + 3)
+                .unwrap_or(html.len());
+            at = end;
+            continue;
+        }
+        if html[at..].starts_with("<!") || html[at..].starts_with("<?") {
+            let end = html[at + 2..]
+                .find('>')
+                .map(|pos| at + 2 + pos + 1)
+                .unwrap_or(html.len());
+            at = end;
+            continue;
+        }
+        if html[at..].starts_with("</") {
+            let close_end = find_tag_end(html, at + 2)
+                .map(|pos| pos + 1)
+                .unwrap_or(html.len());
+            let inside = &html[at + 2..close_end.saturating_sub(1).max(at + 2)];
+            let name = inside
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if let Some(pos) = stack
+                .iter()
+                .rposition(|index| arena[*index].source_tag == name)
+            {
+                stack.truncate(pos);
+            } else if name == "p" || name == "br" {
+                // htmlparser2 creates an implied empty element for a stray
+                // paragraph or line-break end tag.
+                count += 1;
+                if count > MAIL_NODE_LIMIT || stack.len() >= MAIL_DEPTH_LIMIT {
+                    return None;
+                }
+                let dropped = stack.last().is_some_and(|index| arena[*index].dropped);
+                let index = arena.len();
+                arena.push(ElementBuilder {
+                    source_tag: name.clone(),
+                    tag: name.clone(),
+                    attributes: BTreeMap::new(),
+                    children: Vec::new(),
+                    dropped,
+                });
+                if !dropped {
+                    let target = stack
+                        .last()
+                        .map(|parent| &mut arena[*parent].children)
+                        .unwrap_or(&mut roots);
+                    target.push(ChildRef::Element(index));
+                }
+            }
+            at = close_end;
+            continue;
+        }
+        if html[at..].starts_with('<') {
+            let Some(close) = find_tag_end(html, at + 1) else {
+                // A trailing lone tag opener is text in HTML.
+                let target = stack
+                    .last()
+                    .map(|index| &mut arena[*index].children)
+                    .unwrap_or(&mut roots);
+                count += 1;
+                if count > MAIL_NODE_LIMIT || stack.len() >= MAIL_DEPTH_LIMIT {
+                    return None;
+                }
+                push_text(target, decode_html_entities(&html[at..]).as_str());
+                break;
+            };
+            let inside = &html[at + 1..close];
+            if let Some((mut tag, attrs, self_closing)) = parse_tag(inside) {
+                if tag == "image" {
+                    tag = "img".into();
+                }
+                // HTML mode ignores the self-closing slash outside foreign
+                // content. Top-level svg/math are the common foreign boundary.
+                let self_closing = self_closing && matches!(tag.as_str(), "svg" | "math");
+                count += 1;
+                if count > MAIL_NODE_LIMIT || stack.len() >= MAIL_DEPTH_LIMIT {
+                    return None;
+                }
+                while stack
+                    .last()
+                    .is_some_and(|index| open_implies_close(&tag, &arena[*index].source_tag))
+                {
+                    stack.pop();
+                }
+                let parent_dropped = stack.last().is_some_and(|index| arena[*index].dropped);
+                let dropped = parent_dropped || dropped_tag(&tag);
+                let kept_tag = if allowed_tag(&tag) {
+                    tag.clone()
+                } else {
+                    "span".into()
+                };
+                let attributes = attrs
+                    .into_iter()
+                    .filter(|(key, _)| {
+                        allowed_attribute(key) || (selectors && (key == "class" || key == "id"))
+                    })
+                    .collect();
+                let index = arena.len();
+                arena.push(ElementBuilder {
+                    source_tag: tag.clone(),
+                    tag: kept_tag,
+                    attributes,
+                    children: Vec::new(),
+                    dropped,
+                });
+                if !dropped {
+                    let target = stack
+                        .last()
+                        .map(|parent| &mut arena[*parent].children)
+                        .unwrap_or(&mut roots);
+                    target.push(ChildRef::Element(index));
+                }
+                if !self_closing && !void_tag(&tag) {
+                    stack.push(index);
+                }
+                at = close + 1;
+                continue;
+            }
+            // `<` not followed by an ASCII letter is text in HTML. Emit it
+            // separately; adjacent text is merged into the same node.
+            count += 1;
+            if count > MAIL_NODE_LIMIT || stack.len() >= MAIL_DEPTH_LIMIT {
+                return None;
+            }
+            if !stack.last().is_some_and(|index| arena[*index].dropped) {
+                let target = stack
+                    .last()
+                    .map(|index| &mut arena[*index].children)
+                    .unwrap_or(&mut roots);
+                push_text(target, "<");
+            }
+            at += 1;
+            continue;
+        }
+        let next_tag = html[at..]
+            .find('<')
+            .map(|pos| at + pos)
+            .unwrap_or(html.len());
+        let raw = &html[at..next_tag];
+        if !raw.is_empty() {
+            count += 1;
+            if count > MAIL_NODE_LIMIT || stack.len() >= MAIL_DEPTH_LIMIT {
+                return None;
+            }
+            let in_dropped = stack.last().is_some_and(|index| arena[*index].dropped);
+            if !in_dropped {
+                let decoded = decode_html_entities(raw);
+                let target = stack
+                    .last()
+                    .map(|index| &mut arena[*index].children)
+                    .unwrap_or(&mut roots);
+                push_text(target, &decoded);
+            }
+        }
+        at = next_tag;
+    }
+
+    if count > MAIL_NODE_LIMIT {
+        return None;
+    }
+    let nodes = roots
+        .into_iter()
+        .filter_map(|child| match child {
+            ChildRef::Text(text) => {
+                let collapsed = collapse_invisible_padding(&text);
+                (!collapsed.is_empty()).then_some(MailContentNode::Text(collapsed))
+            }
+            ChildRef::Element(index) if !arena[index].dropped => Some(materialize(index, &arena)),
+            ChildRef::Element(_) => None,
+        })
+        .collect();
+    Some(nodes)
+}
+
+fn color(value: &str) -> Option<String> {
+    static COLOR: OnceLock<Regex> = OnceLock::new();
+    let color = COLOR.get_or_init(|| Regex::new(r"^(#[\da-f]{3,4}|#[\da-f]{6}|#[\da-f]{8}|[a-z]{1,20}|(?:rgb|rgba|hsl|hsla)\([\d.,%\s+-]+\))$").unwrap());
+    (value.len() <= 80 && color.is_match(value)).then(|| value.to_string())
+}
+
+fn length(value: &str, maximum: f64, percent: bool) -> Option<String> {
+    if value == "0" {
+        return Some("0".into());
+    }
+    static LENGTH: OnceLock<Regex> = OnceLock::new();
+    let length = LENGTH
+        .get_or_init(|| Regex::new(r"^(\d+(?:\.\d+)?|\.\d+)(px|pt|em|rem|ex|ch|%)$").unwrap());
+    if value.len() > 32 {
+        return None;
+    }
+    let found = length.captures(value)?;
+    let amount: f64 = found.get(1)?.as_str().parse().ok()?;
+    let unit = found.get(2)?.as_str();
+    if unit == "%" {
+        return (percent && amount <= 100.0).then(|| value.to_string());
+    }
+    let scale = match unit {
+        "px" => 1.0,
+        "pt" => 4.0 / 3.0,
+        "em" | "rem" => 16.0,
+        "ex" | "ch" => 8.0,
+        _ => return None,
+    };
+    let pixels = (amount * scale * 100.0).round() / 100.0;
+    (pixels <= maximum).then(|| format!("{}px", trim_float(pixels)))
+}
+
+fn trim_float(value: f64) -> String {
+    let mut text = format!("{value:.2}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+fn border(value: &str) -> Option<String> {
+    if value.len() > 128 {
+        return None;
+    }
+    static FUNCTIONAL: OnceLock<Regex> = OnceLock::new();
+    let functional_re = FUNCTIONAL.get_or_init(|| Regex::new(r"(?:rgba?|hsla?)\([^)]*\)").unwrap());
+    let functional = functional_re.find(value);
+    let mut color_value = functional.and_then(|found| color(found.as_str()));
+    if functional.is_some() && color_value.is_none() {
+        return None;
+    }
+    let mut width: Option<String> = None;
+    let mut style: Option<&str> = None;
+    let rest = if let Some(found) = functional {
+        value.replacen(found.as_str(), " ", 1)
+    } else {
+        value.to_string()
+    };
+    for token in rest.split_whitespace() {
+        if style.is_none() && matches!(token, "solid" | "dashed" | "dotted") {
+            style = Some(token);
+        } else if width.is_none()
+            && token.chars().any(|ch| ch.is_ascii_digit())
+            && length(token, 4.0, false).is_some()
+        {
+            width = length(token, 4.0, false);
+        } else if color_value.is_none() && color(token).is_some() {
+            color_value = Some(token.to_string());
+        } else {
+            return None;
+        }
+    }
+    let style = style?;
+    let color_value = color_value?;
+    let width = match width.as_deref() {
+        Some("0") => "0px".into(),
+        Some(width) => width.to_string(),
+        None => "1px".into(),
+    };
+    Some(format!("{width} {style} {color_value}"))
+}
+
+fn camel_case(property: &str) -> String {
+    let mut output = String::new();
+    let mut upper = false;
+    for ch in property.chars() {
+        if ch == '-' {
+            upper = true;
+        } else if upper {
+            output.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+/// CSS values use a small grammar so escapes, fetching functions and custom
+/// properties never pass. Keys use the renderer's camelCase style names.
+pub fn mail_style(value: &str) -> BTreeMap<String, String> {
+    static FONT_WEIGHT: OnceLock<Regex> = OnceLock::new();
+    let font_weight = FONT_WEIGHT.get_or_init(|| Regex::new(r"^(normal|bold|[1-9]00)$").unwrap());
+    let mut style = BTreeMap::new();
+    for declaration in value.chars().take(8_000).collect::<String>().split(';') {
+        let Some(colon) = declaration.find(':') else {
+            continue;
+        };
+        let name = declaration[..colon].trim().to_lowercase();
+        let mut input = declaration[colon + 1..].trim().to_lowercase();
+        if let Some(priority) = input.rfind('!')
+            && input[priority + 1..].trim() == "important"
+        {
+            input = input[..priority].trim_end().to_string();
+        }
+        let mut output: Option<String> = None;
+        if matches!(name.as_str(), "color" | "background-color" | "border-color") {
+            output = color(&input)
+        }
+        if name == "background" {
+            output = color(&input)
+        }
+        if name == "font-size" {
+            output = length(&input, 72.0, false)
+        }
+        if name == "font-weight" && font_weight.is_match(&input) {
+            output = Some(input.clone())
+        }
+        if name == "font-style" && matches!(input.as_str(), "normal" | "italic" | "oblique") {
+            output = Some(input.clone())
+        }
+        if name == "text-align" && matches!(input.as_str(), "left" | "center" | "right" | "justify")
+        {
+            output = Some(input.clone())
+        }
+        if name == "vertical-align"
+            && matches!(input.as_str(), "top" | "middle" | "bottom" | "baseline")
+        {
+            output = Some(input.clone())
+        }
+        if name == "text-decoration"
+            && matches!(input.as_str(), "none" | "underline" | "line-through")
+        {
+            output = Some(input.clone())
+        }
+        if name == "white-space" && matches!(input.as_str(), "normal" | "pre-wrap" | "pre-line") {
+            output = Some(input.clone())
+        }
+        if name == "border-collapse" && matches!(input.as_str(), "collapse" | "separate") {
+            output = Some(input.clone())
+        }
+        if name == "display"
+            && matches!(
+                input.as_str(),
+                "block"
+                    | "inline"
+                    | "inline-block"
+                    | "inline-table"
+                    | "table"
+                    | "table-row"
+                    | "table-cell"
+            )
+        {
+            output = Some(input.clone())
+        }
+        if name == "float" && matches!(input.as_str(), "left" | "right" | "none") {
+            output = Some(input.clone())
+        }
+        if name == "clear" && matches!(input.as_str(), "left" | "right" | "both" | "none") {
+            output = Some(input.clone())
+        }
+        if name == "line-height" {
+            static LINE_HEIGHT: OnceLock<Regex> = OnceLock::new();
+            let numeric = LINE_HEIGHT.get_or_init(|| Regex::new(r"^\d+(?:\.\d+)?$").unwrap());
+            if numeric.is_match(&input)
+                && input
+                    .parse::<f64>()
+                    .is_ok_and(|number| (1.0..=3.0).contains(&number))
+            {
+                output = Some(input.clone());
+            } else {
+                output = length(&input, 96.0, false);
+            }
+        }
+        if matches!(
+            name.as_str(),
+            "width" | "min-width" | "max-width" | "height" | "max-height"
+        ) {
+            output = length(&input, 1200.0, name.contains("width"));
+            if output
+                .as_deref()
+                .and_then(|value| value.trim_end_matches("px").parse::<f64>().ok())
+                == Some(0.0)
+            {
+                output = None;
+            }
+        }
+        static SPACING: OnceLock<Regex> = OnceLock::new();
+        let spacing = SPACING
+            .get_or_init(|| Regex::new(r"^(margin|padding)(-(top|right|bottom|left))?$").unwrap());
+        if spacing.is_match(&name) {
+            let parts: Vec<Option<String>> = input
+                .split_whitespace()
+                .map(|part| {
+                    if part == "auto" && name.starts_with("margin") {
+                        Some(part.to_string())
+                    } else {
+                        length(part, 48.0, false)
+                    }
+                })
+                .collect();
+            if parts.len() <= 4 && parts.iter().all(Option::is_some) {
+                output = Some(
+                    parts
+                        .into_iter()
+                        .map(Option::unwrap)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+        static BORDER_NAME: OnceLock<Regex> = OnceLock::new();
+        let border_name =
+            BORDER_NAME.get_or_init(|| Regex::new(r"^border-(top|right|bottom|left)$").unwrap());
+        if name == "border" || border_name.is_match(&name) {
+            output = border(&input)
+        }
+        if let Some(output) = output {
+            let property = if name == "background" {
+                "background-color".to_string()
+            } else {
+                name
+            };
+            style.insert(camel_case(&property), output);
+        }
+    }
+    style
+}
+
+pub fn mail_link(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let malformed_percent = bytes.iter().enumerate().any(|(index, byte)| {
+        *byte == b'%'
+            && !bytes
+                .get(index + 1..index + 3)
+                .is_some_and(|tail| tail.len() == 2 && tail.iter().all(u8::is_ascii_hexdigit))
+    });
+    if value.len() > 2048
+        || !value.to_ascii_lowercase().starts_with("http")
+        || value
+            .chars()
+            .any(|ch| ch == '\\' || ch.is_whitespace() || ch.is_control() || ch == '\u{7f}')
+        || malformed_percent
+    {
+        return None;
+    }
+    if !(value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http:"))
+        || value
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https:")))
+    {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && !url.host_str().unwrap_or("").is_empty()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_text_drops_image_markers_and_collapses_space() {
+        assert_eq!(
+            preview_text("hello [https://example.com/a.png]  world"),
+            "hello world"
+        );
+        assert_eq!(preview_text("before [cid:x] after"), "before after");
+        assert_eq!(preview_text("[not-a-marker]"), "[not-a-marker]");
+    }
+
+    #[test]
+    fn invisible_padding_collapses_only_runs() {
+        assert_eq!(
+            collapse_invisible_padding("a\u{200b}\u{200b}\u{200b} b"),
+            "a b"
+        );
+        assert_eq!(collapse_invisible_padding("a\u{200c}b"), "a\u{200c}b");
+    }
+
+    #[test]
+    fn plain_quotes_nest_and_trailing_history_collapses() {
+        let (blocks, history) =
+            parse_plain_text_quotes("Reply\n\nOn Tue, Jane wrote:\n> quoted\n>> nested\n");
+        assert!(
+            matches!(blocks.first(), Some(PlainTextBlock::Text { text, .. }) if text == "Reply")
+        );
+        assert_eq!(history.len(), 2);
+        assert!(matches!(history.last(), Some(PlainTextBlock::Quote { .. })));
+    }
+
+    #[test]
+    fn reply_preview_skips_signatures_quotes_and_attribution() {
+        let body = "Sounds good.\n\nThanks,\nAlex\n\nOn Tue, Jane wrote:\n> old";
+        assert_eq!(reply_preview(body, ""), "Sounds good.");
+        assert_eq!(
+            reply_preview("", "Sounds good. On Tue, Jane wrote: old"),
+            "Sounds good."
+        );
+    }
+
+    #[test]
+    fn parser_sanitizes_tags_attributes_and_entities() {
+        let parsed = parse_mail_content(r#"<div onclick="evil" style="color:red"><script>bad()</script><custom x="1">A &amp; B</custom><br><img src="https://example.com/x.png" onerror="x"></div>"#, false).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } = &parsed[0]
+        else {
+            panic!("root element")
+        };
+        assert_eq!(tag, "div");
+        assert_eq!(
+            attributes.get("style").map(String::as_str),
+            Some("color:red")
+        );
+        assert!(!attributes.contains_key("onclick"));
+        assert!(
+            children
+                .iter()
+                .any(|node| matches!(node, MailContentNode::Element { tag, .. } if tag == "span"))
+        );
+        assert!(!format!("{children:?}").contains("bad()"));
+        assert!(format!("{children:?}").contains("A & B"));
+    }
+
+    #[test]
+    fn parser_enforces_html_bound() {
+        assert_eq!(
+            parse_mail_content(&"a".repeat(MAIL_HTML_LIMIT + 1), false),
+            None
+        );
+        let mut deep = String::new();
+        for _ in 0..MAIL_DEPTH_LIMIT + 1 {
+            deep.push_str("<div>");
+        }
+        assert_eq!(parse_mail_content(&deep, false), None);
+    }
+
+    #[test]
+    fn parser_closes_implied_html_elements_like_htmlparser2() {
+        let parsed =
+            parse_mail_content("<div><p>one<p>two<ul><li>a<li>b</ul></div>", false).unwrap();
+        let MailContentNode::Element { children, .. } = &parsed[0] else {
+            panic!("root element")
+        };
+        let tags: Vec<&str> = children
+            .iter()
+            .filter_map(|node| match node {
+                MailContentNode::Element { tag, .. } => Some(tag.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tags, ["p", "p", "ul"]);
+        let MailContentNode::Element {
+            children: items, ..
+        } = &children[2]
+        else {
+            panic!("list element")
+        };
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|node| matches!(
+            node,
+            MailContentNode::Element { tag, .. } if tag == "li"
+        )));
+    }
+
+    #[test]
+    fn parser_matches_html_mode_tokenizer_edges() {
+        let parsed = parse_mail_content(
+            r#"<div><img alt="a > b" src="https://example.com/x.png"><div/>inside</div><1></div></p></br>"#,
+            false,
+        )
+        .unwrap();
+        let debug = format!("{parsed:?}");
+        assert!(debug.contains("a > b"));
+        assert!(debug.contains("inside"));
+        assert!(debug.contains("<1>"));
+        assert!(debug.matches("tag: \"p\"").count() <= 2);
+    }
+
+    #[test]
+    fn parser_treats_xmp_and_plaintext_as_raw_text() {
+        let parsed = parse_mail_content("<xmp><b>literal</b></xmp><p>after</p>", false).unwrap();
+        assert!(format!("{parsed:?}").contains("<b>literal</b>"));
+        assert!(format!("{parsed:?}").contains("after"));
+
+        let parsed = parse_mail_content("<plaintext><b>literal</b>", false).unwrap();
+        assert!(format!("{parsed:?}").contains("<b>literal</b>"));
+    }
+
+    #[test]
+    fn mail_style_uses_small_safe_grammar() {
+        let style = mail_style(
+            "color: #abc; font-size: 12pt; width: 50%; height: 0; margin: 0 auto; border: 1px #ccc solid; background: url(evil); position: fixed",
+        );
+        assert_eq!(style.get("color").map(String::as_str), Some("#abc"));
+        assert_eq!(style.get("fontSize").map(String::as_str), Some("16px"));
+        assert_eq!(style.get("width").map(String::as_str), Some("50%"));
+        assert!(!style.contains_key("height"));
+        assert_eq!(style.get("margin").map(String::as_str), Some("0 auto"));
+        assert_eq!(
+            style.get("border").map(String::as_str),
+            Some("1px solid #ccc")
+        );
+        assert!(!style.contains_key("backgroundColor"));
+        assert!(!style.contains_key("position"));
+    }
+}

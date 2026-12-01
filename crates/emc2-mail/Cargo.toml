@@ -1,0 +1,29 @@
+[package]
+name = "emc2-mail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+emc2-core.workspace = true
+emc2-store.workspace = true
+imap.workspace = true
+lettre.workspace = true
+mail-parser.workspace = true
+native-tls.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

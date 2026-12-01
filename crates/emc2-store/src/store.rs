@@ -1,0 +1,1885 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::TimeZone;
+use emc2_core::{
+    Account, AgentGrant, AgentProposal, CalendarEvent, CalendarEventSource, CalendarResponse,
+    Commitment, CommitmentChange, ComposePreferences, ContactImportFormat, ContactImportPreview,
+    Draft, DraftContent, DraftSummary, GmailLabel, Mail, MailSearchMatch, MailSearchResult,
+    MailSummary, McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project,
+    ProjectDecision, RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView,
+    SavedViewDefinition, SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace,
+    compile_mail_search, contact_revision, mail_summary, parse_contact_import, rules_digest,
+    sha256_hex,
+};
+use rusqlite::{Connection, Transaction, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::crypto::{DataKey, decrypt_json, encrypt_json};
+use crate::error::StoreError;
+use crate::key::{DATABASE_FILE, resolve_data_key};
+
+pub(crate) const KIND_ACCOUNT: &str = "account";
+pub(crate) const KIND_MAIL: &str = "mail";
+pub(crate) const KIND_MAIL_SUMMARY: &str = "mailSummary";
+pub(crate) const KIND_LABEL: &str = "label";
+pub(crate) const KIND_RULE: &str = "rule";
+pub(crate) const KIND_DRAFT: &str = "draft";
+pub(crate) const KIND_OUTBOX: &str = "outbox";
+pub(crate) const KIND_CONTACT: &str = "contact";
+pub(crate) const KIND_RECENT_RECIPIENT: &str = "recentRecipient";
+pub(crate) const KIND_SAVED_VIEW: &str = "savedView";
+pub(crate) const KIND_COMMITMENT: &str = "commitment";
+pub(crate) const KIND_PROJECT: &str = "project";
+pub(crate) const KIND_DECISION: &str = "decision";
+pub(crate) const KIND_COVERAGE: &str = "coverage";
+pub(crate) const KIND_PROPOSAL: &str = "proposal";
+pub(crate) const KIND_AGENT: &str = "agent";
+pub(crate) const KIND_CALENDAR_EVENT: &str = "calendarEvent";
+pub(crate) const KIND_MCP: &str = "mcp";
+pub(crate) const KIND_COMPOSE: &str = "compose";
+pub(crate) const KIND_PRIVACY_WORDS: &str = "privacyWords";
+pub(crate) const KIND_CONFIG: &str = "config";
+pub(crate) const KIND_META: &str = "meta";
+
+const MAX_DRAFTS_PER_ACCOUNT: usize = 100;
+const MAX_OUTBOX_PER_ACCOUNT: usize = 100;
+const MAX_SAVED_CONTACTS_PER_ACCOUNT: usize = 1000;
+const MAX_RECENT_RECIPIENTS_PER_ACCOUNT: usize = 200;
+const MAX_SAVED_VIEWS: usize = 100;
+const MAX_DRAFT_RECIPIENTS: usize = 100;
+const MAX_DRAFT_ATTACHMENT_COUNT: usize = 20;
+const COMPOSE_HTML_LIMIT: usize = 256_000;
+const DAY_MS: i64 = 86_400_000;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn lock(store: &Arc<Mutex<Connection>>) -> Result<MutexGuard<'_, Connection>, StoreError> {
+    store.lock().map_err(|_| StoreError::Poisoned)
+}
+
+fn put_encrypted(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+    encrypted: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO records(kind, id, value) VALUES (?, ?, ?)",
+        params![kind, id, encrypted],
+    )?;
+    Ok(())
+}
+
+fn put_record_tx<T: Serialize>(
+    conn: &Connection,
+    key: &DataKey,
+    kind: &str,
+    id: &str,
+    value: &T,
+) -> Result<String, StoreError> {
+    let encrypted = encrypt_json(key, value)?;
+    put_encrypted(conn, kind, id, &encrypted)?;
+    Ok(encrypted)
+}
+
+fn raw_record(conn: &Connection, kind: &str, id: &str) -> Result<Option<String>, StoreError> {
+    let mut statement = conn.prepare("SELECT value FROM records WHERE kind = ? AND id = ?")?;
+    let mut rows = statement.query(params![kind, id])?;
+    Ok(rows
+        .next()?
+        .map(|row| row.get::<_, String>(0))
+        .transpose()?)
+}
+
+pub(crate) fn get_record_tx<T: DeserializeOwned>(
+    conn: &Connection,
+    key: &DataKey,
+    kind: &str,
+    id: &str,
+) -> Result<Option<T>, StoreError> {
+    raw_record(conn, kind, id)?
+        .map(|value| decrypt_json(key, &value))
+        .transpose()
+}
+
+pub(crate) fn list_records_tx<T: DeserializeOwned>(
+    conn: &Connection,
+    key: &DataKey,
+    kind: &str,
+) -> Result<Vec<T>, StoreError> {
+    let mut statement = conn.prepare("SELECT value FROM records WHERE kind = ? ORDER BY id")?;
+    let rows = statement.query_map(params![kind], |row| row.get::<_, String>(0))?;
+    let mut values = Vec::new();
+    for row in rows {
+        values.push(decrypt_json(key, &row?)?);
+    }
+    Ok(values)
+}
+
+fn delete_record_tx(conn: &Connection, kind: &str, id: &str) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "DELETE FROM records WHERE kind = ? AND id = ?",
+        params![kind, id],
+    )? > 0)
+}
+
+fn revision_conflict(kind: &str, id: &str, expected: u32, actual: u32) -> StoreError {
+    StoreError::RevisionConflict {
+        kind: kind.into(),
+        id: id.into(),
+        expected,
+        actual,
+    }
+}
+
+fn expect_revision(
+    kind: &str,
+    id: &str,
+    expected: Option<u32>,
+    current_revision: u32,
+) -> Result<(), StoreError> {
+    let expected = expected.ok_or_else(|| {
+        StoreError::conflict(format!(
+            "{kind} already exists; read its revision before replacing it"
+        ))
+    })?;
+    if expected != current_revision {
+        return Err(revision_conflict(kind, id, expected, current_revision));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredMailSummary {
+    pub version: u8,
+    pub source_digest: String,
+    pub rules_digest: String,
+    pub summary: MailSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetaSync {
+    last_sync: i64,
+}
+
+/// A borrowed transactional view of the store. Domain methods use this
+/// internally; callers can use `with_transaction` for multi-record writes.
+pub struct StoreSession<'a, 'conn> {
+    pub(crate) tx: &'a Transaction<'conn>,
+    pub(crate) key: &'a DataKey,
+}
+
+impl StoreSession<'_, '_> {
+    pub fn put_record<T: Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        value: &T,
+    ) -> Result<(), StoreError> {
+        put_record_tx(self.tx, self.key, kind, id, value)?;
+        Ok(())
+    }
+
+    pub fn get_record<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<T>, StoreError> {
+        get_record_tx(self.tx, self.key, kind, id)
+    }
+
+    pub fn delete_record(&self, kind: &str, id: &str) -> Result<bool, StoreError> {
+        delete_record_tx(self.tx, kind, id)
+    }
+
+    pub fn list_records<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, StoreError> {
+        list_records_tx(self.tx, self.key, kind)
+    }
+}
+
+/// Thread-safe handle to the encrypted SQLite store. Cloning shares the same
+/// connection and key; clones do not create additional profile access.
+#[derive(Clone)]
+pub struct MailStore {
+    conn: Arc<Mutex<Connection>>,
+    key: DataKey,
+}
+
+impl std::fmt::Debug for MailStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MailStore(<encrypted>)")
+    }
+}
+
+impl MailStore {
+    pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        let (key, _) = resolve_data_key(data_dir, None)?;
+        Self::open_with_key(data_dir, key)
+    }
+
+    pub fn open_with_base64_key(data_dir: &Path, key: &str) -> Result<Self, StoreError> {
+        Self::open_with_key(data_dir, DataKey::from_base64(key)?)
+    }
+
+    pub fn open_with_key(data_dir: &Path, key: DataKey) -> Result<Self, StoreError> {
+        std::fs::create_dir_all(data_dir).map_err(StoreError::io(data_dir.to_path_buf()))?;
+        let database = data_dir.join(DATABASE_FILE);
+        let conn = Connection::open(&database)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(kind,id))",
+        )?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            key,
+        })
+    }
+
+    pub fn data_key(&self) -> &DataKey {
+        &self.key
+    }
+
+    pub fn with_transaction<T>(
+        &self,
+        work: impl FnOnce(&StoreSession<'_, '_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut guard = lock(&self.conn)?;
+        let tx = guard.transaction()?;
+        let session = StoreSession {
+            tx: &tx,
+            key: &self.key,
+        };
+        let result = work(&session)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn put_record<T: Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        value: &T,
+    ) -> Result<(), StoreError> {
+        let guard = lock(&self.conn)?;
+        put_record_tx(&guard, &self.key, kind, id, value)?;
+        Ok(())
+    }
+
+    pub fn get_record<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<T>, StoreError> {
+        let guard = lock(&self.conn)?;
+        get_record_tx(&guard, &self.key, kind, id)
+    }
+
+    pub fn delete_record(&self, kind: &str, id: &str) -> Result<bool, StoreError> {
+        let guard = lock(&self.conn)?;
+        delete_record_tx(&guard, kind, id)
+    }
+
+    pub fn list_records<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, StoreError> {
+        let guard = lock(&self.conn)?;
+        list_records_tx(&guard, &self.key, kind)
+    }
+
+    pub fn delete_kind(&self, kind: &str) -> Result<usize, StoreError> {
+        let guard = lock(&self.conn)?;
+        Ok(guard.execute("DELETE FROM records WHERE kind = ?", params![kind])?)
+    }
+
+    // Accounts
+
+    pub fn save_account(&self, account: &StoredAccount) -> Result<(), StoreError> {
+        self.put_record(KIND_ACCOUNT, &account.account.id, account)
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<StoredAccount>, StoreError> {
+        let mut accounts: Vec<StoredAccount> = self.list_records(KIND_ACCOUNT)?;
+        accounts.sort_by(|a, b| a.account.id.cmp(&b.account.id));
+        Ok(accounts)
+    }
+
+    pub fn get_account(&self, id: &str) -> Result<Option<StoredAccount>, StoreError> {
+        self.get_record(KIND_ACCOUNT, id)
+    }
+
+    pub fn delete_account(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_transaction(|session| {
+            let removed = session.delete_record(KIND_ACCOUNT, id)?;
+            if removed {
+                for mail in session.list_records::<Mail>(KIND_MAIL)? {
+                    if mail.account_id == id {
+                        session.delete_record(KIND_MAIL, &mail.id)?;
+                        session.delete_record(KIND_MAIL_SUMMARY, &mail.id)?;
+                    }
+                }
+                for label in session.list_records::<GmailLabel>(KIND_LABEL)? {
+                    if label.account_id == id {
+                        session
+                            .delete_record(KIND_LABEL, &label_key(&label.account_id, &label.id))?;
+                    }
+                }
+            }
+            Ok(removed)
+        })
+    }
+
+    // Mail and summaries
+
+    pub fn save_mail(&self, mail: &Mail) -> Result<(), StoreError> {
+        self.with_transaction(|session| put_mail_tx(session.tx, session.key, mail))
+    }
+
+    pub fn get_mail(&self, id: &str) -> Result<Option<Mail>, StoreError> {
+        self.get_record(KIND_MAIL, id)
+    }
+
+    pub fn delete_mail(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_transaction(|session| {
+            let removed = session.delete_record(KIND_MAIL, id)?;
+            session.delete_record(KIND_MAIL_SUMMARY, id)?;
+            Ok(removed)
+        })
+    }
+
+    pub fn list_mails(&self) -> Result<Vec<Mail>, StoreError> {
+        let mut mails: Vec<Mail> = self.list_records(KIND_MAIL)?;
+        mails.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.id.cmp(&b.id)));
+        Ok(mails)
+    }
+
+    pub fn list_mail_summaries(&self) -> Result<Vec<MailSummary>, StoreError> {
+        let stored: Vec<StoredMailSummary> = self.list_records(KIND_MAIL_SUMMARY)?;
+        let mut summaries: Vec<MailSummary> = stored.into_iter().map(|row| row.summary).collect();
+        summaries.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.id.cmp(&b.id)));
+        Ok(summaries)
+    }
+
+    /// Search cached mail and drafts. Exact matching is tried first; when it
+    /// produces no matches and the query is eligible, a one-typo fuzzy pass is
+    /// compiled and `typos` is set only if that pass finds results.
+    pub fn search_cached_mail(&self, query: &str) -> Result<MailSearchResult, StoreError> {
+        self.with_transaction(|session| {
+            let stored_accounts = session.list_records::<StoredAccount>(KIND_ACCOUNT)?;
+            let accounts: Vec<Account> = stored_accounts
+                .into_iter()
+                .map(|stored| stored.account)
+                .collect();
+            let connected: BTreeMap<String, Account> = accounts
+                .iter()
+                .cloned()
+                .map(|account| (account.id.clone(), account))
+                .collect();
+            let stored_summaries = session.list_records::<StoredMailSummary>(KIND_MAIL_SUMMARY)?;
+            let mut summaries: Vec<MailSummary> =
+                stored_summaries.into_iter().map(|row| row.summary).collect();
+            summaries.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.id.cmp(&b.id)));
+            let drafts = session.list_records::<Draft>(KIND_DRAFT)?;
+            let mail_cursor = sha256_hex(
+                serde_json::to_string(
+                    &summaries
+                        .iter()
+                        .map(|summary| [&summary.id, &summary.content_version])
+                        .collect::<Vec<_>>(),
+                )?
+                .as_bytes(),
+            );
+            let draft_token = sha256_hex(
+                serde_json::to_string(
+                    &drafts
+                        .iter()
+                        .map(|draft| format!("{}:{}", draft.id, draft.revision))
+                        .collect::<Vec<_>>(),
+                )?
+                .as_bytes(),
+            );
+            let exact = compile_mail_search(query, &accounts, false);
+            let mut result = MailSearchResult {
+                mail_cursor,
+                draft_token,
+                matches: Vec::new(),
+                error: exact.error().map(str::to_string),
+                typos: None,
+            };
+            if result.error.is_some() {
+                return Ok(result);
+            }
+
+            let scan = |compiled: &emc2_core::CompiledMailSearch| -> Result<Vec<MailSearchMatch>, StoreError> {
+                let mut matches = Vec::new();
+                for summary in &summaries {
+                    if !connected.contains_key(&summary.account_id) {
+                        continue;
+                    }
+                    let matched = match compiled.matches_summary(summary) {
+                        Some(value) => value,
+                        None => session
+                            .get_record::<Mail>(KIND_MAIL, &summary.id)?
+                            .is_some_and(|mail| compiled.matches(&mail)),
+                    };
+                    if matched {
+                        matches.push(MailSearchMatch::Mail {
+                            id: summary.id.clone(),
+                            account_id: summary.account_id.clone(),
+                            content_version: summary.content_version.clone(),
+                        });
+                    }
+                }
+                for draft in &drafts {
+                    if let Some(account) = connected.get(&draft.account_id)
+                        && compiled.matches_draft(draft, account)
+                    {
+                        matches.push(MailSearchMatch::Draft(DraftSummary::from(draft)));
+                    }
+                }
+                Ok(matches)
+            };
+
+            result.matches = scan(&exact)?;
+            if result.matches.is_empty() && exact.typo_eligible() {
+                let fuzzy = compile_mail_search(query, &accounts, true);
+                result.matches = scan(&fuzzy)?;
+                if !result.matches.is_empty() {
+                    result.typos = Some(true);
+                }
+            }
+            Ok(result)
+        })
+    }
+
+    // Rules and labels
+
+    pub fn save_rule(&self, rule: &Rule) -> Result<(), StoreError> {
+        self.with_transaction(|session| {
+            session.put_record(KIND_RULE, &rule.id, rule)?;
+            refresh_summaries_tx(session.tx, session.key)
+        })
+    }
+
+    pub fn list_rules(&self) -> Result<Vec<Rule>, StoreError> {
+        self.list_records(KIND_RULE)
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_transaction(|session| {
+            let removed = session.delete_record(KIND_RULE, id)?;
+            refresh_summaries_tx(session.tx, session.key)?;
+            Ok(removed)
+        })
+    }
+
+    pub fn save_label(&self, label: &GmailLabel) -> Result<(), StoreError> {
+        self.put_record(KIND_LABEL, &label_key(&label.account_id, &label.id), label)
+    }
+
+    pub fn list_labels(&self) -> Result<Vec<GmailLabel>, StoreError> {
+        self.list_records(KIND_LABEL)
+    }
+
+    // Drafts
+
+    pub fn create_draft(
+        &self,
+        account_id: &str,
+        content: DraftContent,
+    ) -> Result<Draft, StoreError> {
+        validate_draft_content(&content, true)?;
+        self.with_transaction(|session| {
+            require_account_tx(session.tx, session.key, account_id)?;
+            let existing: Vec<Draft> = list_records_tx(session.tx, session.key, KIND_DRAFT)?;
+            if existing
+                .iter()
+                .filter(|draft| draft.account_id == account_id)
+                .count()
+                >= MAX_DRAFTS_PER_ACCOUNT
+            {
+                return Err(StoreError::conflict(
+                    "Draft limit reached. Explicitly delete a draft before creating another.",
+                ));
+            }
+            let now = now_ms();
+            let draft = Draft {
+                calendar_context: None,
+                id: Uuid::new_v4().to_string(),
+                account_id: account_id.into(),
+                revision: 1,
+                updated_at: now,
+                send_unknown: content.send_unknown == Some(true),
+                html: content.html,
+                invitation: content.invitation,
+                cc: content.cc,
+                bcc: content.bcc,
+                attachments: content.attachments,
+                to: content.to,
+                subject: content.subject,
+                body: content.body,
+                in_reply_to: content.in_reply_to,
+                thread_id: content.thread_id,
+                references: content.references,
+            };
+            session.put_record(KIND_DRAFT, &draft.id, &draft)?;
+            Ok(draft)
+        })
+    }
+
+    pub fn get_draft(&self, account_id: &str, id: &str) -> Result<Option<Draft>, StoreError> {
+        let draft: Option<Draft> = self.get_record(KIND_DRAFT, id)?;
+        Ok(draft.filter(|draft| draft.account_id == account_id))
+    }
+
+    pub fn list_drafts(&self, account_id: &str) -> Result<Vec<DraftSummary>, StoreError> {
+        let mut drafts: Vec<Draft> = self.list_records(KIND_DRAFT)?;
+        drafts.retain(|draft| draft.account_id == account_id);
+        drafts.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(drafts.iter().map(DraftSummary::from).collect())
+    }
+
+    /// Save replacement draft content with an optimistic revision check. The
+    /// stored revision is incremented only after every invariant passes.
+    pub fn save_draft(
+        &self,
+        account_id: &str,
+        id: &str,
+        content: DraftContent,
+        expected_revision: u32,
+    ) -> Result<Draft, StoreError> {
+        validate_draft_content(&content, false)?;
+        self.with_transaction(|session| {
+            require_account_tx(session.tx, session.key, account_id)?;
+            if list_records_tx::<OutboxRecord>(session.tx, session.key, KIND_OUTBOX)?
+                .iter()
+                .any(|entry| entry.status.source_draft_id == id)
+            {
+                return Err(StoreError::conflict(
+                    "Review this draft in the Outbox before editing or deleting it.",
+                ));
+            }
+            let current: Draft = get_record_tx(session.tx, session.key, KIND_DRAFT, id)?
+                .filter(|draft: &Draft| draft.account_id == account_id)
+                .ok_or_else(|| StoreError::not_found("Draft not found."))?;
+            if current.revision != expected_revision {
+                return Err(revision_conflict("draft", id, expected_revision, current.revision));
+            }
+            if current.invitation != content.invitation {
+                return Err(StoreError::conflict(
+                    "Calendar details cannot be changed in the composer. Prepare from the event again.",
+                ));
+            }
+            if current.invitation.is_some()
+                && (current.to != content.to || current.cc != content.cc || current.bcc != content.bcc)
+            {
+                return Err(StoreError::conflict(
+                    "Calendar recipients are bound to this reviewed invitation.",
+                ));
+            }
+            if current.send_unknown && content.send_unknown == Some(false) {
+                return Err(StoreError::conflict(
+                    "Unknown send status cannot be cleared by editing.",
+                ));
+            }
+            let draft = Draft {
+                calendar_context: current.calendar_context.clone(),
+                id: id.into(),
+                account_id: account_id.into(),
+                revision: expected_revision + 1,
+                updated_at: now_ms(),
+                send_unknown: current.send_unknown || content.send_unknown == Some(true),
+                html: content.html,
+                invitation: content.invitation,
+                cc: content.cc,
+                bcc: content.bcc,
+                attachments: content.attachments,
+                to: content.to,
+                subject: content.subject,
+                body: content.body,
+                in_reply_to: content.in_reply_to,
+                thread_id: content.thread_id,
+                references: content.references,
+            };
+            session.put_record(KIND_DRAFT, id, &draft)?;
+            Ok(draft)
+        })
+    }
+
+    pub fn delete_draft(
+        &self,
+        account_id: &str,
+        id: &str,
+        expected_revision: u32,
+        confirm_unknown: bool,
+    ) -> Result<(), StoreError> {
+        self.with_transaction(|session| {
+            if list_records_tx::<OutboxRecord>(session.tx, session.key, KIND_OUTBOX)?
+                .iter()
+                .any(|entry| entry.status.source_draft_id == id)
+            {
+                return Err(StoreError::conflict(
+                    "Review this draft in the Outbox before editing or deleting it.",
+                ));
+            }
+            let current: Draft = get_record_tx(session.tx, session.key, KIND_DRAFT, id)?
+                .filter(|draft: &Draft| draft.account_id == account_id)
+                .ok_or_else(|| StoreError::not_found("Draft not found."))?;
+            if current.revision != expected_revision {
+                return Err(revision_conflict(
+                    "draft",
+                    id,
+                    expected_revision,
+                    current.revision,
+                ));
+            }
+            if current.send_unknown && !confirm_unknown {
+                return Err(StoreError::conflict(
+                    "Confirm discarding a draft whose send status is unknown.",
+                ));
+            }
+            session.delete_record(KIND_DRAFT, id)?;
+            Ok(())
+        })
+    }
+
+    // Outbox
+
+    pub fn list_outbox(&self) -> Result<Vec<OutboxRecord>, StoreError> {
+        let mut records: Vec<OutboxRecord> = self.list_records(KIND_OUTBOX)?;
+        records.sort_by(|a, b| {
+            a.status
+                .created_at
+                .cmp(&b.status.created_at)
+                .then_with(|| a.status.id.cmp(&b.status.id))
+        });
+        Ok(records)
+    }
+
+    pub fn outbox_statuses(&self) -> Result<Vec<OutboxStatus>, StoreError> {
+        Ok(self
+            .list_outbox()?
+            .into_iter()
+            .map(|record| record.status)
+            .collect())
+    }
+
+    pub fn get_outbox(&self, id: &str) -> Result<Option<OutboxRecord>, StoreError> {
+        self.get_record(KIND_OUTBOX, id)
+    }
+
+    /// Queue the exact saved draft revision. Unscheduled mail uses the compose
+    /// undo-send delay (defaulting to ten seconds); scheduled mail must be in
+    /// the future and within one year.
+    pub fn enqueue_outbox(
+        &self,
+        payload: SendPayload,
+        source_draft_id: &str,
+        source_revision: u32,
+        schedule_at: Option<i64>,
+    ) -> Result<OutboxStatus, StoreError> {
+        self.with_transaction(|session| {
+            let existing = list_records_tx::<OutboxRecord>(session.tx, session.key, KIND_OUTBOX)?;
+            if let Some(current) = existing.iter().find(|entry| {
+                entry.status.source_draft_id == source_draft_id
+                    && entry.status.source_revision == source_revision
+            }) {
+                if current.payload != payload || current.status.scheduled_for != schedule_at {
+                    return Err(StoreError::conflict(
+                        "This draft revision already has a different send attempt.",
+                    ));
+                }
+                return Ok(current.status.clone());
+            }
+            if existing
+                .iter()
+                .filter(|entry| entry.status.account_id == payload.account_id)
+                .count()
+                >= MAX_OUTBOX_PER_ACCOUNT
+            {
+                return Err(StoreError::conflict(
+                    "Outbox limit reached. Review and dismiss old entries before sending.",
+                ));
+            }
+            require_account_tx(session.tx, session.key, &payload.account_id)?;
+            let draft: Draft = get_record_tx(session.tx, session.key, KIND_DRAFT, source_draft_id)?
+                .filter(|draft: &Draft| draft.account_id == payload.account_id)
+                .ok_or_else(|| StoreError::not_found("Draft not found."))?;
+            if draft.revision != source_revision {
+                return Err(revision_conflict(
+                    "draft",
+                    source_draft_id,
+                    source_revision,
+                    draft.revision,
+                ));
+            }
+            if send_payload_from_draft(&draft) != payload {
+                return Err(StoreError::conflict("Send must match the saved draft."));
+            }
+            if existing
+                .iter()
+                .any(|entry| entry.status.source_draft_id == draft.id)
+            {
+                return Err(StoreError::conflict(
+                    "Review this draft's existing outbox entry first.",
+                ));
+            }
+            let now = now_ms();
+            if let Some(at) = schedule_at {
+                require_future_schedule(at, now)?;
+            }
+            let delay = get_record_tx::<ComposePreferences>(
+                session.tx,
+                session.key,
+                KIND_COMPOSE,
+                "preferences",
+            )?
+            .and_then(|preferences| preferences.undo_send_seconds)
+            .unwrap_or(10);
+            let status = OutboxStatus {
+                id: Uuid::new_v4().to_string(),
+                account_id: payload.account_id.clone(),
+                source_draft_id: draft.id.clone(),
+                source_revision: draft.revision,
+                state: OutboxState::Pending,
+                created_at: now,
+                updated_at: now,
+                due_at: schedule_at.unwrap_or(now + i64::from(delay) * 1000),
+                scheduled_for: schedule_at,
+                review: false,
+                warning: None,
+            };
+            let record = OutboxRecord {
+                status: status.clone(),
+                payload,
+                draft,
+            };
+            session.put_record(KIND_OUTBOX, &status.id, &record)?;
+            Ok(status)
+        })
+    }
+
+    /// Restore a cancellable outbox entry to the composer. Pending, failed and
+    /// unknown entries are removable; submitting and sent entries are not.
+    pub fn cancel_outbox_to_draft(&self, id: &str) -> Result<Draft, StoreError> {
+        self.with_transaction(|session| {
+            let entry: OutboxRecord = get_record_tx(session.tx, session.key, KIND_OUTBOX, id)?
+                .ok_or_else(|| {
+                    StoreError::not_found("Outbox entry not found. Refresh before continuing.")
+                })?;
+            if matches!(
+                entry.status.state,
+                OutboxState::Submitting | OutboxState::Sent
+            ) {
+                return Err(StoreError::conflict("This send cannot be undone."));
+            }
+            let current: Draft = get_record_tx(
+                session.tx,
+                session.key,
+                KIND_DRAFT,
+                &entry.status.source_draft_id,
+            )?
+            .filter(|draft: &Draft| draft.revision == entry.status.source_revision)
+            .ok_or_else(|| StoreError::conflict("Source draft changed. Recover it separately."))?;
+            let restored = Draft {
+                revision: current.revision + 1,
+                updated_at: now_ms(),
+                send_unknown: entry.status.state == OutboxState::Unknown
+                    || entry.draft.send_unknown,
+                ..entry.draft.clone()
+            };
+            session.put_record(KIND_DRAFT, &restored.id, &restored)?;
+            session.delete_record(KIND_OUTBOX, id)?;
+            Ok(restored)
+        })
+    }
+
+    pub fn reschedule_outbox(&self, id: &str, at: i64) -> Result<OutboxStatus, StoreError> {
+        self.with_transaction(|session| {
+            require_future_schedule(at, now_ms())?;
+            let mut entry: OutboxRecord = get_record_tx(session.tx, session.key, KIND_OUTBOX, id)?
+                .ok_or_else(|| StoreError::not_found("Outbox entry not found. Refresh before continuing."))?;
+            if entry.status.state != OutboxState::Pending {
+                return Err(StoreError::conflict(
+                    "Only pending mail can be rescheduled. Check uncertain outcomes with your provider.",
+                ));
+            }
+            if entry.status.scheduled_for.is_none() {
+                return Err(StoreError::conflict("Only scheduled mail can be rescheduled."));
+            }
+            entry.status.scheduled_for = Some(at);
+            entry.status.due_at = at;
+            entry.status.review = false;
+            entry.status.updated_at = now_ms();
+            session.put_record(KIND_OUTBOX, id, &entry)?;
+            Ok(entry.status)
+        })
+    }
+
+    pub fn mark_outbox_submitting(&self, id: &str) -> Result<OutboxStatus, StoreError> {
+        self.with_transaction(|session| {
+            let mut entry: OutboxRecord = get_record_tx(session.tx, session.key, KIND_OUTBOX, id)?
+                .ok_or_else(|| {
+                    StoreError::not_found("Outbox entry not found. Refresh before continuing.")
+                })?;
+            if entry.status.state != OutboxState::Pending {
+                return Err(StoreError::conflict(
+                    "Only pending mail can be sent. Check your provider for unknown outcomes.",
+                ));
+            }
+            entry.status.state = OutboxState::Submitting;
+            entry.status.updated_at = now_ms();
+            session.put_record(KIND_OUTBOX, id, &entry)?;
+            if let Some(mut draft) = get_record_tx::<Draft>(
+                session.tx,
+                session.key,
+                KIND_DRAFT,
+                &entry.status.source_draft_id,
+            )?
+            .filter(|draft: &Draft| draft.revision == entry.status.source_revision)
+            {
+                draft.send_unknown = true;
+                session.put_record(KIND_DRAFT, &draft.id, &draft)?;
+            }
+            Ok(entry.status)
+        })
+    }
+
+    pub fn mark_outbox_sent(
+        &self,
+        id: &str,
+        warning: Option<String>,
+    ) -> Result<OutboxStatus, StoreError> {
+        self.finish_outbox(id, OutboxState::Sent, warning)
+    }
+
+    pub fn mark_outbox_failed(
+        &self,
+        id: &str,
+        warning: Option<String>,
+    ) -> Result<OutboxStatus, StoreError> {
+        self.finish_outbox(id, OutboxState::Failed, warning)
+    }
+
+    pub fn mark_outbox_unknown(
+        &self,
+        id: &str,
+        warning: Option<String>,
+    ) -> Result<OutboxStatus, StoreError> {
+        self.finish_outbox(id, OutboxState::Unknown, warning)
+    }
+
+    fn finish_outbox(
+        &self,
+        id: &str,
+        state: OutboxState,
+        warning: Option<String>,
+    ) -> Result<OutboxStatus, StoreError> {
+        self.with_transaction(|session| {
+            let mut entry: OutboxRecord = get_record_tx(session.tx, session.key, KIND_OUTBOX, id)?
+                .ok_or_else(|| {
+                    StoreError::not_found("Outbox entry not found. Refresh before continuing.")
+                })?;
+            if entry.status.state != OutboxState::Submitting {
+                return Err(StoreError::conflict(
+                    "Only an in-flight send can be completed.",
+                ));
+            }
+            entry.status.state = state;
+            entry.status.review = true;
+            entry.status.warning = warning;
+            entry.status.updated_at = now_ms();
+            session.put_record(KIND_OUTBOX, id, &entry)?;
+            if state == OutboxState::Sent
+                && let Some(draft) = get_record_tx::<Draft>(
+                    session.tx,
+                    session.key,
+                    KIND_DRAFT,
+                    &entry.status.source_draft_id,
+                )?
+                .filter(|draft: &Draft| draft.revision == entry.status.source_revision)
+            {
+                session.delete_record(KIND_DRAFT, &draft.id)?;
+            }
+            Ok(entry.status)
+        })
+    }
+
+    /// Restart recovery never silently sends interrupted work. Pending items
+    /// are held for review; interrupted submissions become unknown and also
+    /// require review.
+    pub fn recover_pending_on_restart(&self) -> Result<usize, StoreError> {
+        self.with_transaction(|session| {
+            let records = list_records_tx::<OutboxRecord>(session.tx, session.key, KIND_OUTBOX)?;
+            let mut changed = 0usize;
+            for mut entry in records {
+                match entry.status.state {
+                    OutboxState::Pending if !entry.status.review => {
+                        entry.status.review = true;
+                        entry.status.updated_at = now_ms();
+                    }
+                    OutboxState::Submitting => {
+                        entry.status.state = OutboxState::Unknown;
+                        entry.status.review = true;
+                        entry.status.updated_at = now_ms();
+                    }
+                    _ => continue,
+                }
+                session.put_record(KIND_OUTBOX, &entry.status.id, &entry)?;
+                changed += 1;
+            }
+            Ok(changed)
+        })
+    }
+
+    pub fn discard_outbox(&self, id: &str, confirm_unknown: bool) -> Result<(), StoreError> {
+        self.with_transaction(|session| {
+            let entry: OutboxRecord = get_record_tx(session.tx, session.key, KIND_OUTBOX, id)?
+                .ok_or_else(|| {
+                    StoreError::not_found("Outbox entry not found. Refresh before continuing.")
+                })?;
+            if entry.status.state == OutboxState::Submitting {
+                return Err(StoreError::conflict("Wait for the current send to finish."));
+            }
+            if entry.status.state == OutboxState::Unknown && !confirm_unknown {
+                return Err(StoreError::conflict(
+                    "Confirm discarding mail that may already have been sent.",
+                ));
+            }
+            if entry.status.state != OutboxState::Sent
+                && let Some(draft) = get_record_tx::<Draft>(
+                    session.tx,
+                    session.key,
+                    KIND_DRAFT,
+                    &entry.status.source_draft_id,
+                )?
+                .filter(|draft: &Draft| draft.revision == entry.status.source_revision)
+            {
+                session.delete_record(KIND_DRAFT, &draft.id)?;
+            }
+            session.delete_record(KIND_OUTBOX, id)?;
+            Ok(())
+        })
+    }
+
+    // Contacts and recent recipients
+
+    pub fn save_contact(&self, contact: &SavedContact) -> Result<SavedContact, StoreError> {
+        let name = contact.name.trim();
+        if !valid_contact_name(name) || !valid_contact_email(&contact.email) {
+            return Err(StoreError::invalid(
+                "Enter a valid address and a single-line name.",
+            ));
+        }
+        self.with_transaction(|session| {
+            require_account_tx(session.tx, session.key, &contact.account_id)?;
+            let contacts = list_records_tx::<SavedContact>(session.tx, session.key, KIND_CONTACT)?;
+            if contacts.iter().any(|other| {
+                other.id != contact.id
+                    && other.account_id == contact.account_id
+                    && other.email.eq_ignore_ascii_case(&contact.email)
+            }) {
+                return Err(StoreError::conflict(
+                    "This account already has a contact with that address.",
+                ));
+            }
+            if contacts.iter().filter(|other| other.account_id == contact.account_id).count()
+                >= MAX_SAVED_CONTACTS_PER_ACCOUNT
+                && !contacts.iter().any(|other| other.id == contact.id)
+            {
+                return Err(StoreError::conflict(
+                    "Contact limit reached for this account. Delete a contact before adding another.",
+                ));
+            }
+            let mut saved = contact.clone();
+            saved.name = name.to_string();
+            saved.updated_at = now_ms();
+            session.put_record(KIND_CONTACT, &saved.id, &saved)?;
+            Ok(saved)
+        })
+    }
+
+    pub fn create_contact(
+        &self,
+        account_id: &str,
+        name: impl Into<String>,
+        email: impl Into<String>,
+    ) -> Result<SavedContact, StoreError> {
+        let contact = SavedContact {
+            kind: emc2_core::SavedContactKind::Saved,
+            id: Uuid::new_v4().to_string(),
+            account_id: account_id.into(),
+            name: name.into(),
+            email: email.into(),
+            updated_at: 0,
+        };
+        self.save_contact(&contact)
+    }
+
+    pub fn list_contacts(&self) -> Result<Vec<SavedContact>, StoreError> {
+        let accounts: HashSet<String> = self
+            .list_accounts()?
+            .into_iter()
+            .map(|account| account.account.id)
+            .collect();
+        let mut contacts: Vec<SavedContact> = self.list_records(KIND_CONTACT)?;
+        contacts.retain(|contact| accounts.contains(&contact.account_id));
+        fn sort_key(contact: &SavedContact) -> &str {
+            if contact.name.is_empty() {
+                contact.email.as_str()
+            } else {
+                contact.name.as_str()
+            }
+        }
+        contacts.sort_by(|a, b| sort_key(a).cmp(sort_key(b)).then_with(|| a.id.cmp(&b.id)));
+        Ok(contacts)
+    }
+
+    pub fn delete_contact(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_CONTACT, id)
+    }
+
+    pub fn record_recent_recipient(
+        &self,
+        account_id: &str,
+        address: &str,
+    ) -> Result<Option<RecentRecipient>, StoreError> {
+        self.with_transaction(|session| {
+            if get_record_tx::<StoredAccount>(session.tx, session.key, KIND_ACCOUNT, account_id)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let address = address.trim();
+            if address.is_empty() {
+                return Ok(None);
+            }
+            let accounts = list_records_tx::<StoredAccount>(session.tx, session.key, KIND_ACCOUNT)?;
+            if accounts
+                .iter()
+                .any(|account| account.account.email.eq_ignore_ascii_case(address))
+            {
+                return Ok(None);
+            }
+            let mut recipients =
+                list_records_tx::<RecentRecipient>(session.tx, session.key, KIND_RECENT_RECIPIENT)?
+                    .into_iter()
+                    .filter(|recipient| recipient.account_id == account_id)
+                    .collect::<Vec<_>>();
+            let last_sent_at = recipients
+                .iter()
+                .map(|recipient| recipient.last_sent_at + 1)
+                .max()
+                .unwrap_or(0)
+                .max(now_ms());
+            let entry = if let Some(position) = recipients
+                .iter()
+                .position(|recipient| recipient.email.eq_ignore_ascii_case(address))
+            {
+                let mut existing = recipients[position].clone();
+                existing.last_sent_at = last_sent_at;
+                recipients[position] = existing.clone();
+                existing
+            } else {
+                let entry = RecentRecipient {
+                    kind: RecentRecipientKind::Recent,
+                    id: Uuid::new_v4().to_string(),
+                    account_id: account_id.into(),
+                    email: address.into(),
+                    last_sent_at,
+                };
+                recipients.push(entry.clone());
+                entry
+            };
+            session.put_record(KIND_RECENT_RECIPIENT, &entry.id, &entry)?;
+            recipients.sort_by(|a, b| {
+                b.last_sent_at
+                    .cmp(&a.last_sent_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for stale in recipients.iter().skip(MAX_RECENT_RECIPIENTS_PER_ACCOUNT) {
+                session.delete_record(KIND_RECENT_RECIPIENT, &stale.id)?;
+            }
+            Ok(Some(entry))
+        })
+    }
+
+    pub fn list_recent_recipients(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<RecentRecipient>, StoreError> {
+        let accounts: HashSet<String> = self
+            .list_accounts()?
+            .into_iter()
+            .map(|account| account.account.id)
+            .collect();
+        let mut recipients: Vec<RecentRecipient> = self.list_records(KIND_RECENT_RECIPIENT)?;
+        recipients.retain(|recipient| {
+            accounts.contains(&recipient.account_id)
+                && account_id.is_none_or(|account| account == recipient.account_id)
+        });
+        recipients.sort_by(|a, b| {
+            b.last_sent_at
+                .cmp(&a.last_sent_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(recipients)
+    }
+
+    /// Apply a previously previewed contact import inside one transaction. The
+    /// expected SHA-256 revision must fingerprint the exact pre-import contact
+    /// set, and missing contacts are never deleted by an import.
+    pub fn apply_contact_import(
+        &self,
+        content: &str,
+        format: ContactImportFormat,
+        account_id: &str,
+        update_names: bool,
+        expected_revision: &str,
+    ) -> Result<ContactImportPreview, StoreError> {
+        self.with_transaction(|session| {
+            require_account_tx(session.tx, session.key, account_id)?;
+            let parsed = parse_contact_import(content, format)
+                .map_err(|_| StoreError::invalid("Could not read this contact file."))?;
+            let existing: Vec<SavedContact> =
+                list_records_tx::<SavedContact>(session.tx, session.key, KIND_CONTACT)?
+                    .into_iter()
+                    .filter(|contact| contact.account_id == account_id)
+                    .collect();
+            let revision = contact_revision(&existing);
+            if expected_revision != revision {
+                return Err(StoreError::conflict(
+                    "Contacts changed since this preview. Preview the file again.",
+                ));
+            }
+            let by_address: BTreeMap<String, SavedContact> = existing
+                .iter()
+                .map(|contact| (contact.email.to_lowercase(), contact.clone()))
+                .collect();
+            let mut fresh = Vec::new();
+            let mut changes = Vec::new();
+            for entry in &parsed.contacts {
+                if let Some(saved) = by_address.get(&entry.email.to_lowercase()) {
+                    if !entry.name.is_empty() && entry.name != saved.name {
+                        changes.push((saved.clone(), entry.name.clone()));
+                    }
+                } else {
+                    fresh.push(entry.clone());
+                }
+            }
+            if existing.len() + fresh.len() > MAX_SAVED_CONTACTS_PER_ACCOUNT {
+                return Err(StoreError::conflict(
+                    "This import exceeds the 1000-contact limit for this account.",
+                ));
+            }
+            let now = now_ms();
+            for entry in &fresh {
+                let contact = SavedContact {
+                    kind: emc2_core::SavedContactKind::Saved,
+                    id: Uuid::new_v4().to_string(),
+                    account_id: account_id.into(),
+                    name: entry.name.clone(),
+                    email: entry.email.clone(),
+                    updated_at: now,
+                };
+                session.put_record(KIND_CONTACT, &contact.id, &contact)?;
+            }
+            if update_names {
+                for (mut contact, name) in changes {
+                    contact.name = name;
+                    contact.updated_at = now;
+                    session.put_record(KIND_CONTACT, &contact.id, &contact)?;
+                }
+            }
+            emc2_core::preview_contact_import(content, format, account_id, &existing, update_names)
+                .map_err(StoreError::invalid)
+        })
+    }
+
+    // Saved views
+
+    pub fn create_view(
+        &self,
+        name: impl Into<String>,
+        definition: SavedViewDefinition,
+    ) -> Result<SavedView, StoreError> {
+        if self.list_views()?.len() >= MAX_SAVED_VIEWS {
+            return Err(StoreError::conflict(
+                "Saved view limit reached. Delete a view before adding another.",
+            ));
+        }
+        let view = SavedView {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            definition,
+            revision: 1,
+        };
+        self.put_record(KIND_SAVED_VIEW, &view.id, &view)?;
+        Ok(view)
+    }
+
+    pub fn save_view(
+        &self,
+        view: &SavedView,
+        expected_revision: u32,
+    ) -> Result<SavedView, StoreError> {
+        self.with_transaction(|session| {
+            let current: SavedView =
+                get_record_tx(session.tx, session.key, KIND_SAVED_VIEW, &view.id)?.ok_or_else(
+                    || {
+                        StoreError::not_found(
+                            "This saved view no longer exists. Reopen Commands to refresh.",
+                        )
+                    },
+                )?;
+            if current.revision != expected_revision {
+                return Err(revision_conflict(
+                    "saved view",
+                    &view.id,
+                    expected_revision,
+                    current.revision,
+                ));
+            }
+            let mut next = view.clone();
+            next.revision = current.revision + 1;
+            session.put_record(KIND_SAVED_VIEW, &next.id, &next)?;
+            Ok(next)
+        })
+    }
+
+    pub fn list_views(&self) -> Result<Vec<SavedView>, StoreError> {
+        self.list_records(KIND_SAVED_VIEW)
+    }
+
+    pub fn delete_view(&self, id: &str, expected_revision: u32) -> Result<(), StoreError> {
+        self.with_transaction(|session| {
+            let current: SavedView = get_record_tx(session.tx, session.key, KIND_SAVED_VIEW, id)?
+                .ok_or_else(|| {
+                StoreError::not_found(
+                    "This saved view no longer exists. Reopen Commands to refresh.",
+                )
+            })?;
+            if current.revision != expected_revision {
+                return Err(revision_conflict(
+                    "saved view",
+                    id,
+                    expected_revision,
+                    current.revision,
+                ));
+            }
+            session.delete_record(KIND_SAVED_VIEW, id)?;
+            Ok(())
+        })
+    }
+
+    // Workspace records
+
+    pub fn save_commitment(
+        &self,
+        commitment: &Commitment,
+        expected_revision: Option<u32>,
+    ) -> Result<Commitment, StoreError> {
+        self.with_transaction(|session| {
+            let current: Option<Commitment> =
+                get_record_tx(session.tx, session.key, KIND_COMMITMENT, &commitment.id)?;
+            let mut next = commitment.clone();
+            if let Some(current) = current {
+                expect_revision("commitment", &next.id, expected_revision, current.revision)?;
+                next.revision = current.revision + 1;
+                next.updated_at = now_ms();
+                next.history = current.history.clone();
+                next.history.push(commitment_history(&next));
+            } else {
+                if expected_revision.is_some() {
+                    return Err(StoreError::not_found("Commitment not found."));
+                }
+                next.revision = 1;
+                next.updated_at = now_ms();
+                if next.history.is_empty() {
+                    next.history.push(commitment_history(&next));
+                }
+            }
+            session.put_record(KIND_COMMITMENT, &next.id, &next)?;
+            Ok(next)
+        })
+    }
+
+    pub fn list_commitments(&self) -> Result<Vec<Commitment>, StoreError> {
+        self.list_records(KIND_COMMITMENT)
+    }
+
+    pub fn delete_commitment(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_COMMITMENT, id)
+    }
+
+    pub fn save_project(
+        &self,
+        project: &Project,
+        expected_revision: Option<u32>,
+    ) -> Result<Project, StoreError> {
+        self.with_transaction(|session| {
+            let current: Option<Project> =
+                get_record_tx(session.tx, session.key, KIND_PROJECT, &project.id)?;
+            let mut next = project.clone();
+            if let Some(current) = current {
+                expect_revision("project", &next.id, expected_revision, current.revision)?;
+                next.revision = current.revision + 1;
+            } else {
+                if expected_revision.is_some() {
+                    return Err(StoreError::not_found("Project not found."));
+                }
+                next.revision = 1;
+            }
+            next.updated_at = now_ms();
+            session.put_record(KIND_PROJECT, &next.id, &next)?;
+            Ok(next)
+        })
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
+        self.list_records(KIND_PROJECT)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_PROJECT, id)
+    }
+
+    pub fn save_decision(&self, decision: &ProjectDecision) -> Result<(), StoreError> {
+        self.put_record(KIND_DECISION, &decision.id, decision)
+    }
+
+    pub fn list_decisions(&self) -> Result<Vec<ProjectDecision>, StoreError> {
+        self.list_records(KIND_DECISION)
+    }
+
+    pub fn delete_decision(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_DECISION, id)
+    }
+
+    pub fn save_coverage(&self, coverage: &SentCoverage) -> Result<(), StoreError> {
+        self.put_record(KIND_COVERAGE, &coverage.account_id, coverage)
+    }
+
+    pub fn list_coverage(&self) -> Result<Vec<SentCoverage>, StoreError> {
+        self.list_records(KIND_COVERAGE)
+    }
+
+    pub fn save_agent_grant(&self, grant: &AgentGrant) -> Result<(), StoreError> {
+        self.put_record(KIND_AGENT, &grant.id, grant)
+    }
+
+    pub fn list_agent_grants(&self) -> Result<Vec<AgentGrant>, StoreError> {
+        self.list_records(KIND_AGENT)
+    }
+
+    pub fn delete_agent_grant(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_AGENT, id)
+    }
+
+    pub fn save_agent_proposal(&self, proposal: &AgentProposal) -> Result<(), StoreError> {
+        self.put_record(KIND_PROPOSAL, &proposal.id, proposal)
+    }
+
+    pub fn list_agent_proposals(&self) -> Result<Vec<AgentProposal>, StoreError> {
+        self.list_records(KIND_PROPOSAL)
+    }
+
+    pub fn delete_agent_proposal(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_PROPOSAL, id)
+    }
+
+    pub fn workspace(&self) -> Result<Workspace, StoreError> {
+        Ok(Workspace {
+            commitments: self.list_commitments()?,
+            projects: self.list_projects()?,
+            decisions: self.list_decisions()?,
+            coverage: self.list_coverage()?,
+            proposals: self.list_agent_proposals()?,
+        })
+    }
+
+    // Calendar events and local work sessions
+
+    pub fn save_calendar_event(
+        &self,
+        event: &CalendarEvent,
+        expected_revision: Option<u32>,
+    ) -> Result<CalendarEvent, StoreError> {
+        self.with_transaction(|session| {
+            validate_event_bounds(event)?;
+            let current: Option<CalendarEvent> =
+                get_record_tx(session.tx, session.key, KIND_CALENDAR_EVENT, &event.id)?;
+            let mut next = event.clone();
+            if let Some(current) = current {
+                expect_revision(
+                    "calendar event",
+                    &next.id,
+                    expected_revision,
+                    current.revision,
+                )?;
+                next.revision = current.revision + 1;
+            } else {
+                if expected_revision.is_some() {
+                    return Err(StoreError::not_found("Event not found."));
+                }
+                next.revision = 1;
+            }
+            next.updated_at = now_ms();
+            check_work_session_conflicts_tx(session.tx, session.key, &next)?;
+            session.put_record(KIND_CALENDAR_EVENT, &next.id, &next)?;
+            Ok(next)
+        })
+    }
+
+    pub fn get_calendar_event(&self, id: &str) -> Result<Option<CalendarEvent>, StoreError> {
+        self.get_record(KIND_CALENDAR_EVENT, id)
+    }
+
+    pub fn list_calendar_events(&self) -> Result<Vec<CalendarEvent>, StoreError> {
+        let mut events: Vec<CalendarEvent> = self.list_records(KIND_CALENDAR_EVENT)?;
+        events.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
+        Ok(events)
+    }
+
+    pub fn delete_calendar_event(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_CALENDAR_EVENT, id)
+    }
+
+    pub fn transition_work_session(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        status: emc2_core::WorkSessionStatus,
+    ) -> Result<CalendarEvent, StoreError> {
+        self.with_transaction(|session| {
+            let current: CalendarEvent =
+                get_record_tx(session.tx, session.key, KIND_CALENDAR_EVENT, id)?
+                    .ok_or_else(|| StoreError::not_found("Work session not found."))?;
+            if current.revision != expected_revision {
+                return Err(revision_conflict(
+                    "work session",
+                    id,
+                    expected_revision,
+                    current.revision,
+                ));
+            }
+            let Some(session_meta) = current.work_session.clone() else {
+                return Err(StoreError::conflict(
+                    "Work session metadata is unavailable.",
+                ));
+            };
+            if session_meta.status == emc2_core::WorkSessionStatus::Removed
+                || (status == emc2_core::WorkSessionStatus::Finished
+                    && session_meta.status != emc2_core::WorkSessionStatus::Planned)
+            {
+                return Err(StoreError::conflict(
+                    "This session is already finished or removed. Read its saved state.",
+                ));
+            }
+            let mut next = current.clone();
+            next.work_session = Some(emc2_core::WorkSession {
+                status,
+                ..session_meta
+            });
+            next.revision = current.revision + 1;
+            next.updated_at = now_ms();
+            session.put_record(KIND_CALENDAR_EVENT, id, &next)?;
+            Ok(next)
+        })
+    }
+
+    // Settings and metadata
+
+    pub fn get_mcp_settings(&self) -> Result<McpSettings, StoreError> {
+        Ok(self
+            .get_record::<McpSettings>(KIND_MCP, "settings")?
+            .unwrap_or(McpSettings {
+                enabled: false,
+                allow_sending: false,
+                token: None,
+                endpoint: None,
+            }))
+    }
+
+    pub fn save_mcp_settings(&self, settings: &McpSettings) -> Result<(), StoreError> {
+        self.put_record(KIND_MCP, "settings", settings)
+    }
+
+    pub fn get_compose_preferences(&self) -> Result<ComposePreferences, StoreError> {
+        Ok(self
+            .get_record::<ComposePreferences>(KIND_COMPOSE, "preferences")?
+            .unwrap_or_default())
+    }
+
+    pub fn save_compose_preferences(
+        &self,
+        preferences: &ComposePreferences,
+    ) -> Result<(), StoreError> {
+        self.put_record(KIND_COMPOSE, "preferences", preferences)
+    }
+
+    pub fn get_privacy_words(&self) -> Result<PrivacyWords, StoreError> {
+        Ok(self
+            .get_record::<PrivacyWords>(KIND_PRIVACY_WORDS, "words")?
+            .unwrap_or_default())
+    }
+
+    pub fn save_privacy_words(&self, words: &PrivacyWords) -> Result<(), StoreError> {
+        self.put_record(KIND_PRIVACY_WORDS, "words", words)
+    }
+
+    pub fn get_config(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        Ok(self
+            .get_record::<BTreeMap<String, String>>(KIND_CONFIG, "connection")?
+            .unwrap_or_default())
+    }
+
+    pub fn save_config(&self, config: &BTreeMap<String, String>) -> Result<(), StoreError> {
+        self.put_record(KIND_CONFIG, "connection", config)
+    }
+
+    pub fn get_last_sync(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .get_record::<MetaSync>(KIND_META, "sync")?
+            .map(|meta| meta.last_sync))
+    }
+
+    pub fn set_last_sync(&self, at: i64) -> Result<(), StoreError> {
+        self.put_record(KIND_META, "sync", &MetaSync { last_sync: at })
+    }
+
+    /// Populate an isolated store with the synthetic dataset. This writes the
+    /// fixture records directly and never touches a real profile directory.
+    pub fn seed_dataset(&self, dataset: &SyntheticDataset) -> Result<(), StoreError> {
+        self.with_transaction(|session| {
+            for account in &dataset.accounts {
+                let stored = StoredAccount {
+                    account: account.clone(),
+                    has_synced: Some(true),
+                    credentials: Default::default(),
+                };
+                session.put_record(KIND_ACCOUNT, &account.id, &stored)?;
+            }
+            for rule in &dataset.rules {
+                session.put_record(KIND_RULE, &rule.id, rule)?;
+            }
+            for mail in &dataset.messages {
+                put_mail_tx(session.tx, session.key, mail)?;
+            }
+            for label in &dataset.labels {
+                session.put_record(KIND_LABEL, &label_key(&label.account_id, &label.id), label)?;
+            }
+            for draft in &dataset.drafts {
+                session.put_record(KIND_DRAFT, &draft.id, draft)?;
+            }
+            for entry in &dataset.outbox {
+                session.put_record(KIND_OUTBOX, &entry.status.id, entry)?;
+            }
+            for commitment in &dataset.workspace.commitments {
+                session.put_record(KIND_COMMITMENT, &commitment.id, commitment)?;
+            }
+            for project in &dataset.workspace.projects {
+                session.put_record(KIND_PROJECT, &project.id, project)?;
+            }
+            for decision in &dataset.workspace.decisions {
+                session.put_record(KIND_DECISION, &decision.id, decision)?;
+            }
+            for coverage in &dataset.workspace.coverage {
+                session.put_record(KIND_COVERAGE, &coverage.account_id, coverage)?;
+            }
+            for proposal in &dataset.workspace.proposals {
+                session.put_record(KIND_PROPOSAL, &proposal.id, proposal)?;
+            }
+            for event in &dataset.calendar_events {
+                session.put_record(KIND_CALENDAR_EVENT, &event.id, event)?;
+            }
+            for contact in &dataset.contacts {
+                session.put_record(KIND_CONTACT, &contact.id, contact)?;
+            }
+            for recipient in &dataset.recent_recipients {
+                session.put_record(KIND_RECENT_RECIPIENT, &recipient.id, recipient)?;
+            }
+            for view in &dataset.saved_views {
+                session.put_record(KIND_SAVED_VIEW, &view.id, view)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn label_key(account_id: &str, label_id: &str) -> String {
+    format!("{account_id}:{label_id}")
+}
+
+fn require_account_tx(
+    conn: &Connection,
+    key: &DataKey,
+    account_id: &str,
+) -> Result<(), StoreError> {
+    if get_record_tx::<StoredAccount>(conn, key, KIND_ACCOUNT, account_id)?.is_none() {
+        return Err(StoreError::not_found("Account not found."));
+    }
+    Ok(())
+}
+
+pub(crate) fn put_mail_tx(conn: &Connection, key: &DataKey, mail: &Mail) -> Result<(), StoreError> {
+    let encrypted = encrypt_json(key, mail)?;
+    put_encrypted(conn, KIND_MAIL, &mail.id, &encrypted)?;
+    write_summary_tx(conn, key, mail, &encrypted)
+}
+
+fn write_summary_tx(
+    conn: &Connection,
+    key: &DataKey,
+    mail: &Mail,
+    encrypted_source: &str,
+) -> Result<(), StoreError> {
+    let rules: Vec<Rule> = list_records_tx(conn, key, KIND_RULE)?;
+    let stored = StoredMailSummary {
+        version: 1,
+        source_digest: sha256_hex(encrypted_source.as_bytes()),
+        rules_digest: rules_digest(&rules),
+        summary: mail_summary(mail, &rules),
+    };
+    put_record_tx(conn, key, KIND_MAIL_SUMMARY, &mail.id, &stored)?;
+    Ok(())
+}
+
+fn refresh_summaries_tx(conn: &Connection, key: &DataKey) -> Result<(), StoreError> {
+    let mails: Vec<Mail> = list_records_tx(conn, key, KIND_MAIL)?;
+    for mail in mails {
+        if let Some(encrypted) = raw_record(conn, KIND_MAIL, &mail.id)? {
+            write_summary_tx(conn, key, &mail, &encrypted)?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_contact_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|ch| !ch.is_whitespace() && !"<>(),;:".contains(ch))
+    };
+    value.len() <= 320
+        && valid_part(local)
+        && valid_part(domain)
+        && !domain.contains('@')
+        && domain.rsplit_once('.').is_some_and(|(_, suffix)| {
+            suffix.len() >= 2
+                && suffix
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        })
+}
+
+fn valid_contact_name(value: &str) -> bool {
+    value.chars().count() <= 200
+        && value
+            .chars()
+            .all(|ch| !ch.is_control() && ch != '\u{2028}' && ch != '\u{2029}')
+}
+
+fn validate_draft_content(content: &DraftContent, creating: bool) -> Result<(), StoreError> {
+    let invalid = || StoreError::invalid("Invalid draft request.");
+    if creating && content.invitation.is_some() {
+        return Err(StoreError::invalid(
+            "Prepare calendar drafts from their event or source email.",
+        ));
+    }
+    if content.to.len() > MAX_DRAFT_RECIPIENTS
+        || content.to.iter().any(|value| value.len() > 10_000)
+        || content.to.join(",").len() > 10_000
+        || content.cc.as_ref().is_some_and(|values| {
+            values.len() > MAX_DRAFT_RECIPIENTS || values.iter().any(|value| value.len() > 320)
+        })
+        || content.bcc.as_ref().is_some_and(|values| {
+            values.len() > MAX_DRAFT_RECIPIENTS || values.iter().any(|value| value.len() > 320)
+        })
+        || content.subject.len() > 998
+        || content.body.len() > 1_000_000
+        || content
+            .html
+            .as_ref()
+            .is_some_and(|value| value.len() > COMPOSE_HTML_LIMIT)
+        || content
+            .in_reply_to
+            .as_ref()
+            .is_some_and(|value| value.len() > 998)
+        || content
+            .thread_id
+            .as_ref()
+            .is_some_and(|value| value.len() > 100)
+        || content.references.as_ref().is_some_and(|values| {
+            values.len() > MAX_DRAFT_RECIPIENTS || values.iter().any(|value| value.len() > 998)
+        })
+        || content
+            .attachments
+            .as_ref()
+            .is_some_and(|values| values.len() > MAX_DRAFT_ATTACHMENT_COUNT)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn send_payload_from_draft(draft: &Draft) -> SendPayload {
+    SendPayload {
+        account_id: draft.account_id.clone(),
+        html: draft.html.clone(),
+        invitation: draft.invitation.clone(),
+        cc: draft.cc.clone(),
+        bcc: draft.bcc.clone(),
+        attachments: draft.attachments.clone(),
+        to: draft.to.clone(),
+        subject: draft.subject.clone(),
+        body: draft.body.clone(),
+        in_reply_to: draft.in_reply_to.clone(),
+        thread_id: draft.thread_id.clone(),
+        references: draft.references.clone(),
+        send_unknown: Some(draft.send_unknown),
+    }
+}
+
+fn require_future_schedule(at: i64, now: i64) -> Result<(), StoreError> {
+    if at <= now || at > now + 366 * DAY_MS {
+        return Err(StoreError::invalid("Choose a future time within one year."));
+    }
+    Ok(())
+}
+
+fn commitment_history(commitment: &Commitment) -> CommitmentChange {
+    CommitmentChange {
+        at: commitment.updated_at,
+        status: commitment.status,
+        due_at: commitment.due_at,
+        due_date: commitment.due_date.clone(),
+        follow_up_at: commitment.follow_up_at,
+        reason: commitment.reason.clone(),
+        text: commitment.text.clone(),
+        evidence_mail_ids: commitment.evidence_mail_ids.clone(),
+    }
+}
+
+fn raw_event_span(event: &CalendarEvent) -> Option<(i64, i64)> {
+    if event.all_day {
+        Some((parse_day(&event.start)?, parse_day(&event.end)?))
+    } else {
+        Some((
+            parse_event_instant(&event.start)?,
+            parse_event_instant(&event.end)?,
+        ))
+    }
+}
+
+fn validate_event_bounds(event: &CalendarEvent) -> Result<(), StoreError> {
+    let Some((start, end)) = raw_event_span(event) else {
+        return Err(StoreError::invalid(if event.all_day {
+            "All-day events need start and end dates."
+        } else {
+            "Timed events need start and end times."
+        }));
+    };
+    if end <= start {
+        return Err(StoreError::invalid("The event must end after it starts."));
+    }
+    if end - start > emc2_core::EVENT_MAX_DAYS as i64 * DAY_MS {
+        return Err(StoreError::invalid(format!(
+            "Events can last at most {} days.",
+            emc2_core::EVENT_MAX_DAYS
+        )));
+    }
+    Ok(())
+}
+
+fn parse_event_instant(value: &str) -> Option<i64> {
+    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(date.timestamp_millis());
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(|date| date.timestamp_millis())
+}
+
+fn parse_day(value: &str) -> Option<i64> {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(0, 0, 0)?
+        .and_utc()
+        .timestamp_millis()
+        .into()
+}
+
+fn event_span(event: &CalendarEvent) -> Option<(i64, i64)> {
+    if event.all_day {
+        Some((
+            parse_day(&event.start)? - DAY_MS / 2,
+            parse_day(&event.end)? + DAY_MS / 2,
+        ))
+    } else {
+        Some((
+            parse_event_instant(&event.start)?,
+            parse_event_instant(&event.end)?,
+        ))
+    }
+}
+
+fn event_implies_busy(event: &CalendarEvent) -> bool {
+    if event.source != CalendarEventSource::Local {
+        return false;
+    }
+    if let Some(session) = &event.work_session {
+        return session.status == emc2_core::WorkSessionStatus::Planned && session.busy;
+    }
+    event.cancelled != Some(true) && event.my_response != Some(CalendarResponse::Declined)
+}
+
+fn check_work_session_conflicts_tx(
+    conn: &Connection,
+    key: &DataKey,
+    event: &CalendarEvent,
+) -> Result<(), StoreError> {
+    let Some(session) = &event.work_session else {
+        return Ok(());
+    };
+    if event.source != CalendarEventSource::Local
+        || event.all_day
+        || session.status != emc2_core::WorkSessionStatus::Planned
+        || !session.busy
+    {
+        return Ok(());
+    }
+    let Some((start, end)) = event_span(event) else {
+        return Err(StoreError::invalid(
+            "Work sessions need start and end times.",
+        ));
+    };
+    for other in list_records_tx::<CalendarEvent>(conn, key, KIND_CALENDAR_EVENT)? {
+        if other.id == event.id || !event_implies_busy(&other) {
+            continue;
+        }
+        if let Some((other_start, other_end)) = event_span(&other)
+            && other_start < end
+            && other_end > start
+        {
+            return Err(StoreError::conflict(
+                "This time overlaps a busy local event. Google calendars are excluded. Choose another time or Free.",
+            ));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/emc2-core",
+    "crates/emc2-store",
+    "crates/emc2-mail",
+    "crates/emc2-app",
+]
+default-members = [
+    "crates/emc2-core",
+    "crates/emc2-store",
+    "crates/emc2-mail",
+    "crates/emc2-app",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+emc2-core = { path = "crates/emc2-core" }
+emc2-store = { path = "crates/emc2-store" }
+emc2-mail = { path = "crates/emc2-mail" }
+
+rune = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc", default-features = false }
+
+aes-gcm = "0.10.3"
+axum = "0.8.3"
+base64 = "0.22.1"
+chrono = { version = "0.4.40", features = ["serde"] }
+dirs = "6.0.0"
+imap = "2.4.1"
+keyring = "3.6.2"
+lettre = { version = "0.11.15", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+mail-parser = "0.10.1"
+native-tls = "0.2.14"
+rand = "0.8.5"
+regex = "1.11.1"
+reqwest = { version = "0.12.15", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.34.0", features = ["bundled"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.8"
+subtle = "2.6.1"
+thiserror = "2.0.12"
+tokio = { version = "1.44.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tracing = "0.1.41"
+unicode-normalization = "0.1.24"
+url = "2.5.4"
+uuid = { version = "1.16.0", features = ["v4", "serde"] }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

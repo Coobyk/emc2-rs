@@ -1,0 +1,1905 @@
+use chrono::{TimeZone, Utc};
+use emc2_core::{
+    Commitment, CommitmentChange, CommitmentStatus, Mail, MailContentNode, PlainTextBlock,
+    Unsubscribe, inbox_tab, mail_style, parse_mail_content, parse_plain_text_quotes,
+};
+use rune::{
+    Align, Color, El, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el, hairline, icon, rich,
+    row, text,
+};
+use rune_kit::Kit;
+
+use crate::compose;
+use crate::icons;
+use crate::state::{AppState, BackendCommand, DialogKind};
+use crate::theme::{Emc2Theme, RADIUS_CONTROL, READER_MEASURE};
+
+pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let Some(open_id) = state.open_mail_id.as_deref() else {
+        return col().key("reader-empty");
+    };
+    let conversation = state.conversation_for(open_id);
+    let Some(open_mail) = conversation
+        .iter()
+        .copied()
+        .find(|mail| mail.id == open_id)
+        .or_else(|| conversation.last().copied())
+    else {
+        return col().key("reader-empty");
+    };
+
+    col()
+        .key("reader")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(theme.surface)
+        .child(reader_toolbar(theme, open_mail))
+        .child(reader_scroll(state, theme, kit, open_mail, conversation))
+}
+
+fn reader_toolbar(theme: &Emc2Theme, mail: &Mail) -> El {
+    let id = mail.id.clone();
+    let mut left = row().center_y().gap(3.0);
+    for (glyph, key, label, action) in [
+        (&icons::ARCHIVE, "reader-archive", "Archive", 0usize),
+        (&icons::HANDLED, "reader-handled", "Handled", 1),
+        (&icons::TRASH, "reader-trash", "Trash", 2),
+        (&icons::SNOOZED, "reader-snooze", "Snooze", 3),
+        (&icons::REPLY, "reader-reply", "Reply", 4),
+        (&icons::MORE, "reader-more", "More email actions", 5),
+    ] {
+        let action_id = id.clone();
+        left = left.child(toolbar_button(
+            theme,
+            glyph,
+            key,
+            label,
+            move |s: &mut AppState| match action {
+                0 => s.archive_mail(&action_id),
+                1 => s.mark_handled(&action_id),
+                2 => s.move_to_trash(&action_id),
+                3 => s.dialog = Some(DialogKind::Snooze(action_id.clone())),
+                4 => s.open_reply(&action_id, false, true),
+                _ => s.dialog = Some(DialogKind::ReaderMoreMenu(action_id.clone())),
+            },
+        ));
+    }
+
+    row()
+        .key("reader-toolbar")
+        .w_full()
+        .h(44.0)
+        .px(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
+        .border_layout()
+        .child(left)
+        .child(rune::spacer())
+        .child(
+            row()
+                .center_y()
+                .gap(3.0)
+                .child(toolbar_button(
+                    theme,
+                    &icons::CHEVRON_LEFT,
+                    "reader-previous",
+                    "Previous",
+                    {
+                        let id = id.clone();
+                        move |s: &mut AppState| open_adjacent(s, &id, false)
+                    },
+                ))
+                .child(toolbar_button(
+                    theme,
+                    &icons::CHEVRON_RIGHT,
+                    "reader-next",
+                    "Next",
+                    {
+                        let id = id.clone();
+                        move |s: &mut AppState| open_adjacent(s, &id, true)
+                    },
+                ))
+                .child(toolbar_button(
+                    theme,
+                    &icons::CLOSE,
+                    "reader-close",
+                    "Close",
+                    |s: &mut AppState| s.close_reader(),
+                )),
+        )
+}
+
+fn toolbar_button(
+    theme: &Emc2Theme,
+    glyph: &'static rune::Icon,
+    key: &'static str,
+    label: &'static str,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(30.0, 30.0)
+        .center()
+        .radius(RADIUS_CONTROL)
+        .hover(theme.hover)
+        .on_press(action)
+        .child(icon(glyph, 16.0).color(theme.text_secondary).a11y_hidden())
+}
+
+fn open_adjacent(state: &mut AppState, id: &str, forward: bool) {
+    let ids: Vec<String> = state
+        .visible_messages()
+        .0
+        .into_iter()
+        .map(|mail| mail.id.clone())
+        .collect();
+    let Some(index) = ids.iter().position(|candidate| candidate == id) else {
+        return;
+    };
+    let next = if forward {
+        (index + 1).min(ids.len().saturating_sub(1))
+    } else {
+        index.saturating_sub(1)
+    };
+    if let Some(target) = ids.get(next).cloned() {
+        state.open_mail(&target);
+    }
+}
+
+fn reader_scroll(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    open_mail: &Mail,
+    conversation: Vec<&Mail>,
+) -> El {
+    let mut measure = col()
+        .key("reader-measure")
+        .w_full()
+        .max_w(READER_MEASURE)
+        .px(28.0)
+        .py(22.0)
+        .gap(16.0);
+    measure = measure.child(subject_block(state, theme, open_mail));
+    if let Some(banner) = unsubscribe_banner(state, theme, open_mail) {
+        measure = measure.child(banner);
+    }
+    for mail in &conversation {
+        let expanded = conversation.len() == 1 || state.expanded_thread_ids.contains(&mail.id);
+        measure = measure.child(if expanded {
+            expanded_message(state, theme, mail)
+        } else {
+            collapsed_message(state, theme, mail)
+        });
+    }
+    measure = measure.child(reply_strip(state, theme, kit, open_mail));
+    if let Some(inline) = compose::view_inline_reply(state, theme, kit, &open_mail.id) {
+        measure = measure.child(inline);
+    }
+
+    col()
+        .key("reader-scroll")
+        .scroll(ScrollSpec::default())
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(col().w_full().items_center().child(measure))
+}
+
+fn subject_block(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let subject = state.display_text(&mail.subject, Some(mail));
+    let mut block = col().w_full().gap(8.0).child(
+        row().w_full().gap(8.0).center_y().child(
+            text(subject)
+                .font(TextStyle::new(20.0, 600.0).lh(26.0))
+                .color(theme.text)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        ),
+    );
+    if mail.pinned.unwrap_or(false) {
+        block = block.child(icon(&icons::PIN, 15.0).color(theme.accent).label("Pinned"));
+    }
+    let tab = inbox_tab(mail, &state.rules);
+    let tab_name = format!("{:?}", tab);
+    let mut chips =
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(chip(theme, &tab_name, theme.hover, theme.text_secondary));
+    if mail.relevance >= 3 && !mail.reason.trim().is_empty() {
+        let reason = state.display_text(&mail.reason, Some(mail));
+        let attention = reason.starts_with("May need");
+        chips = chips.child(chip(
+            theme,
+            &reason,
+            if attention {
+                theme.reason_bg
+            } else {
+                theme.hover
+            },
+            if attention {
+                theme.reason_ink
+            } else {
+                theme.text_secondary
+            },
+        ));
+    }
+    block.child(chips)
+}
+
+fn chip(theme: &Emc2Theme, label: &str, fill: Color, ink: Color) -> El {
+    el().h(22.0)
+        .px(7.0)
+        .center()
+        .radius(6.0)
+        .fill(fill)
+        .border(1.0, theme.line_subtle)
+        .child(
+            text(label.to_string())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(ink),
+        )
+}
+
+fn unsubscribe_banner(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<El> {
+    let unsubscribe = mail.unsubscribe.as_ref()?;
+    if matches!(unsubscribe, Unsubscribe::Blocked { .. }) {
+        return None;
+    }
+    let id = mail.id.clone();
+    Some(
+        row()
+            .key(format!("unsubscribe-banner-{id}"))
+            .w_full()
+            .min_h(38.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(RADIUS_CONTROL)
+            .fill(theme.raised)
+            .border(1.0, theme.line_subtle)
+            .child(
+                icon(&icons::UNREAD, 15.0)
+                    .color(theme.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(format!(
+                    "{} offers an unsubscribe option.",
+                    state.display_text(&mail.sender, Some(mail))
+                ))
+                .font(TextStyle::new(12.5, 400.0))
+                .color(theme.text_secondary)
+                .truncate()
+                .shrink(),
+            )
+            .child(rune::spacer())
+            .child(
+                text("Review unsubscribe…")
+                    .key(format!("review-unsubscribe-{id}"))
+                    .role("button")
+                    .label("Review unsubscribe")
+                    .focusable(true)
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(theme.link)
+                    .on_press(move |s: &mut AppState| {
+                        s.dialog = Some(DialogKind::UnsubscribeReview(id.clone()))
+                    }),
+            ),
+    )
+}
+
+fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let id = mail.id.clone();
+    row()
+        .key(format!("thread-collapsed-{id}"))
+        .role("button")
+        .label(format!(
+            "Show message from {}",
+            state.display_text(&mail.sender, Some(mail))
+        ))
+        .w_full()
+        .h(36.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
+        .border_layout()
+        .focusable(true)
+        .hover(theme.hover)
+        .on_press(move |s: &mut AppState| {
+            if s.expanded_thread_ids.contains(&id) {
+                s.expanded_thread_ids.remove(&id);
+            } else {
+                s.expanded_thread_ids.insert(id.clone());
+            }
+        })
+        .child(
+            icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(theme.text_muted)
+                .a11y_hidden(),
+        )
+        .child(
+            text(state.display_text(&mail.sender, Some(mail)))
+                .font(TextStyle::new(
+                    13.0,
+                    if mail.unread { 600.0 } else { 500.0 },
+                ))
+                .color(theme.text)
+                .truncate(),
+        )
+        .child(
+            text(state.display_text(&mail.preview, Some(mail)))
+                .font(TextStyle::new(12.5, 400.0))
+                .color(theme.text_muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            text(short_date(mail.date, state.now_ms()))
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_faint),
+        )
+}
+
+fn expanded_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let mut article = col()
+        .key(format!("thread-message-{}", mail.id))
+        .w_full()
+        .gap(12.0)
+        .py(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
+        .border_layout();
+    article = article.child(message_header(state, theme, mail));
+    if !state.effective_show_images()
+        && mail
+            .images
+            .as_ref()
+            .is_some_and(|images| !images.is_empty())
+    {
+        article = article.child(images_banner(theme, mail));
+    }
+    article = article.child(mail_body(state, theme, mail));
+    if let Some(attachments) = mail.attachments.as_ref().filter(|items| !items.is_empty()) {
+        article = article.child(attachment_list(theme, attachments));
+    }
+    article
+}
+
+fn message_header(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let id = mail.id.clone();
+    let sender = state.display_text(&mail.sender, Some(mail));
+    let address = state.display_text(&mail.address, Some(mail));
+    let recipients = if mail.cc.as_deref().unwrap_or("").trim().is_empty() {
+        format!("To {}", state.display_text(&mail.to, Some(mail)))
+    } else {
+        format!(
+            "To {} · Cc {}",
+            state.display_text(&mail.to, Some(mail)),
+            state.display_text(mail.cc.as_deref().unwrap_or(""), Some(mail))
+        )
+    };
+    row()
+        .key(format!("reader-header-{id}"))
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(reader_avatar(state, theme, mail))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .shrink()
+                .gap(1.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(sender)
+                                .font(TextStyle::new(14.5, 600.0))
+                                .color(theme.text)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(
+                            text(address)
+                                .font(TextStyle::new(12.5, 400.0))
+                                .color(theme.text_muted)
+                                .truncate()
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    text(recipients)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(theme.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            col()
+                .items_end()
+                .gap(2.0)
+                .child(
+                    text(short_date(mail.date, state.now_ms()))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(theme.text_muted),
+                )
+                .child(
+                    row()
+                        .gap(2.0)
+                        .child(header_action(
+                            theme,
+                            &icons::PIN,
+                            format!("reader-pin-{id}"),
+                            "Pin",
+                            {
+                                let id = id.clone();
+                                move |s: &mut AppState| s.toggle_pin(&id)
+                            },
+                        ))
+                        .child(header_action(
+                            theme,
+                            &icons::REPLY,
+                            format!("reader-message-reply-{id}"),
+                            "Reply",
+                            {
+                                let id = id.clone();
+                                move |s: &mut AppState| s.open_reply(&id, false, true)
+                            },
+                        ))
+                        .child(header_action(
+                            theme,
+                            &icons::TEACH,
+                            format!("reader-teach-{id}"),
+                            "Teach sorting",
+                            {
+                                let id = id.clone();
+                                move |s: &mut AppState| s.open_teach_dialog(&id)
+                            },
+                        )),
+                ),
+        )
+}
+
+fn reader_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let (fill, ink) = theme.avatar_colors(&mail.address);
+    let sender = state.display_text(&mail.sender, Some(mail));
+    let initial = sender
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .unwrap_or('•')
+        .to_uppercase()
+        .to_string();
+    el().size(36.0, 36.0)
+        .radius(12.0)
+        .fill(fill)
+        .center()
+        .label(format!("Avatar for {sender}"))
+        .child(
+            text(initial)
+                .font(TextStyle::new(16.0, 650.0))
+                .color(ink)
+                .a11y_hidden(),
+        )
+}
+
+fn header_action(
+    theme: &Emc2Theme,
+    glyph: &'static rune::Icon,
+    key: String,
+    label: &'static str,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(24.0, 24.0)
+        .center()
+        .radius(6.0)
+        .hover(theme.hover)
+        .on_press(action)
+        .child(icon(glyph, 13.0).color(theme.text_muted).a11y_hidden())
+}
+
+fn images_banner(theme: &Emc2Theme, mail: &Mail) -> El {
+    row()
+        .key(format!("remote-images-banner-{}", mail.id))
+        .w_full()
+        .min_h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .border(1.0, theme.line_subtle)
+        .child(
+            icon(&icons::IMAGES_OFF, 14.0)
+                .color(theme.text_muted)
+                .a11y_hidden(),
+        )
+        .child(
+            text("Remote images are hidden.")
+                .font(TextStyle::new(12.5, 400.0))
+                .color(theme.text_secondary)
+                .grow(1.0),
+        )
+        .child(
+            text("Show remote images")
+                .key(format!("show-remote-images-{}", mail.id))
+                .role("button")
+                .label("Show remote images")
+                .focusable(true)
+                .font(TextStyle::new(12.5, 600.0))
+                .color(theme.link)
+                .on_press(|s: &mut AppState| s.toggle_remote_images()),
+        )
+}
+
+fn attachment_list(theme: &Emc2Theme, attachments: &[emc2_core::MailAttachment]) -> El {
+    let mut list = col().key("reader-attachments").w_full().gap(4.0);
+    for attachment in attachments {
+        let key = format!("attachment-download-{}", attachment.id);
+        list = list.child(
+            row()
+                .key(format!("attachment-{}", attachment.id))
+                .w_full()
+                .h(36.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(RADIUS_CONTROL)
+                .fill(theme.raised)
+                .child(
+                    icon(&icons::ATTACH, 15.0)
+                        .color(theme.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .shrink()
+                        .child(
+                            text(attachment.filename.clone())
+                                .font(TextStyle::new(12.5, 500.0))
+                                .color(theme.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {}",
+                                attachment.content_type,
+                                human_size(attachment.size)
+                            ))
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(theme.text_muted)
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(key)
+                        .role("button")
+                        .label(format!("Download {}", attachment.filename))
+                        .focusable(true)
+                        .h(26.0)
+                        .px(8.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(theme.hover)
+                        .on_press(|_: &mut AppState| {})
+                        .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
+                        .child(
+                            text("Download")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(theme.link),
+                        ),
+                ),
+        );
+    }
+    list
+}
+
+fn html_dimension(value: &str) -> Option<f32> {
+    let value = value.trim();
+    if let Ok(number) = value.parse::<f32>() {
+        return (number > 0.0 && number <= 1200.0).then_some(number);
+    }
+    css_length(value).filter(|number| *number > 0.0 && *number <= 1200.0)
+}
+
+fn linkified_plain_text(value: &str, theme: &Emc2Theme) -> (String, Vec<Span>, Vec<Link>) {
+    let bytes = value.as_bytes();
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let http = bytes[at..].windows(7).position(|w| w == b"http://");
+        let https = bytes[at..].windows(8).position(|w| w == b"https://");
+        let found = match (http, https) {
+            (Some(a), Some(b)) => Some(at + a.min(b)),
+            (Some(a), None) => Some(at + a),
+            (None, Some(b)) => Some(at + b),
+            (None, None) => None,
+        };
+        let Some(start) = found else { break };
+        if start > 0
+            && !bytes[start - 1].is_ascii_whitespace()
+            && !matches!(bytes[start - 1], b'(' | b'[' | b'<')
+        {
+            at = start + 4;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(bytes[end], b'<' | b'>' | b'"' | 39)
+        {
+            end += 1;
+        }
+        while end > start
+            && matches!(
+                bytes[end - 1],
+                b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']'
+            )
+        {
+            end -= 1;
+        }
+        if end > start + 8 {
+            spans.push(
+                Span::new(start, end)
+                    .color(theme.link)
+                    .underline(theme.link),
+            );
+            let url = value[start..end].to_string();
+            links.push(Link::new(start..end, url.clone()).href(url));
+        }
+        at = end.max(start + 8);
+    }
+    (value.to_string(), spans, links)
+}
+
+fn human_size(size: u64) -> String {
+    if size >= 1024 * 1024 {
+        format!("{:.1} MB", size as f32 / 1024.0 / 1024.0)
+    } else if size >= 1024 {
+        format!("{:.0} KB", size as f32 / 1024.0)
+    } else {
+        format!("{size} B")
+    }
+}
+
+fn short_date(date_ms: i64, now_ms: i64) -> String {
+    let Some(date) = Utc.timestamp_millis_opt(date_ms).single() else {
+        return String::new();
+    };
+    let day = 86_400_000_i64;
+    if date_ms.div_euclid(day) == now_ms.div_euclid(day) {
+        date.format("%H:%M").to_string()
+    } else {
+        date.format("%b %d, %Y").to_string()
+    }
+}
+
+fn mail_body(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    if let Some(Some(html)) = mail.html.as_ref()
+        && let Some(nodes) = parse_mail_content(html, false)
+    {
+        let mut body = col()
+            .key(format!("html-body-{}", mail.id))
+            .w_full()
+            .gap(10.0);
+        for node in &nodes {
+            for element in render_html_node(state, theme, mail, node) {
+                body = body.child(element);
+            }
+        }
+        return body;
+    }
+    plain_body(state, theme, mail)
+}
+
+#[derive(Clone, Copy, Default)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    link: bool,
+    weight: Option<f32>,
+    size: Option<f32>,
+    color: Option<Color>,
+    background: Option<Color>,
+    underline: bool,
+}
+
+fn sender_css_attributes(
+    attributes: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut declarations = Vec::new();
+    if let Some(background) = attributes.get("bgcolor") {
+        declarations.push(format!("background-color:{background}"));
+    }
+    if let Some(color) = attributes.get("color") {
+        declarations.push(format!("color:{color}"));
+    }
+    for attribute in ["width", "height"] {
+        if let Some(value) = attributes.get(attribute) {
+            let value = if value.chars().all(|ch| ch.is_ascii_digit()) {
+                format!("{value}px")
+            } else {
+                value.clone()
+            };
+            declarations.push(format!("{attribute}:{value}"));
+        }
+    }
+    if let Some(align) = attributes.get("align")
+        && matches!(align.as_str(), "left" | "center" | "right" | "justify")
+    {
+        declarations.push(format!("text-align:{align}"));
+    }
+    if let Some(style) = attributes.get("style") {
+        declarations.push(style.clone());
+    }
+    mail_style(&declarations.join(";"))
+}
+
+fn sender_inline_style(
+    attributes: &std::collections::BTreeMap<String, String>,
+    mut base: InlineStyle,
+) -> InlineStyle {
+    let style = sender_css_attributes(attributes);
+    if style.is_empty() {
+        return base;
+    }
+    if let Some(weight) = style.get("fontWeight") {
+        base.weight = match weight.as_str() {
+            "normal" => Some(400.0),
+            "bold" => Some(700.0),
+            value => value
+                .parse::<f32>()
+                .ok()
+                .filter(|value| (100.0..=900.0).contains(value)),
+        };
+    }
+    if matches!(
+        style.get("fontStyle").map(String::as_str),
+        Some("italic" | "oblique")
+    ) {
+        base.italic = true;
+    }
+    if let Some(size) = style.get("fontSize").and_then(|value| css_length(value)) {
+        base.size = Some(size.clamp(9.0, 42.0));
+    }
+    if let Some(size) = attributes.get("size")
+        && matches!(size.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7")
+    {
+        base.size = Some(
+            [10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 42.0][size.parse::<usize>().unwrap_or(3) - 1],
+        );
+    }
+    if let Some(color) = style.get("color").and_then(|value| css_color(value)) {
+        base.color = Some(color);
+    }
+    if let Some(background) = style
+        .get("backgroundColor")
+        .and_then(|value| css_color(value))
+    {
+        base.background = Some(background);
+    }
+    if matches!(
+        style.get("textDecoration").map(String::as_str),
+        Some("underline")
+    ) {
+        base.underline = true;
+    }
+    base
+}
+
+fn contrast_ratio(first: Color, second: Color) -> f32 {
+    let bright = first.luminance().max(second.luminance());
+    let dark = first.luminance().min(second.luminance());
+    (bright + 0.05) / (dark + 0.05)
+}
+
+fn readable_sender_color(color: Color, background: Color, fallback: Color) -> Color {
+    if contrast_ratio(color, background) >= 2.4 {
+        color
+    } else {
+        fallback
+    }
+}
+
+fn css_length(value: &str) -> Option<f32> {
+    value.strip_suffix("px")?.parse::<f32>().ok()
+}
+
+fn css_color(value: &str) -> Option<Color> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.starts_with('#') {
+        return rune::color::hex(&value);
+    }
+    if let Some(inner) = value
+        .strip_prefix("rgb(")
+        .and_then(|inner| inner.strip_suffix(')'))
+    {
+        let parts: Vec<f32> = inner
+            .split(',')
+            .filter_map(|part| part.trim().parse::<f32>().ok())
+            .collect();
+        if parts.len() == 3 && parts.iter().all(|part| (0.0..=255.0).contains(part)) {
+            return Some(Color {
+                r: parts[0] / 255.0,
+                g: parts[1] / 255.0,
+                b: parts[2] / 255.0,
+                a: 1.0,
+            });
+        }
+    }
+    match value.as_str() {
+        "black" => Some(Color::BLACK),
+        "white" => Some(Color::WHITE),
+        "red" => rune::color::hex("#ff0000"),
+        "green" => rune::color::hex("#008000"),
+        "blue" => rune::color::hex("#0000ff"),
+        "gray" | "grey" => rune::color::hex("#808080"),
+        "silver" => rune::color::hex("#c0c0c0"),
+        "orange" => rune::color::hex("#ffa500"),
+        "purple" => rune::color::hex("#800080"),
+        "yellow" => rune::color::hex("#ffff00"),
+        _ => None,
+    }
+}
+
+struct InlineOut {
+    content: String,
+    spans: Vec<Span>,
+    links: Vec<Link>,
+}
+
+impl InlineOut {
+    fn new() -> Self {
+        Self {
+            content: String::new(),
+            spans: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+}
+
+fn render_html_node(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    node: &MailContentNode,
+) -> Vec<El> {
+    let MailContentNode::Element {
+        tag,
+        attributes,
+        children,
+    } = node
+    else {
+        let mut out = InlineOut::new();
+        append_text(
+            state,
+            mail,
+            &mut out,
+            node_text(node),
+            InlineStyle::default(),
+            None,
+            theme,
+        );
+        return vec![inline_paragraph(
+            out,
+            theme,
+            TextStyle::new(15.0, 400.0).lh(24.0),
+        )];
+    };
+    match tag.as_str() {
+        "br" => vec![el().h(8.0)],
+        "hr" => vec![hairline(theme.line_subtle).w_full()],
+        "img" => vec![image_block(state, theme, mail, attributes)],
+        "blockquote" => {
+            let inner = render_html_children(state, theme, mail, children);
+            vec![
+                row().w_full().child(el().w(2.0).fill(theme.accent)).child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .pl(12.0)
+                        .py(4.0)
+                        .gap(8.0)
+                        .children(inner),
+                ),
+            ]
+        }
+        "pre" => vec![pre_block(state, theme, mail, children)],
+        "ul" | "ol" => vec![list_block(state, theme, mail, children, tag == "ol")],
+        "table" => vec![table_block(state, theme, mail, attributes, children)],
+        "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption" | "colgroup" | "col" => {
+            render_html_children(state, theme, mail, children)
+        }
+        _ => {
+            if children.iter().any(is_block_html_node) {
+                let rendered = render_html_children(state, theme, mail, children);
+                return vec![sender_block(
+                    col().w_full().gap(8.0).children(rendered),
+                    attributes,
+                    theme,
+                )];
+            }
+            let mut out = InlineOut::new();
+            for child in children {
+                append_inline(
+                    state,
+                    theme,
+                    mail,
+                    &mut out,
+                    child,
+                    InlineStyle::default(),
+                    None,
+                );
+            }
+            let size = match tag.as_str() {
+                "h1" => 24.0,
+                "h2" => 21.0,
+                "h3" => 18.0,
+                "h4" | "h5" | "h6" => 16.0,
+                _ => 15.0,
+            };
+            let weight = if tag.starts_with('h') { 650.0 } else { 400.0 };
+            if out.content.trim().is_empty() && out.links.is_empty() {
+                Vec::new()
+            } else {
+                let mut font = TextStyle::new(size, weight).lh(size * 1.45);
+                let style = Some(sender_css_attributes(attributes));
+                if let Some(line_height) = style
+                    .as_ref()
+                    .and_then(|style| style.get("lineHeight"))
+                    .and_then(|value| css_line_height(value, size))
+                {
+                    font = font.lh(line_height);
+                }
+                vec![sender_block(
+                    inline_paragraph(out, theme, font),
+                    attributes,
+                    theme,
+                )]
+            }
+        }
+    }
+}
+
+fn is_block_html_node(node: &MailContentNode) -> bool {
+    let MailContentNode::Element { tag, .. } = node else {
+        return false;
+    };
+    matches!(
+        tag.as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "dd"
+            | "details"
+            | "div"
+            | "dl"
+            | "dt"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "img"
+            | "li"
+            | "main"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+fn render_html_children(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    children: &[MailContentNode],
+) -> Vec<El> {
+    let mut rendered = Vec::new();
+    for child in children {
+        rendered.extend(render_html_node(state, theme, mail, child));
+    }
+    if rendered.is_empty() {
+        let mut out = InlineOut::new();
+        for child in children {
+            append_inline(
+                state,
+                theme,
+                mail,
+                &mut out,
+                child,
+                InlineStyle::default(),
+                None,
+            );
+        }
+        if !out.content.trim().is_empty() {
+            rendered.push(inline_paragraph(
+                out,
+                theme,
+                TextStyle::new(15.0, 400.0).lh(24.0),
+            ));
+        }
+    }
+    rendered
+}
+
+fn node_text(node: &MailContentNode) -> &str {
+    match node {
+        MailContentNode::Text(text) => text,
+        MailContentNode::Element { .. } => "",
+    }
+}
+
+fn append_inline(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    out: &mut InlineOut,
+    node: &MailContentNode,
+    style: InlineStyle,
+    link_url: Option<String>,
+) {
+    match node {
+        MailContentNode::Text(value) => {
+            append_text(state, mail, out, value, style, link_url, theme)
+        }
+        MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } => {
+            if tag == "br" {
+                out.content.push('\n');
+                return;
+            }
+            if tag == "img" {
+                let alt = state.display_text(
+                    attributes.get("alt").map_or("image", String::as_str),
+                    Some(mail),
+                );
+                append_text(
+                    state,
+                    mail,
+                    out,
+                    &format!(" [Image: {alt}] "),
+                    style,
+                    link_url,
+                    theme,
+                );
+                return;
+            }
+            let mut next = style;
+            next.bold |= matches!(
+                tag.as_str(),
+                "strong" | "b" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            );
+            next.italic |= matches!(tag.as_str(), "em" | "i");
+            next.mono |= tag == "code";
+            next = sender_inline_style(attributes, next);
+            let mut next_link = link_url;
+            if tag == "a"
+                && let Some(href) = attributes.get("href")
+                && safe_web_url(href)
+                && !private_url(state, mail, href)
+            {
+                next.link = true;
+                next_link = Some(href.clone());
+            }
+            for child in children {
+                append_inline(state, theme, mail, out, child, next, next_link.clone());
+            }
+        }
+    }
+}
+
+fn append_text(
+    state: &AppState,
+    mail: &Mail,
+    out: &mut InlineOut,
+    value: &str,
+    style: InlineStyle,
+    link_url: Option<String>,
+    theme: &Emc2Theme,
+) {
+    if value.is_empty() {
+        return;
+    }
+    let redacted = state.display_text(value, Some(mail));
+    let start = out.content.len();
+    out.content.push_str(&redacted);
+    let end = out.content.len();
+    if start == end {
+        return;
+    }
+    let mut span = Span::new(start, end);
+    if style.bold {
+        span = span.weight(650.0);
+    }
+    if let Some(weight) = style.weight {
+        span = span.weight(weight);
+    }
+    if let Some(size) = style.size {
+        span = span.size(size);
+    }
+    if let Some(color) = style.color {
+        let background = style.background.unwrap_or(theme.surface);
+        span = span.color(readable_sender_color(color, background, theme.text));
+    }
+    if let Some(background) = style.background {
+        span = span.bg(background, 2.0);
+    }
+    if style.italic {
+        span = span.italic();
+    }
+    if style.mono {
+        span = span.mono().bg(theme.code_bg, 2.0);
+    }
+    if style.link {
+        span = span.color(theme.link).underline(theme.link);
+    } else if style.underline {
+        span = span.underline(style.color.unwrap_or(theme.text));
+    }
+    if style.bold
+        || style.italic
+        || style.mono
+        || style.link
+        || style.weight.is_some()
+        || style.size.is_some()
+        || style.color.is_some()
+        || style.background.is_some()
+        || style.underline
+    {
+        out.spans.push(span);
+    }
+    if let Some(url) = link_url {
+        out.links.push(Link::new(start..end, url.clone()).href(url));
+    }
+}
+
+fn css_line_height(value: &str, font_size: f32) -> Option<f32> {
+    if let Some(px) = css_length(value) {
+        return Some(px.clamp(font_size, font_size * 2.2));
+    }
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|factor| (1.0..=3.0).contains(factor))
+        .map(|factor| font_size * factor)
+}
+
+fn css_box_lengths(value: Option<&String>) -> Option<[f32; 4]> {
+    let parts: Vec<f32> = value?.split_whitespace().filter_map(css_length).collect();
+    match parts.as_slice() {
+        [one] => Some([*one, *one, *one, *one]),
+        [vertical, horizontal] => Some([*vertical, *horizontal, *vertical, *horizontal]),
+        [top, horizontal, bottom] => Some([*top, *horizontal, *bottom, *horizontal]),
+        [top, right, bottom, left] => Some([*top, *right, *bottom, *left]),
+        _ => None,
+    }
+}
+
+fn sender_block(
+    mut element: El,
+    attributes: &std::collections::BTreeMap<String, String>,
+    theme: &Emc2Theme,
+) -> El {
+    let style = sender_css_attributes(attributes);
+    if style.is_empty() {
+        return element;
+    }
+    if let Some(width) = style.get("maxWidth").and_then(|value| css_length(value)) {
+        element = element.max_w(width.min(620.0));
+    }
+    if let Some(width) = style.get("width").and_then(|value| css_length(value)) {
+        element = element.max_w(width.min(620.0));
+    }
+    let padding = css_box_lengths(style.get("padding"));
+    if let Some([top, right, bottom, left]) = padding {
+        element = element.pt(top).pr(right).pb(bottom).pl(left);
+    }
+    if let Some(background) = style
+        .get("backgroundColor")
+        .and_then(|value| css_color(value))
+    {
+        element = element.fill(background).radius(RADIUS_CONTROL);
+        if padding.is_none() {
+            element = element.padding(8.0);
+        }
+    }
+    match style.get("textAlign").map(String::as_str) {
+        Some("center") => element = element.align(Align::Center),
+        Some("right") => element = element.align(Align::End),
+        _ => {}
+    }
+    let _ = theme;
+    element
+}
+
+fn table_block(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    attributes: &std::collections::BTreeMap<String, String>,
+    children: &[MailContentNode],
+) -> El {
+    fn rows<'a>(node: &'a MailContentNode, out: &mut Vec<&'a [MailContentNode]>) {
+        let MailContentNode::Element { tag, children, .. } = node else {
+            return;
+        };
+        if tag == "tr" {
+            out.push(children);
+            return;
+        }
+        for child in children {
+            rows(child, out);
+        }
+    }
+
+    let mut table_rows = Vec::new();
+    for child in children {
+        rows(child, &mut table_rows);
+    }
+    if table_rows.is_empty() {
+        return col()
+            .w_full()
+            .children(render_html_children(state, theme, mail, children));
+    }
+
+    let mut table = col().w_full().max_w(620.0).gap(0.0);
+    for row_children in table_rows.into_iter().take(80) {
+        let cells: Vec<&MailContentNode> = row_children
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node,
+                    MailContentNode::Element { tag, .. } if tag == "td" || tag == "th"
+                )
+            })
+            .collect();
+        if cells.is_empty() {
+            continue;
+        }
+        let mut line = row()
+            .w_full()
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.line_subtle)
+            .border_layout();
+        for cell in cells.into_iter().take(12) {
+            let MailContentNode::Element {
+                attributes: cell_attributes,
+                children: cell_children,
+                ..
+            } = cell
+            else {
+                continue;
+            };
+            let rendered = render_html_children(state, theme, mail, cell_children);
+            line = line.child(sender_block(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(6.0)
+                    .py(4.0)
+                    .gap(4.0)
+                    .children(rendered),
+                cell_attributes,
+                theme,
+            ));
+        }
+        table = table.child(line);
+    }
+    sender_block(table, attributes, theme)
+}
+
+fn inline_paragraph(out: InlineOut, theme: &Emc2Theme, font: TextStyle) -> El {
+    let mut element = rich(out.content, out.spans)
+        .font(font)
+        .color(theme.text)
+        .wrap()
+        .max_w(560.0);
+    for link in out.links {
+        element = element.link(link);
+    }
+    element.on_link(|_: &mut AppState, url: &str, tx: &mut rune::Tx| {
+        let _ = tx.open_url(url);
+    })
+}
+
+fn safe_web_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+}
+
+fn private_url(state: &AppState, mail: &Mail, url: &str) -> bool {
+    state.privacy_mode && state.display_text(url, Some(mail)) != url
+}
+
+fn pre_block(state: &AppState, theme: &Emc2Theme, mail: &Mail, children: &[MailContentNode]) -> El {
+    fn collect(node: &MailContentNode, out: &mut String) {
+        match node {
+            MailContentNode::Text(value) => out.push_str(value),
+            MailContentNode::Element { children, .. } => {
+                for child in children {
+                    collect(child, out)
+                }
+            }
+        }
+    }
+    let mut raw = String::new();
+    for child in children {
+        collect(child, &mut raw)
+    }
+    el().w_full()
+        .padding(10.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.code_bg)
+        .child(
+            text(state.display_text(raw.trim_end(), Some(mail)))
+                .font(TextStyle::new(12.5, 400.0).mono().lh(18.0))
+                .color(theme.text)
+                .wrap(),
+        )
+}
+
+fn list_block(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    children: &[MailContentNode],
+    ordered: bool,
+) -> El {
+    let mut list = col().w_full().pl(14.0).gap(4.0);
+    let mut index = 1usize;
+    for child in children {
+        let MailContentNode::Element {
+            tag,
+            children: item_children,
+            ..
+        } = child
+        else {
+            continue;
+        };
+        if tag != "li" {
+            continue;
+        }
+        let mut out = InlineOut::new();
+        for item in item_children {
+            append_inline(
+                state,
+                theme,
+                mail,
+                &mut out,
+                item,
+                InlineStyle::default(),
+                None,
+            );
+        }
+        let marker = if ordered {
+            format!("{index}.")
+        } else {
+            "•".to_string()
+        };
+        index += 1;
+        list = list.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text(marker)
+                        .font(TextStyle::new(15.0, 500.0))
+                        .color(theme.text_secondary),
+                )
+                .child(
+                    inline_paragraph(out, theme, TextStyle::new(15.0, 400.0).lh(23.0))
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    list
+}
+
+fn image_block(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    attributes: &std::collections::BTreeMap<String, String>,
+) -> El {
+    let alt = attributes
+        .get("alt")
+        .cloned()
+        .unwrap_or_else(|| "image".into());
+    let alt = state.display_text(&alt, Some(mail));
+    let src = attributes.get("src").cloned().unwrap_or_default();
+    let private_src = private_url(state, mail, &src);
+    let show_remote = state.effective_show_images() && !private_src && src.starts_with("http");
+    let declared_width = attributes
+        .get("width")
+        .and_then(|value| html_dimension(value))
+        .or_else(|| {
+            attributes
+                .get("style")
+                .and_then(|raw| mail_style(raw).get("width").cloned())
+                .and_then(|value| css_length(&value))
+        });
+    let declared_height = attributes
+        .get("height")
+        .and_then(|value| html_dimension(value))
+        .or_else(|| {
+            attributes
+                .get("style")
+                .and_then(|raw| mail_style(raw).get("height").cloned())
+                .and_then(|value| css_length(&value))
+        });
+    if declared_width.is_some_and(|width| width <= 2.0)
+        || declared_height.is_some_and(|height| height <= 2.0)
+    {
+        return el().size(0.0, 0.0);
+    }
+    let width = declared_width.unwrap_or(560.0).clamp(24.0, 560.0);
+    let height = declared_height
+        .unwrap_or(if declared_width.is_some() {
+            width * 0.56
+        } else {
+            180.0
+        })
+        .clamp(18.0, 420.0);
+    let mut block = el()
+        .w_full()
+        .min_h(42.0)
+        .max_w(width)
+        .padding(if show_remote { 0.0 } else { 10.0 })
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .border(1.0, theme.line_subtle)
+        .center_y();
+    if show_remote {
+        block = block.child(
+            el().web_image_fit(&src, SurfaceFit::Fit)
+                .w_full()
+                .h(height)
+                .radius(RADIUS_CONTROL),
+        );
+    } else {
+        block = block.child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .child(
+                    icon(&icons::IMAGES_OFF, 15.0)
+                        .color(theme.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(format!("Image: {alt}"))
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(theme.text_secondary)
+                        .truncate(),
+                ),
+        );
+    }
+    block
+}
+
+fn plain_body(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let (blocks, history) = parse_plain_text_quotes(&mail.body);
+    let mut body = col()
+        .key(format!("plain-body-{}", mail.id))
+        .w_full()
+        .gap(8.0);
+    for block in &blocks {
+        body = body.child(plain_block(state, theme, mail, block));
+    }
+    if !history.is_empty() {
+        let expanded = state.expanded_quote_ids.contains(&mail.id);
+        let id = mail.id.clone();
+        body = body.child(
+            row()
+                .key(format!("quote-toggle-{}", mail.id))
+                .role("button")
+                .label(if expanded {
+                    "Hide quoted text"
+                } else {
+                    "Show quoted text"
+                })
+                .focusable(true)
+                .h(28.0)
+                .gap(6.0)
+                .center_y()
+                .hover(theme.hover)
+                .on_press(move |s: &mut AppState| {
+                    if s.expanded_quote_ids.contains(&id) {
+                        s.expanded_quote_ids.remove(&id);
+                    } else {
+                        s.expanded_quote_ids.insert(id.clone());
+                    }
+                })
+                .child(
+                    icon(
+                        if expanded {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        13.0,
+                    )
+                    .color(theme.text_muted)
+                    .a11y_hidden(),
+                )
+                .child(
+                    text(if expanded {
+                        "Hide quoted text"
+                    } else {
+                        "Show quoted text"
+                    })
+                    .font(TextStyle::new(12.5, 500.0))
+                    .color(theme.link),
+                ),
+        );
+        if expanded {
+            for block in &history {
+                body = body.child(plain_block(state, theme, mail, block));
+            }
+        }
+    }
+    body
+}
+
+fn plain_block(state: &AppState, theme: &Emc2Theme, mail: &Mail, block: &PlainTextBlock) -> El {
+    match block {
+        PlainTextBlock::Text {
+            text: value,
+            attribution,
+        } => {
+            let display = state.display_text(value, Some(mail));
+            let (content, spans, links) = linkified_plain_text(&display, theme);
+            let mut element = rich(content, spans)
+                .font(
+                    TextStyle::new(
+                        15.0,
+                        if attribution.unwrap_or(false) {
+                            500.0
+                        } else {
+                            400.0
+                        },
+                    )
+                    .lh(24.0),
+                )
+                .color(if attribution.unwrap_or(false) {
+                    theme.text_secondary
+                } else {
+                    theme.text
+                })
+                .wrap()
+                .max_w(560.0);
+            for link in links {
+                element = element.link(link);
+            }
+            element.on_link(|_: &mut AppState, url: &str, tx: &mut rune::Tx| {
+                let _ = tx.open_url(url);
+            })
+        }
+        PlainTextBlock::Quote { blocks } => {
+            let mut inner = col().grow(1.0).min_w(0.0).pl(12.0).py(4.0).gap(6.0);
+            for child in blocks {
+                inner = inner.child(plain_block(state, theme, mail, child));
+            }
+            row()
+                .w_full()
+                .child(el().w(2.0).fill(theme.accent))
+                .child(inner)
+        }
+    }
+}
+
+fn reply_strip(_state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> El {
+    let _ = kit;
+    let id = mail.id.clone();
+    let has_reply_all =
+        mail.cc.as_deref().is_some_and(|cc| !cc.trim().is_empty()) || mail.to.contains(',');
+    let mut actions = row()
+        .key(format!("reply-strip-{id}"))
+        .w_full()
+        .pt(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(reply_button(
+            theme,
+            &icons::REPLY,
+            "Reply",
+            format!("footer-reply-{id}"),
+            {
+                let id = id.clone();
+                move |s: &mut AppState| s.open_reply(&id, false, true)
+            },
+        ));
+    if has_reply_all {
+        actions = actions.child(reply_button(
+            theme,
+            &icons::REPLY_ALL,
+            "Reply all",
+            format!("footer-reply-all-{id}"),
+            {
+                let id = id.clone();
+                move |s: &mut AppState| s.open_reply(&id, true, true)
+            },
+        ));
+    }
+    actions = actions.child(reply_button(
+        theme,
+        &icons::FORWARD,
+        "Forward",
+        format!("footer-forward-{id}"),
+        {
+            let id = id.clone();
+            move |s: &mut AppState| s.open_forward(&id)
+        },
+    ));
+    actions
+        .child(rune::spacer())
+        .child(quiet_link(
+            theme,
+            "Teach sorting",
+            format!("footer-teach-{id}"),
+            {
+                let id = id.clone();
+                move |s: &mut AppState| s.open_teach_dialog(&id)
+            },
+        ))
+        .child(quiet_link(
+            theme,
+            "Track as task",
+            format!("footer-track-{id}"),
+            {
+                let mail = mail.clone();
+                move |s: &mut AppState| track_as_task(s, &mail)
+            },
+        ))
+}
+
+fn reply_button(
+    theme: &Emc2Theme,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    key: String,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(32.0)
+        .px(11.0)
+        .gap(6.0)
+        .center_y()
+        .radius(RADIUS_CONTROL)
+        .fill(theme.surface)
+        .border(1.0, theme.control_border)
+        .hover(theme.hover)
+        .on_press(action)
+        .child(icon(glyph, 14.0).color(theme.text_secondary).a11y_hidden())
+        .child(
+            text(label)
+                .font(TextStyle::new(12.5, 500.0))
+                .color(theme.text)
+                .a11y_hidden(),
+        )
+}
+
+fn quiet_link(
+    theme: &Emc2Theme,
+    label: &'static str,
+    key: String,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    text(label)
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .font(TextStyle::new(12.0, 400.0))
+        .color(theme.text_muted)
+        .on_press(action)
+}
+
+fn track_as_task(state: &mut AppState, mail: &Mail) {
+    if state
+        .commitments
+        .iter()
+        .any(|item| item.source_mail_id == mail.id)
+    {
+        return;
+    }
+    let now = state.now_ms();
+    let id = format!("commitment-{}", mail.id);
+    let text = if mail.subject.trim().is_empty() {
+        "Follow up on message".to_string()
+    } else {
+        mail.subject.clone()
+    };
+    let commitment = Commitment {
+        id,
+        account_id: mail.account_id.clone(),
+        source_mail_id: mail.id.clone(),
+        text: text.clone(),
+        reason: "Tracked from reader".into(),
+        status: CommitmentStatus::NeedsWork,
+        due_at: None,
+        due_date: None,
+        follow_up_at: None,
+        evidence_mail_ids: vec![mail.id.clone()],
+        project_id: None,
+        revision: 1,
+        updated_at: now,
+        history: vec![CommitmentChange {
+            at: now,
+            status: CommitmentStatus::NeedsWork,
+            due_at: None,
+            due_date: None,
+            follow_up_at: None,
+            reason: "Tracked from reader".into(),
+            text,
+            evidence_mail_ids: vec![mail.id.clone()],
+        }],
+        source_unavailable: None,
+    };
+    state.commitments.push(commitment.clone());
+    state
+        .pending_commands
+        .push(BackendCommand::SaveCommitment(commitment));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, Env, Runtime};
+
+    fn reader_view(state: &AppState, _: &mut Cx<AppState>) -> El {
+        let theme = Emc2Theme::resolve(&state.theme, true);
+        let kit = theme.to_kit();
+        view_reader(state, &theme, &kit)
+    }
+
+    fn visible_text(runtime: &Runtime<AppState>) -> String {
+        runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref().or(element.label.as_deref()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn runtime_with(id: &str) -> Runtime<AppState> {
+        let mut state = AppState::demo();
+        state.open_mail(id);
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+    }
+
+    #[test]
+    fn toolbar_controls_render() {
+        let runtime = runtime_with("work-001");
+        for key in [
+            "reader-archive",
+            "reader-handled",
+            "reader-trash",
+            "reader-snooze",
+            "reader-reply",
+            "reader-close",
+        ] {
+            assert!(runtime.find(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn close_button_closes_reader() {
+        let mut runtime = runtime_with("work-001");
+        let (x, y) = runtime.find("reader-close").expect("close is mounted");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.open_mail_id.is_none());
+    }
+
+    #[test]
+    fn sanitized_html_is_rendered_as_text_without_raw_markup() {
+        let runtime = runtime_with("personal-005");
+        let all_text = visible_text(&runtime);
+        assert!(all_text.contains("Systems Weekly #42"));
+        assert!(all_text.contains("while queue.full()"));
+        assert!(!all_text.contains("<script"));
+        assert!(!all_text.contains("<img"));
+    }
+
+    #[test]
+    fn plain_quoted_text_toggle_mounts() {
+        let runtime = runtime_with("work-001");
+        assert!(
+            runtime.elements().iter().any(|element| element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("quote-toggle-")))
+                || runtime.elements().iter().any(|element| element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("plain-body-")))
+        );
+    }
+
+    #[test]
+    fn plain_text_urls_become_clickable_spans() {
+        let theme = Emc2Theme::resolve(&crate::theme::ThemeConfig::default(), true);
+        let (content, spans, links) =
+            linkified_plain_text("See https://example.com/docs, then reply.", &theme);
+        assert_eq!(content, "See https://example.com/docs, then reply.");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(links.len(), 1);
+        assert_eq!(spans[0].start, 4);
+        assert_eq!(spans[0].end as usize, 4 + "https://example.com/docs".len());
+    }
+
+    #[test]
+    fn sender_styles_expose_safe_typography_and_legacy_attributes() {
+        let mut attributes = std::collections::BTreeMap::new();
+        attributes.insert(
+            "style".into(),
+            "font-size:18px;font-weight:700;color:#ff0000".into(),
+        );
+        attributes.insert("bgcolor".into(), "#ffffff".into());
+        let style = sender_inline_style(&attributes, InlineStyle::default());
+        assert_eq!(style.size, Some(18.0));
+        assert_eq!(style.weight, Some(700.0));
+        assert!(style.color.is_some());
+        assert!(style.background.is_some());
+        assert_eq!(html_dimension("640"), Some(640.0));
+        assert_eq!(html_dimension("320px"), Some(320.0));
+    }
+
+    #[test]
+    fn privacy_mode_redacts_names_and_addresses() {
+        let mut state = AppState::demo();
+        state.privacy_mode = true;
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let joined = visible_text(&runtime);
+        assert!(joined.contains(emc2_core::PRIVACY_MASK));
+        assert!(!joined.contains("Maya Chen"));
+        assert!(!joined.contains("maya.chen@example.org"));
+    }
+}

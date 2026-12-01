@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+//! Pure domain types, classification, search, sanitization, privacy and workspace models for Emc².
+
+pub mod content;
+pub mod fixtures;
+pub mod inbox_tabs;
+pub mod privacy;
+pub mod rules;
+pub mod search;
+pub mod sorting;
+pub mod types;
+pub mod workspace;
+
+pub use content::*;
+pub use fixtures::*;
+pub use inbox_tabs::*;
+pub use privacy::*;
+pub use rules::*;
+pub use search::*;
+pub use sorting::*;
+pub use types::*;
+pub use workspace::*;
