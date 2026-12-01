@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -47,6 +47,9 @@ pub(crate) const KIND_COMPOSE: &str = "compose";
 pub(crate) const KIND_PRIVACY_WORDS: &str = "privacyWords";
 pub(crate) const KIND_CONFIG: &str = "config";
 pub(crate) const KIND_META: &str = "meta";
+pub(crate) const KIND_UPLOAD: &str = "upload";
+pub(crate) const KIND_ATTACHMENT_HOLD: &str = "attachmentHold";
+pub(crate) const KIND_MAINTENANCE: &str = "maintenance";
 
 const MAX_DRAFTS_PER_ACCOUNT: usize = 100;
 const MAX_OUTBOX_PER_ACCOUNT: usize = 100;
@@ -62,7 +65,9 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn lock(store: &Arc<Mutex<Connection>>) -> Result<MutexGuard<'_, Connection>, StoreError> {
+pub(crate) fn lock(
+    store: &Arc<Mutex<Connection>>,
+) -> Result<MutexGuard<'_, Connection>, StoreError> {
     store.lock().map_err(|_| StoreError::Poisoned)
 }
 
@@ -79,18 +84,159 @@ fn put_encrypted(
     Ok(())
 }
 
-fn put_record_tx<T: Serialize>(
+fn known_top_level_fields(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        KIND_ACCOUNT => Some(&[
+            "id",
+            "email",
+            "name",
+            "provider",
+            "error",
+            "syncFailure",
+            "syncWarning",
+            "syncStatus",
+            "hasSynced",
+            "credentials",
+        ]),
+        KIND_MAIL => Some(&[
+            "accountId",
+            "remoteId",
+            "id",
+            "messageId",
+            "receivedAt",
+            "from",
+            "address",
+            "to",
+            "cc",
+            "subject",
+            "preview",
+            "body",
+            "attachments",
+            "labels",
+            "direction",
+            "archived",
+            "threadId",
+            "category",
+            "relevance",
+            "reason",
+            "pinned",
+            "snoozedUntil",
+            "handled",
+        ]),
+        KIND_DRAFT => Some(&[
+            "calendarContext",
+            "id",
+            "accountId",
+            "revision",
+            "updatedAt",
+            "sendUnknown",
+            "html",
+            "invitation",
+            "cc",
+            "bcc",
+            "attachments",
+            "to",
+            "subject",
+            "body",
+            "inReplyTo",
+            "threadId",
+            "references",
+        ]),
+        KIND_OUTBOX => Some(&[
+            "id",
+            "accountId",
+            "sourceDraftId",
+            "sourceRevision",
+            "payload",
+            "draft",
+            "state",
+            "review",
+            "createdAt",
+            "updatedAt",
+            "dueAt",
+            "scheduledFor",
+            "providerReceipt",
+        ]),
+        KIND_PROPOSAL => Some(&[
+            "id",
+            "agentId",
+            "accountId",
+            "mailId",
+            "digest",
+            "status",
+            "payload",
+            "receipt",
+            "updatedAt",
+            "sourceFingerprint",
+            "sourceChange",
+            "sourceOrigin",
+        ]),
+        KIND_RULE => Some(&[
+            "createdAt",
+            "excludedMailIds",
+            "accountId",
+            "condition",
+            "id",
+            "sender",
+            "instruction",
+            "category",
+            "relevance",
+            "tab",
+            "agentId",
+        ]),
+        KIND_ATTACHMENT_HOLD => Some(&["id", "accountId", "attachments"]),
+        KIND_UPLOAD => Some(&[
+            "accountId",
+            "filename",
+            "contentType",
+            "size",
+            "reservedBytes",
+            "createdAt",
+            "complete",
+        ]),
+        _ => None,
+    }
+}
+
+fn merge_unknown_top_level_fields(
+    conn: &Connection,
+    key: &DataKey,
+    kind: &str,
+    id: &str,
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, StoreError> {
+    let Some(known) = known_top_level_fields(kind) else {
+        return Ok(value.clone());
+    };
+    let Some(mut object) = value.as_object().cloned() else {
+        return Ok(value.clone());
+    };
+    if let Some(encrypted) = raw_record(conn, kind, id)? {
+        let previous: serde_json::Value = decrypt_json(key, &encrypted)?;
+        if let Some(previous) = previous.as_object() {
+            for (field, old_value) in previous {
+                if !known.contains(&field.as_str()) && !object.contains_key(field) {
+                    object.insert(field.clone(), old_value.clone());
+                }
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(object))
+}
+
+pub(crate) fn put_record_tx<T: Serialize>(
     conn: &Connection,
     key: &DataKey,
     kind: &str,
     id: &str,
     value: &T,
 ) -> Result<String, StoreError> {
-    let encrypted = encrypt_json(key, value)?;
+    let plaintext = serde_json::to_value(value)?;
+    let plaintext = merge_unknown_top_level_fields(conn, key, kind, id, &plaintext)?;
+    let encrypted = encrypt_json(key, &plaintext)?;
     put_encrypted(conn, kind, id, &encrypted)?;
     Ok(encrypted)
 }
-
 fn raw_record(conn: &Connection, kind: &str, id: &str) -> Result<Option<String>, StoreError> {
     let mut statement = conn.prepare("SELECT value FROM records WHERE kind = ? AND id = ?")?;
     let mut rows = statement.query(params![kind, id])?;
@@ -125,7 +271,11 @@ pub(crate) fn list_records_tx<T: DeserializeOwned>(
     Ok(values)
 }
 
-fn delete_record_tx(conn: &Connection, kind: &str, id: &str) -> Result<bool, StoreError> {
+pub(crate) fn delete_record_tx(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+) -> Result<bool, StoreError> {
     Ok(conn.execute(
         "DELETE FROM records WHERE kind = ? AND id = ?",
         params![kind, id],
@@ -206,6 +356,23 @@ impl StoreSession<'_, '_> {
         get_record_tx(self.tx, self.key, kind, id)
     }
 
+    pub fn get_json_record(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        self.get_record(kind, id)
+    }
+
+    pub fn put_json_record(
+        &self,
+        kind: &str,
+        id: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.put_record(kind, id, value)
+    }
+
     pub fn delete_record(&self, kind: &str, id: &str) -> Result<bool, StoreError> {
         delete_record_tx(self.tx, kind, id)
     }
@@ -218,9 +385,18 @@ impl StoreSession<'_, '_> {
 /// Thread-safe handle to the encrypted SQLite store. Cloning shares the same
 /// connection and key; clones do not create additional profile access.
 #[derive(Clone)]
+pub(crate) struct BackupPreviewState {
+    pub token: String,
+    pub digest: String,
+    pub expires_at: i64,
+}
+
 pub struct MailStore {
-    conn: Arc<Mutex<Connection>>,
-    key: DataKey,
+    pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) key: DataKey,
+    pub(crate) active_uploads: Arc<Mutex<HashSet<String>>>,
+    pub(crate) attachment_readers: Arc<Mutex<HashMap<String, usize>>>,
+    pub(crate) backup_preview: Arc<Mutex<Option<BackupPreviewState>>>,
 }
 
 impl std::fmt::Debug for MailStore {
@@ -244,11 +420,14 @@ impl MailStore {
         let database = data_dir.join(DATABASE_FILE);
         let conn = Connection::open(&database)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(kind,id))",
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS attachment_chunks (id TEXT, seq INTEGER, value TEXT NOT NULL, PRIMARY KEY(id,seq))",
         )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             key,
+            active_uploads: Arc::new(Mutex::new(HashSet::new())),
+            attachment_readers: Arc::new(Mutex::new(HashMap::new())),
+            backup_preview: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -291,6 +470,23 @@ impl MailStore {
         get_record_tx(&guard, &self.key, kind, id)
     }
 
+    pub fn get_json_record(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        self.get_record(kind, id)
+    }
+
+    pub fn put_json_record(
+        &self,
+        kind: &str,
+        id: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.put_record(kind, id, value)
+    }
+
     pub fn delete_record(&self, kind: &str, id: &str) -> Result<bool, StoreError> {
         let guard = lock(&self.conn)?;
         delete_record_tx(&guard, kind, id)
@@ -326,6 +522,7 @@ impl MailStore {
         self.with_transaction(|session| {
             let removed = session.delete_record(KIND_ACCOUNT, id)?;
             if removed {
+                crate::attachments::remove_account_attachment_data_tx(session.tx, session.key, id)?;
                 for mail in session.list_records::<Mail>(KIND_MAIL)? {
                     if mail.account_id == id {
                         delete_attachment_records(session, &mail)?;
@@ -761,6 +958,14 @@ impl MailStore {
             }
             if send_payload_from_draft(&draft) != payload {
                 return Err(StoreError::conflict("Send must match the saved draft."));
+            }
+            if let Some(attachments) = payload.attachments.as_deref() {
+                crate::attachments::validate_attachment_refs_tx(
+                    session.tx,
+                    session.key,
+                    &payload.account_id,
+                    attachments,
+                )?;
             }
             if existing
                 .iter()
@@ -1423,6 +1628,11 @@ impl MailStore {
     }
 
     pub fn save_agent_proposal(&self, proposal: &AgentProposal) -> Result<(), StoreError> {
+        if proposal.digest != crate::proposals::proposal_content_digest(proposal) {
+            return Err(StoreError::invalid(
+                "Proposal digest does not match its immutable content.",
+            ));
+        }
         self.put_record(KIND_PROPOSAL, &proposal.id, proposal)
     }
 
@@ -1657,7 +1867,7 @@ fn label_key(account_id: &str, label_id: &str) -> String {
     format!("{account_id}:{label_id}")
 }
 
-fn require_account_tx(
+pub(crate) fn require_account_tx(
     conn: &Connection,
     key: &DataKey,
     account_id: &str,
@@ -1669,42 +1879,66 @@ fn require_account_tx(
 }
 
 pub(crate) fn put_mail_tx(conn: &Connection, key: &DataKey, mail: &Mail) -> Result<(), StoreError> {
-    if let Some(existing) = get_record_tx::<Mail>(conn, key, KIND_MAIL, &mail.id)? {
-        for attachment in existing.attachments.as_deref().unwrap_or(&[]) {
-            delete_record_tx(
-                conn,
-                KIND_ATTACHMENT,
-                &attachment_key(&mail.id, &attachment.id),
-            )?;
-        }
-    }
+    let existing = get_record_tx::<Mail>(conn, key, KIND_MAIL, &mail.id)?;
+    let existing_ids = existing
+        .as_ref()
+        .and_then(|mail| mail.attachments.as_ref())
+        .map(|attachments| {
+            attachments
+                .iter()
+                .map(|attachment| attachment.id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let mut stored_mail = mail.clone();
     if let Some(attachments) = stored_mail.attachments.as_mut() {
         for attachment in attachments {
-            let Some(bytes) = attachment.content.take() else {
-                continue;
-            };
-            if bytes.len() > 524_288 {
-                attachment.unavailable = Some(true);
-                continue;
+            let key_id = attachment_key(&mail.id, &attachment.id);
+            if let Some(bytes) = attachment.content.take() {
+                if bytes.len() > 524_288 {
+                    attachment.unavailable = Some(true);
+                    delete_record_tx(conn, KIND_ATTACHMENT, &key_id)?;
+                    continue;
+                }
+                put_record_tx(
+                    conn,
+                    key,
+                    KIND_ATTACHMENT,
+                    &key_id,
+                    &StoredAttachment {
+                        account_id: mail.account_id.clone(),
+                        content: BASE64.encode(bytes),
+                    },
+                )?;
+                attachment.unavailable = None;
+            } else if raw_record(conn, KIND_ATTACHMENT, &key_id)?.is_some() {
+                attachment.unavailable = None;
+            } else {
+                delete_record_tx(conn, KIND_ATTACHMENT, &key_id)?;
             }
-            put_record_tx(
-                conn,
-                key,
-                KIND_ATTACHMENT,
-                &attachment_key(&mail.id, &attachment.id),
-                &StoredAttachment {
-                    account_id: mail.account_id.clone(),
-                    content: BASE64.encode(bytes),
-                },
-            )?;
         }
     }
-    let encrypted = encrypt_json(key, &stored_mail)?;
+    let incoming_ids = stored_mail
+        .attachments
+        .as_ref()
+        .map(|attachments| {
+            attachments
+                .iter()
+                .map(|attachment| attachment.id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    for old_id in existing_ids {
+        if !incoming_ids.contains(old_id.as_str()) {
+            delete_record_tx(conn, KIND_ATTACHMENT, &attachment_key(&mail.id, &old_id))?;
+        }
+    }
+    let plaintext = serde_json::to_value(&stored_mail)?;
+    let plaintext = merge_unknown_top_level_fields(conn, key, KIND_MAIL, &mail.id, &plaintext)?;
+    let encrypted = encrypt_json(key, &plaintext)?;
     put_encrypted(conn, KIND_MAIL, &mail.id, &encrypted)?;
     write_summary_tx(conn, key, &stored_mail, &encrypted)
 }
-
 fn attachment_key(mail_id: &str, attachment_id: &str) -> String {
     format!("{mail_id}:{attachment_id}")
 }

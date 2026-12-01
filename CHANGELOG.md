@@ -14,6 +14,10 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+### Added
+
+- The native Rust/Rune client now implements the audited mailbox, reader, composer, workspace, settings, dialog and menu behavior much more closely, including collision-resistant multi-account selection, strict send admission, validated mail content, encrypted compose/privacy/account preferences, and safer storage, synchronization, backup, MCP and assistant-proposal boundaries.
+
 ### Fixed
 
 - HTML mail images render as images again: remote images are fetched through the bounded public-HTTPS loader with consent and privacy controls, and embedded CID image bytes are stored encrypted for local decoding instead of appearing as `[Image: …]` text.

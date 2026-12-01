@@ -22,8 +22,8 @@ pub use emc2_core::ReadFilter;
 pub enum WorkView {
     #[default]
     Today,
-    Projects,
     Calendar,
+    Projects,
     AgentReview,
     Contacts,
 }
@@ -66,7 +66,7 @@ pub enum NavRoute {
 
 impl Default for NavRoute {
     fn default() -> Self {
-        Self::Mail(MailView::Inbox)
+        Self::Work(WorkView::Today)
     }
 }
 
@@ -92,6 +92,533 @@ pub enum ReaderToolbarMode {
     CompactOneRow,
     ActionsOnly,
     TwoRows,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadingLayout {
+    #[default]
+    Split,
+    Full,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrameInset {
+    #[default]
+    Inset,
+    Flush,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelevanceFilter {
+    #[default]
+    All,
+    Low,
+    Medium,
+    High,
+}
+
+impl RelevanceFilter {
+    pub fn matches(self, relevance: u8) -> bool {
+        match self {
+            Self::All => true,
+            Self::Low => relevance == 1,
+            Self::Medium => relevance == 2,
+            Self::High => relevance >= 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShellRegion {
+    #[default]
+    List,
+    Sidebar,
+    Search,
+    Reader,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum InteractionAction {
+    Next,
+    Previous,
+    Open,
+    Important,
+    Other,
+    Search,
+    Compose,
+    ForwardMail,
+    Reply,
+    Done,
+    Snooze,
+    SelectMail,
+    Pin,
+    ReplyAll,
+    Unread,
+    Inbox,
+    Read,
+    Teach,
+    Density,
+    Sidebar,
+    Privacy,
+    Settings,
+    Help,
+    Back,
+    Forward,
+    GoInbox,
+    GoSent,
+    GoDrafts,
+    GoAll,
+    GoPinned,
+    GoSnoozed,
+    ReturnToList,
+}
+
+impl InteractionAction {
+    pub const ALL: [Self; 32] = [
+        Self::Next,
+        Self::Previous,
+        Self::Open,
+        Self::Important,
+        Self::Other,
+        Self::Search,
+        Self::Compose,
+        Self::ForwardMail,
+        Self::Reply,
+        Self::Done,
+        Self::Snooze,
+        Self::SelectMail,
+        Self::Pin,
+        Self::ReplyAll,
+        Self::Unread,
+        Self::Inbox,
+        Self::Read,
+        Self::Teach,
+        Self::Density,
+        Self::Sidebar,
+        Self::Privacy,
+        Self::Settings,
+        Self::Help,
+        Self::Back,
+        Self::Forward,
+        Self::GoInbox,
+        Self::GoSent,
+        Self::GoDrafts,
+        Self::GoAll,
+        Self::GoPinned,
+        Self::GoSnoozed,
+        Self::ReturnToList,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Next => "Next email",
+            Self::Previous => "Previous email",
+            Self::Open => "Open email",
+            Self::Important => "Inbox",
+            Self::Other => "Next Inbox category",
+            Self::Search => "Search",
+            Self::Compose => "Compose",
+            Self::ForwardMail => "Forward message",
+            Self::Reply => "Reply",
+            Self::Done => "Archive",
+            Self::Snooze => "Snooze",
+            Self::SelectMail => "Toggle bulk selection",
+            Self::Pin => "Pin / unpin email",
+            Self::ReplyAll => "Reply all",
+            Self::Unread => "Mark as unread",
+            Self::Inbox => "Move to Inbox",
+            Self::Read => "Mark as read",
+            Self::Teach => "Teach sorting",
+            Self::Density => "Comfortable / Compact",
+            Self::Sidebar => "Show / hide sidebar",
+            Self::Privacy => "Hide personal information on / off",
+            Self::Settings => "Settings",
+            Self::Help => "Keyboard shortcuts",
+            Self::Back => "Back",
+            Self::Forward => "Forward",
+            Self::GoInbox => "Go to Inbox",
+            Self::GoSent => "Go to Sent",
+            Self::GoDrafts => "Go to Drafts",
+            Self::GoAll => "Go to All cached",
+            Self::GoPinned => "Go to Pinned",
+            Self::GoSnoozed => "Go to Snoozed",
+            Self::ReturnToList => "Return to email list",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShortcutBinding {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub meta: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+}
+
+impl ShortcutBinding {
+    pub fn new(key: &str) -> Self {
+        Self {
+            key: key.into(),
+            prefix: None,
+            ctrl: false,
+            meta: false,
+            alt: false,
+            shift: false,
+        }
+    }
+    pub fn shifted(key: &str) -> Self {
+        Self {
+            shift: true,
+            ..Self::new(key)
+        }
+    }
+    pub fn sequence(prefix: &str, key: &str) -> Self {
+        Self {
+            prefix: Some(prefix.into()),
+            ..Self::new(key)
+        }
+    }
+    pub fn alt(key: &str) -> Self {
+        Self {
+            alt: true,
+            ..Self::new(key)
+        }
+    }
+    pub fn canonical(mut self) -> Self {
+        self.prefix = self.prefix.map(|prefix| prefix.to_lowercase());
+        if self.key.chars().count() == 1 {
+            self.key = self.key.to_lowercase();
+        }
+        self.shift &= (self.key.chars().count() == 1
+            && self.key.chars().all(|c| c.is_ascii_alphabetic()))
+            || matches!(
+                self.key.as_str(),
+                "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Enter"
+            );
+        self
+    }
+    fn matches(&self, key: &Key, mods: Mods, sequence_prefix: Option<&str>) -> bool {
+        let binding = self.clone().canonical();
+        if binding.prefix.as_deref() != sequence_prefix {
+            return false;
+        }
+        let key_matches = match key {
+            Key::Text(text) if text.chars().count() == 1 => text.eq_ignore_ascii_case(&binding.key),
+            Key::Enter => binding.key == "Enter",
+            Key::Up => binding.key == "ArrowUp",
+            Key::Down => binding.key == "ArrowDown",
+            Key::Left => binding.key == "ArrowLeft",
+            Key::Right => binding.key == "ArrowRight",
+            _ => false,
+        };
+        key_matches
+            && mods.ctrl == binding.ctrl
+            && mods.logo == binding.meta
+            && mods.alt == binding.alt
+            && mods.shift == binding.shift
+    }
+    pub fn label(&self) -> String {
+        let binding = self.clone().canonical();
+        let key = match binding.key.as_str() {
+            "ArrowLeft" => "Left".into(),
+            "ArrowRight" => "Right".into(),
+            "ArrowUp" => "Up".into(),
+            "ArrowDown" => "Down".into(),
+            key if key.chars().count() == 1 => key.to_uppercase(),
+            key => key.to_string(),
+        };
+        let mut parts = Vec::new();
+        if binding.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if binding.meta {
+            parts.push("Cmd".to_string());
+        }
+        if binding.alt {
+            parts.push("Alt".to_string());
+        }
+        if binding.shift {
+            parts.push("Shift".to_string());
+        }
+        parts.push(key);
+        let chord = parts.join("+");
+        binding
+            .prefix
+            .map(|prefix| format!("{} then {chord}", prefix.to_uppercase()))
+            .unwrap_or(chord)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InteractionPreferences {
+    pub opening_single_click: bool,
+    pub mouse_history: bool,
+    pub touch_navigation: bool,
+    pub mail_gestures: bool,
+    pub shortcuts: BTreeMap<InteractionAction, ShortcutBinding>,
+}
+
+impl Default for InteractionPreferences {
+    fn default() -> Self {
+        use InteractionAction as A;
+        Self {
+            opening_single_click: false,
+            mouse_history: true,
+            touch_navigation: true,
+            mail_gestures: true,
+            shortcuts: BTreeMap::from([
+                (A::Next, ShortcutBinding::new("j")),
+                (A::Previous, ShortcutBinding::new("k")),
+                (A::Open, ShortcutBinding::new("o")),
+                (A::Important, ShortcutBinding::new("i")),
+                (A::Other, ShortcutBinding::shifted("o")),
+                (A::Search, ShortcutBinding::new("/")),
+                (A::Compose, ShortcutBinding::new("c")),
+                (A::ForwardMail, ShortcutBinding::new("f")),
+                (A::Reply, ShortcutBinding::new("r")),
+                (A::Done, ShortcutBinding::new("e")),
+                (A::Snooze, ShortcutBinding::new("b")),
+                (A::SelectMail, ShortcutBinding::new("x")),
+                (A::Pin, ShortcutBinding::new("s")),
+                (A::ReplyAll, ShortcutBinding::new("a")),
+                (A::Unread, ShortcutBinding::shifted("u")),
+                (A::Inbox, ShortcutBinding::new("v")),
+                (A::Read, ShortcutBinding::shifted("i")),
+                (A::Teach, ShortcutBinding::new("m")),
+                (A::Density, ShortcutBinding::new("d")),
+                (A::Sidebar, ShortcutBinding::new("[")),
+                (A::Privacy, ShortcutBinding::new("p")),
+                (A::Settings, ShortcutBinding::new(",")),
+                (A::Help, ShortcutBinding::new("?")),
+                (A::Back, ShortcutBinding::alt("ArrowLeft")),
+                (A::Forward, ShortcutBinding::alt("ArrowRight")),
+                (A::GoInbox, ShortcutBinding::sequence("g", "i")),
+                (A::GoSent, ShortcutBinding::sequence("g", "t")),
+                (A::GoDrafts, ShortcutBinding::sequence("g", "d")),
+                (A::GoAll, ShortcutBinding::sequence("g", "a")),
+                (A::GoPinned, ShortcutBinding::sequence("g", "s")),
+                (A::GoSnoozed, ShortcutBinding::sequence("g", "b")),
+                (A::ReturnToList, ShortcutBinding::new("u")),
+            ]),
+        }
+    }
+}
+
+impl InteractionPreferences {
+    pub fn binding(&self, action: InteractionAction) -> &ShortcutBinding {
+        static FALLBACK: std::sync::OnceLock<ShortcutBinding> = std::sync::OnceLock::new();
+        self.shortcuts
+            .get(&action)
+            .unwrap_or_else(|| FALLBACK.get_or_init(|| ShortcutBinding::new("")))
+    }
+    pub fn validate(&self) -> Option<String> {
+        InteractionAction::ALL
+            .iter()
+            .find_map(|action| validate_shortcut(*action, self.binding(*action), self))
+    }
+}
+
+pub fn validate_shortcut(
+    action: InteractionAction,
+    shortcut: &ShortcutBinding,
+    value: &InteractionPreferences,
+) -> Option<String> {
+    let binding = shortcut.clone().canonical();
+    if binding.key.is_empty() {
+        return Some("Choose a shortcut key.".into());
+    }
+    if binding.prefix.is_some() {
+        let valid =
+            binding.prefix.as_deref().is_some_and(|p| {
+                p.chars().count() == 1 && p.chars().all(|c| c.is_ascii_lowercase())
+            }) && binding.key.chars().count() == 1
+                && binding.key.chars().all(|c| c.is_ascii_lowercase())
+                && !binding.ctrl
+                && !binding.meta
+                && !binding.alt
+                && !binding.shift;
+        if !valid {
+            return Some("Sequences need two letters without modifiers.".into());
+        }
+    }
+    if binding.prefix.as_deref() == Some("t") {
+        return Some("T is reserved as the Teach sorting alias.".into());
+    }
+    let navigation = binding.alt
+        && !binding.ctrl
+        && !binding.meta
+        && !binding.shift
+        && matches!(binding.key.as_str(), "ArrowLeft" | "ArrowRight");
+    let simple = binding.key.chars().count() == 1
+        && binding
+            .key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || ",./;[]'\\?".contains(c));
+    if !(simple || matches!(binding.key.as_str(), "Enter" | "ArrowUp" | "ArrowDown") || navigation)
+    {
+        return Some("Choose a letter, punctuation key, Enter, or an arrow shortcut. Escape and editing keys are reserved.".into());
+    }
+    if binding.ctrl || binding.meta || (binding.alt && !navigation && !binding.shift) {
+        return Some("Command, Control, and Alt shortcuts are reserved for the system. Use a single key, Shift combination, or Alt+Left/Right.".into());
+    }
+    if binding.key.chars().count() == 1
+        && binding
+            .key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+        && !binding.shift
+        && !binding.alt
+    {
+        return Some("Number keys are reserved for account filters.".into());
+    }
+    if binding.prefix.is_none()
+        && binding.key == "t"
+        && !binding.shift
+        && !binding.alt
+        && action != InteractionAction::Teach
+    {
+        return Some("T is reserved as the Teach sorting alias.".into());
+    }
+    for other in InteractionAction::ALL {
+        if other == action {
+            continue;
+        }
+        let existing = value.binding(other).clone().canonical();
+        let same = existing == binding;
+        let blocked_prefix = binding.prefix.is_none()
+            && existing.prefix.as_deref() == Some(binding.key.as_str())
+            && !binding.shift
+            && !binding.alt;
+        let shadows_plain = binding.prefix.as_deref() == Some(existing.key.as_str())
+            && existing.prefix.is_none()
+            && !existing.shift
+            && !existing.alt;
+        if same || blocked_prefix || shadows_plain {
+            return Some(format!("Already used for {}.", other.label()));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavigationLocation {
+    pub route: NavRoute,
+    pub inbox_tab: InboxTab,
+    pub account_filter: Option<String>,
+    pub label_filter: Option<String>,
+    pub query: String,
+    pub read_filter: ReadFilter,
+    pub relevance_filter: RelevanceFilter,
+    pub mail_sort: MailSort,
+    pub selected_mail_id: Option<String>,
+    pub opened: bool,
+}
+
+impl NavigationLocation {
+    fn same_menu(&self, other: &Self) -> bool {
+        self.route == other.route
+            && self.inbox_tab == other.inbox_tab
+            && self.account_filter == other.account_filter
+            && self.label_filter == other.label_filter
+            && self.query == other.query
+            && self.read_filter == other.read_filter
+            && self.relevance_filter == other.relevance_filter
+            && self.mail_sort == other.mail_sort
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavigationHistory {
+    pub entries: Vec<NavigationLocation>,
+    pub index: usize,
+    pub editing_search: bool,
+    pub reader: Option<NavigationLocation>,
+}
+
+#[derive(Clone)]
+pub struct ShellPreferenceStore {
+    inner: Arc<std::sync::Mutex<rune::prefs::Prefs>>,
+}
+
+impl ShellPreferenceStore {
+    pub fn memory() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        }
+    }
+    pub fn open(app_id: &str) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::open(app_id))),
+        }
+    }
+    pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.inner.lock().ok()?.get(key)
+    }
+    pub fn set<T: serde::Serialize + ?Sized>(&self, key: &str, value: &T) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|mut prefs| prefs.set(key, value).is_ok())
+    }
+
+    pub fn set_value_async(&self, key: &str, value: serde_json::Value) {
+        let persistent = self
+            .inner
+            .lock()
+            .ok()
+            .is_some_and(|prefs| prefs.is_persistent());
+        if !persistent {
+            let _ = self.set(key, &value);
+            return;
+        }
+        let store = self.clone();
+        let key = key.to_string();
+        std::thread::spawn(move || {
+            let _ = store.set(&key, &value);
+        });
+    }
+}
+
+impl Default for ShellPreferenceStore {
+    fn default() -> Self {
+        Self::memory()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ShellPreferenceSnapshot {
+    theme: ThemeConfig,
+    sidebar_open: bool,
+    sidebar_folded: BTreeSet<String>,
+    reading_layout: ReadingLayout,
+    frame_inset: FrameInset,
+    privacy_mode: bool,
+    remote_images_default: bool,
+    single_click_open: bool,
+    keyboard_shortcuts_enabled: bool,
+    reader_toolbar_mode: ReaderToolbarMode,
+    interaction: InteractionPreferences,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -298,10 +825,17 @@ pub enum BackendCommand {
         smtp_port: Option<u16>,
     },
     RemoveAccount(String),
+    SyncAccount(String),
+    RenameAccount {
+        account_id: String,
+        name: Option<String>,
+    },
     SaveCommitment(Commitment),
     SaveProject(Project),
     SaveCalendarEvent(CalendarEvent),
     SaveContact(SavedContact),
+    SaveComposePreferences(ComposePreferences),
+    SavePrivacyWords(PrivacyWords),
     UpdateMcp(McpSettings),
     ApproveProposal(String),
     RejectProposal(String),
@@ -320,6 +854,15 @@ pub enum BackendCommand {
 #[derive(Clone)]
 pub struct AppState {
     pub search_edit: TextEdit,
+    pub search_applied: String,
+    pub search_pending: bool,
+    pub search_invalid: Option<String>,
+    pub search_typos: bool,
+    pub search_options_open: bool,
+    pub interaction: InteractionPreferences,
+    pub navigation: NavigationHistory,
+    pub focus_region: ShellRegion,
+    pub preference_store: ShellPreferenceStore,
     pub command_palette_edit: TextEdit,
     pub settings_filter_edit: TextEdit,
     pub contacts_search_edit: TextEdit,
@@ -352,10 +895,18 @@ pub struct AppState {
 
     pub theme: ThemeConfig,
     pub sidebar_open: bool,
+    pub sidebar_folded: BTreeSet<String>,
+    pub mobile_sidebar_open: bool,
+    pub settings_return_route: Option<NavRoute>,
+    pub settings_modal: bool,
+    pub reading_layout: ReadingLayout,
+    pub frame_inset: FrameInset,
     pub route: NavRoute,
     pub inbox_tab: InboxTab,
     pub account_filter: Option<String>,
+    pub label_filter: Option<String>,
     pub read_filter: ReadFilter,
+    pub relevance_filter: RelevanceFilter,
     pub mail_sort: MailSort,
     pub cursor_mail_id: Option<String>,
     pub open_mail_id: Option<String>,
@@ -387,6 +938,11 @@ pub struct AppState {
     /// When set, `now_ms` is deterministic. Demo and headless states set this;
     /// runtime states leave it empty and use UTC time.
     pub fixed_now_ms: Option<i64>,
+    search_seen_text: String,
+    search_edit_changed_ms: Option<i64>,
+    pending_sequence_prefix: Option<String>,
+    sequence_started_ms: Option<i64>,
+    saved_preferences: Option<ShellPreferenceSnapshot>,
     next_id: u64,
 }
 
@@ -437,8 +993,17 @@ impl AppState {
     fn new_shell(fixed_now_ms: Option<i64>, demo_mode: bool) -> Self {
         let now = fixed_now_ms.unwrap_or_else(real_now_ms);
         let (selected_calendar_day, calendar_month_year) = calendar_day(now);
-        Self {
+        let mut state = Self {
             search_edit: TextEdit::new(""),
+            search_applied: String::new(),
+            search_pending: false,
+            search_invalid: None,
+            search_typos: false,
+            search_options_open: false,
+            interaction: InteractionPreferences::default(),
+            navigation: NavigationHistory::default(),
+            focus_region: ShellRegion::List,
+            preference_store: ShellPreferenceStore::memory(),
             command_palette_edit: TextEdit::new(""),
             settings_filter_edit: TextEdit::new(""),
             contacts_search_edit: TextEdit::new(""),
@@ -474,10 +1039,18 @@ impl AppState {
             privacy_words: PrivacyWords::default(),
             theme: ThemeConfig::default(),
             sidebar_open: true,
-            route: NavRoute::Mail(MailView::Inbox),
+            sidebar_folded: BTreeSet::new(),
+            mobile_sidebar_open: false,
+            settings_return_route: None,
+            settings_modal: false,
+            reading_layout: ReadingLayout::Split,
+            frame_inset: FrameInset::Inset,
+            route: NavRoute::default(),
             inbox_tab: InboxTab::Primary,
             account_filter: None,
+            label_filter: None,
             read_filter: ReadFilter::All,
+            relevance_filter: RelevanceFilter::All,
             mail_sort: MailSort::Newest,
             cursor_mail_id: None,
             open_mail_id: None,
@@ -506,8 +1079,16 @@ impl AppState {
             image_cache: None,
             remote_images: BTreeMap::new(),
             fixed_now_ms,
+            search_seen_text: String::new(),
+            search_edit_changed_ms: None,
+            pending_sequence_prefix: None,
+            sequence_started_ms: None,
+            saved_preferences: None,
             next_id: 1,
-        }
+        };
+        let location = state.navigation_location();
+        state.navigation.entries.push(location);
+        state
     }
 
     fn set_calendar_day_from_now(&mut self, now: i64) {
@@ -518,6 +1099,532 @@ impl AppState {
 
     pub fn now_ms(&self) -> i64 {
         self.fixed_now_ms.unwrap_or_else(real_now_ms)
+    }
+
+    fn shell_preference_snapshot(&self) -> ShellPreferenceSnapshot {
+        ShellPreferenceSnapshot {
+            theme: self.theme,
+            sidebar_open: self.sidebar_open,
+            sidebar_folded: self.sidebar_folded.clone(),
+            reading_layout: self.reading_layout,
+            frame_inset: self.frame_inset,
+            privacy_mode: self.privacy_mode,
+            remote_images_default: self.remote_images_default,
+            single_click_open: self.single_click_open,
+            keyboard_shortcuts_enabled: self.keyboard_shortcuts_enabled,
+            reader_toolbar_mode: self.reader_toolbar_mode,
+            interaction: self.interaction.clone(),
+        }
+    }
+
+    pub fn install_shell_preferences(&mut self, store: ShellPreferenceStore) {
+        self.preference_store = store;
+        self.load_shell_preferences();
+        self.saved_preferences = Some(self.shell_preference_snapshot());
+    }
+
+    pub fn load_shell_preferences(&mut self) {
+        let store = self.preference_store.clone();
+        if let Some(value) = store.get::<bool>("sidebar-open") {
+            self.sidebar_open = value;
+        }
+        if let Some(value) = store.get::<BTreeSet<String>>("sidebar-folded") {
+            self.sidebar_folded = value;
+        }
+        if let Some(value) = store.get::<ReadingLayout>("reading-layout") {
+            self.reading_layout = value;
+        }
+        if let Some(value) = store.get::<FrameInset>("frame-inset") {
+            self.frame_inset = value;
+        }
+        if let Some(value) = store.get::<bool>("privacy-mode") {
+            self.privacy_mode = value;
+        }
+        if let Some(value) = store.get::<bool>("remote-images-default") {
+            self.remote_images_default = value;
+        }
+        if let Some(value) = store.get::<bool>("single-click-open") {
+            self.single_click_open = value;
+        }
+        if let Some(value) = store.get::<bool>("keyboard-shortcuts-enabled") {
+            self.keyboard_shortcuts_enabled = value;
+        }
+        if let Some(value) = store.get::<String>("reader-toolbar-mode") {
+            self.reader_toolbar_mode = match value.as_str() {
+                "actions-only" => ReaderToolbarMode::ActionsOnly,
+                "two-rows" => ReaderToolbarMode::TwoRows,
+                _ => ReaderToolbarMode::CompactOneRow,
+            };
+        }
+        if let Some(value) = store.get::<InteractionPreferences>("interaction")
+            && value.validate().is_none()
+        {
+            self.single_click_open = value.opening_single_click;
+            self.interaction = value;
+        }
+        self.interaction.opening_single_click = self.single_click_open;
+        if let Some(value) = store.get::<String>("appearance") {
+            self.theme.appearance = match value.as_str() {
+                "dark" => crate::theme::AppearanceMode::Dark,
+                "light" => crate::theme::AppearanceMode::Light,
+                _ => crate::theme::AppearanceMode::System,
+            };
+        }
+        if let Some(value) = store.get::<String>("density") {
+            self.theme.density = match value.as_str() {
+                "compact" => crate::theme::Density::Compact,
+                _ => crate::theme::Density::Comfortable,
+            };
+        }
+        if let Some(value) = store.get::<bool>("reduced-motion") {
+            self.theme.reduced_motion = value;
+        }
+        if let Some(value) = store.get::<f32>("font-scale") {
+            self.theme.font_scale = value.clamp(0.85, 1.5);
+        }
+    }
+
+    pub fn persist_shell_preferences_if_changed(&mut self) -> bool {
+        self.interaction.opening_single_click = self.single_click_open;
+        let snapshot = self.shell_preference_snapshot();
+        if self.saved_preferences.as_ref() == Some(&snapshot) {
+            return false;
+        }
+        let store = self.preference_store.clone();
+        fn put<T: serde::Serialize>(store: &ShellPreferenceStore, key: &str, value: &T) {
+            if let Ok(value) = serde_json::to_value(value) {
+                store.set_value_async(key, value);
+            }
+        }
+        put(&store, "sidebar-open", &snapshot.sidebar_open);
+        put(&store, "sidebar-folded", &snapshot.sidebar_folded);
+        put(&store, "reading-layout", &snapshot.reading_layout);
+        put(&store, "frame-inset", &snapshot.frame_inset);
+        put(&store, "privacy-mode", &snapshot.privacy_mode);
+        put(
+            &store,
+            "remote-images-default",
+            &snapshot.remote_images_default,
+        );
+        put(&store, "single-click-open", &snapshot.single_click_open);
+        put(
+            &store,
+            "keyboard-shortcuts-enabled",
+            &snapshot.keyboard_shortcuts_enabled,
+        );
+        put(
+            &store,
+            "reader-toolbar-mode",
+            &match snapshot.reader_toolbar_mode {
+                ReaderToolbarMode::CompactOneRow => "compact",
+                ReaderToolbarMode::ActionsOnly => "actions-only",
+                ReaderToolbarMode::TwoRows => "two-rows",
+            },
+        );
+        put(&store, "interaction", &snapshot.interaction);
+        put(
+            &store,
+            "appearance",
+            &match snapshot.theme.appearance {
+                crate::theme::AppearanceMode::System => "system",
+                crate::theme::AppearanceMode::Dark => "dark",
+                crate::theme::AppearanceMode::Light => "light",
+            },
+        );
+        put(
+            &store,
+            "density",
+            &match snapshot.theme.density {
+                crate::theme::Density::Comfortable => "comfortable",
+                crate::theme::Density::Compact => "compact",
+            },
+        );
+        put(&store, "reduced-motion", &snapshot.theme.reduced_motion);
+        put(&store, "font-scale", &snapshot.theme.font_scale);
+        self.saved_preferences = Some(snapshot);
+        true
+    }
+
+    pub fn navigation_location(&self) -> NavigationLocation {
+        NavigationLocation {
+            route: self.route,
+            inbox_tab: self.inbox_tab,
+            account_filter: self.account_filter.clone(),
+            label_filter: self.label_filter.clone(),
+            query: self.search_applied.clone(),
+            read_filter: self.read_filter,
+            relevance_filter: self.relevance_filter,
+            mail_sort: self.mail_sort,
+            selected_mail_id: self.cursor_mail_id.clone(),
+            opened: self.open_mail_id.is_some(),
+        }
+    }
+
+    fn update_history_selection(&mut self) {
+        if self.navigation.entries.is_empty() {
+            return;
+        }
+        let index = self.navigation.index.min(self.navigation.entries.len() - 1);
+        self.navigation.index = index;
+        self.navigation.entries[index].selected_mail_id = self.cursor_mail_id.clone();
+        self.navigation.entries[index].opened = self.open_mail_id.is_some();
+    }
+
+    pub fn record_navigation_visit(&mut self, search_edit: bool) {
+        let location = self.navigation_location();
+        if self.navigation.entries.is_empty() {
+            self.navigation.entries.push(location);
+            self.navigation.index = 0;
+            self.navigation.editing_search = search_edit;
+            return;
+        }
+        let index = self.navigation.index.min(self.navigation.entries.len() - 1);
+        self.navigation.index = index;
+        if self.navigation.entries[index].same_menu(&location) {
+            self.navigation.entries[index].selected_mail_id = location.selected_mail_id;
+            self.navigation.entries[index].opened = location.opened;
+            return;
+        }
+        if search_edit && self.navigation.editing_search {
+            self.navigation.entries[index] = location;
+        } else {
+            self.navigation.entries.truncate(index + 1);
+            self.navigation.entries.push(location);
+            self.navigation.index = self.navigation.entries.len() - 1;
+        }
+        self.navigation.editing_search = search_edit;
+        self.navigation.reader = None;
+    }
+
+    pub fn sync_external_navigation(&mut self) {
+        let location = self.navigation_location();
+        let missing = self.navigation.entries.is_empty();
+        let changed = !missing && {
+            let index = self.navigation.index.min(self.navigation.entries.len() - 1);
+            !self.navigation.entries[index].same_menu(&location)
+        };
+        if missing || changed {
+            self.record_navigation_visit(false);
+        } else {
+            self.update_history_selection();
+        }
+    }
+
+    pub fn navigate_to(&mut self, route: NavRoute) {
+        if let NavRoute::Settings(section) = route {
+            self.open_settings(section);
+            return;
+        }
+        self.route = route;
+        self.settings_modal = false;
+        if matches!(route, NavRoute::Mail(MailView::Inbox)) {
+            self.focus_region = ShellRegion::List;
+        }
+        self.record_navigation_visit(false);
+    }
+
+    pub fn set_account_filter_nav(&mut self, account_id: Option<String>) {
+        self.route = NavRoute::Mail(MailView::Inbox);
+        self.account_filter =
+            account_id.filter(|id| self.accounts.iter().any(|account| account.id == *id));
+        self.cursor_mail_id = None;
+        self.open_mail_id = None;
+        self.record_navigation_visit(false);
+    }
+
+    pub fn set_inbox_tab_nav(&mut self, tab: InboxTab) {
+        if self.route != NavRoute::Mail(MailView::Inbox) {
+            self.route = NavRoute::Mail(MailView::Inbox);
+        }
+        self.inbox_tab = tab;
+        self.record_navigation_visit(false);
+    }
+
+    pub fn open_settings(&mut self, section: SettingsSection) {
+        if !matches!(self.route, NavRoute::Settings(_)) {
+            self.settings_return_route = Some(self.route);
+        }
+        self.route = NavRoute::Settings(section);
+        self.settings_modal = true;
+        self.focus_region = ShellRegion::List;
+        self.record_navigation_visit(false);
+    }
+
+    pub fn close_settings(&mut self) {
+        if !self.settings_modal && !matches!(self.route, NavRoute::Settings(_)) {
+            return;
+        }
+        self.route = self
+            .settings_return_route
+            .unwrap_or(NavRoute::Work(WorkView::Today));
+        self.settings_return_route = None;
+        self.settings_modal = false;
+        self.record_navigation_visit(false);
+    }
+
+    fn apply_navigation_location(&mut self, location: &NavigationLocation) {
+        self.route = location.route;
+        self.inbox_tab = location.inbox_tab;
+        self.account_filter = location
+            .account_filter
+            .clone()
+            .filter(|id| self.accounts.iter().any(|account| account.id == *id));
+        self.label_filter = location.label_filter.clone();
+        self.search_applied = location.query.clone();
+        self.search_edit.replace_text(location.query.clone());
+        self.search_seen_text = location.query.clone();
+        self.search_pending = false;
+        self.search_edit_changed_ms = None;
+        self.read_filter = location.read_filter;
+        self.relevance_filter = location.relevance_filter;
+        self.mail_sort = location.mail_sort;
+        self.settings_modal = matches!(location.route, NavRoute::Settings(_));
+        if !self.settings_modal {
+            self.settings_return_route = None;
+        }
+        let selected_exists = location
+            .selected_mail_id
+            .as_ref()
+            .is_some_and(|id| self.messages.iter().any(|mail| mail.id == *id));
+        self.cursor_mail_id = if selected_exists {
+            location.selected_mail_id.clone()
+        } else {
+            None
+        };
+        self.open_mail_id = if location.opened && selected_exists {
+            location.selected_mail_id.clone()
+        } else {
+            None
+        };
+        if matches!(location.route, NavRoute::Settings(_)) {
+            self.cursor_mail_id = location.selected_mail_id.clone();
+            self.open_mail_id = if location.opened {
+                location.selected_mail_id.clone()
+            } else {
+                None
+            };
+        }
+        self.navigation.editing_search = false;
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.open_mail_id.is_some() || self.navigation.index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.navigation.reader.is_some()
+            || self.navigation.index + 1 < self.navigation.entries.len()
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if self.open_mail_id.is_some() && !matches!(self.route, NavRoute::Settings(_)) {
+            let mut location = self.navigation_location();
+            location.opened = true;
+            self.navigation.reader = Some(location);
+            self.close_reader();
+            return true;
+        }
+        if self.navigation.index == 0 {
+            return false;
+        }
+        self.update_history_selection();
+        self.navigation.index -= 1;
+        let location = self.navigation.entries[self.navigation.index].clone();
+        self.apply_navigation_location(&location);
+        self.navigation.reader = None;
+        true
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        if let Some(location) = self.navigation.reader.clone() {
+            self.apply_navigation_location(&location);
+            self.navigation.reader = None;
+            return true;
+        }
+        if self.navigation.index + 1 >= self.navigation.entries.len() {
+            return false;
+        }
+        self.update_history_selection();
+        self.navigation.index += 1;
+        let location = self.navigation.entries[self.navigation.index].clone();
+        self.apply_navigation_location(&location);
+        true
+    }
+
+    pub fn apply_search_text(&mut self, text: String, record_history: bool) {
+        let entering = !text.trim().is_empty()
+            && (self.search_applied.trim().is_empty() || !matches!(self.route, NavRoute::Mail(_)));
+        if entering {
+            self.route = NavRoute::Mail(MailView::AllCached);
+            self.settings_modal = false;
+            self.account_filter = None;
+            self.label_filter = None;
+            self.read_filter = ReadFilter::All;
+            self.relevance_filter = RelevanceFilter::All;
+            self.cursor_mail_id = None;
+            self.open_mail_id = None;
+        }
+        self.search_applied = text.clone();
+        self.search_seen_text = text;
+        self.search_pending = false;
+        self.search_edit_changed_ms = None;
+        let query = self.search_applied.trim();
+        if query.is_empty() {
+            self.search_invalid = None;
+            self.search_typos = false;
+        } else {
+            let exact = compile_mail_search(query, &self.accounts, false);
+            self.search_invalid = exact.error().map(str::to_string);
+            self.search_typos = self.search_invalid.is_none()
+                && exact.typo_eligible()
+                && !self.messages.iter().any(|mail| exact.matches(mail))
+                && {
+                    let fuzzy = compile_mail_search(query, &self.accounts, true);
+                    self.messages.iter().any(|mail| fuzzy.matches(mail))
+                };
+        }
+        if record_history {
+            self.record_navigation_visit(true);
+        }
+    }
+
+    pub fn set_search_text_programmatic(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.search_edit.replace_text(text.clone());
+        self.apply_search_text(text, false);
+    }
+
+    pub fn clear_search(&mut self) {
+        self.set_search_text_programmatic("");
+        self.search_options_open = false;
+        self.search_invalid = None;
+        self.search_typos = false;
+        self.record_navigation_visit(true);
+    }
+
+    pub fn poll_shell(&mut self, now_seconds: f32) -> bool {
+        let now_ms = (now_seconds * 1000.0) as i64;
+        let mut changed = false;
+        let text = self.search_edit.text.clone();
+        if text != self.search_seen_text {
+            self.search_seen_text = text;
+            self.search_edit_changed_ms = Some(now_ms);
+            self.search_pending = true;
+            changed = true;
+        }
+        if self.search_pending
+            && self
+                .search_edit_changed_ms
+                .is_some_and(|edited| now_ms.saturating_sub(edited) >= 120)
+        {
+            let text = self.search_edit.text.clone();
+            self.apply_search_text(text, true);
+            changed = true;
+        }
+        let before = self.navigation_location();
+        self.sync_external_navigation();
+        changed || self.navigation_location() != before
+    }
+
+    pub fn visible_inbox_count(&self) -> usize {
+        let now = self.now_ms();
+        self.messages
+            .iter()
+            .filter(|mail| self.mail_in_view(mail, MailView::Inbox, now))
+            .filter(|mail| {
+                self.account_filter
+                    .as_ref()
+                    .is_none_or(|account| *account == mail.account_id)
+            })
+            .count()
+    }
+
+    pub fn snoozed_count(&self) -> usize {
+        let now = self.now_ms();
+        self.messages
+            .iter()
+            .filter(|mail| self.mail_in_view(mail, MailView::Snoozed, now))
+            .count()
+    }
+
+    pub fn handled_count(&self) -> usize {
+        let now = self.now_ms();
+        self.messages
+            .iter()
+            .filter(|mail| self.mail_in_view(mail, MailView::Handled, now))
+            .count()
+    }
+
+    pub fn due_count(&self) -> Option<usize> {
+        let now = self.now_ms();
+        Some(
+            self.commitments
+                .iter()
+                .filter(|item| {
+                    self.account_filter
+                        .as_ref()
+                        .is_none_or(|account| *account == item.account_id)
+                        && !matches!(
+                            item.status,
+                            CommitmentStatus::Done | CommitmentStatus::Cancelled
+                        )
+                        && item.follow_up_at.is_some_and(|due| due <= now)
+                })
+                .count(),
+        )
+    }
+
+    pub fn account_attention_count(&self) -> usize {
+        self.accounts
+            .iter()
+            .filter(|account| {
+                account.error.is_some()
+                    || account.sync_failure.is_some()
+                    || account.sync_warning.is_some()
+            })
+            .count()
+    }
+
+    pub fn toggle_sidebar_fold(&mut self, section: impl Into<String>) {
+        let section = section.into();
+        if !self.sidebar_folded.remove(&section) {
+            self.sidebar_folded.insert(section);
+        }
+    }
+
+    pub fn cycle_focus_region(&mut self, backwards: bool) {
+        use ShellRegion as R;
+        let mut regions = Vec::with_capacity(4);
+        if self.sidebar_open {
+            regions.push(R::Sidebar);
+        }
+        regions.push(R::Search);
+        regions.push(R::List);
+        if self.open_mail_id.is_some() && self.reading_layout == ReadingLayout::Split {
+            regions.push(R::Reader);
+        }
+        if regions.is_empty() {
+            return;
+        }
+        let index = regions
+            .iter()
+            .position(|region| *region == self.focus_region);
+        let next = match index {
+            Some(index) if backwards => (index + regions.len() - 1) % regions.len(),
+            Some(index) => (index + 1) % regions.len(),
+            None if backwards => regions.len() - 1,
+            None => 0,
+        };
+        self.focus_region = regions[next];
+    }
+
+    pub fn focus_key_for_region(&self) -> &'static str {
+        match self.focus_region {
+            ShellRegion::Sidebar => "sidebar",
+            ShellRegion::Search => "toolbar-search",
+            ShellRegion::List => "mail-list-scroll",
+            ShellRegion::Reader => "reader-scroll",
+        }
     }
 
     pub fn effective_show_images(&self) -> bool {
@@ -670,8 +1777,11 @@ impl AppState {
     }
 
     pub fn visible_messages(&self) -> (Vec<&Mail>, bool) {
-        let NavRoute::Mail(view) = self.route else {
-            return (Vec::new(), false);
+        let view = match self.route {
+            NavRoute::Mail(view) => view,
+            // Mail-list tests and reader overlays can mount mail state without a mail route.
+            // Keep the historical inbox projection there while the shell itself defaults to Today.
+            _ => MailView::Inbox,
         };
         let now = self.now_ms();
         let mut result: Vec<&Mail> = self
@@ -687,24 +1797,22 @@ impl AppState {
                 ReadFilter::All => true,
                 ReadFilter::Unread => mail.unread,
             })
+            .filter(|mail| self.relevance_filter.matches(mail.relevance))
+            .filter(|mail| {
+                self.label_filter.as_ref().is_none_or(|label| {
+                    mail.label_ids
+                        .as_ref()
+                        .is_some_and(|labels| labels.iter().any(|item| item == label))
+                })
+            })
             .collect();
 
-        let query = self.search_edit.text.trim();
+        let query = self.search_applied.trim();
         let mut typo_fallback = false;
         if !query.is_empty() {
-            let exact = compile_mail_search(query, &self.accounts, false);
-            let exact_matches: Vec<&Mail> = result
-                .iter()
-                .copied()
-                .filter(|mail| exact.matches(mail))
-                .collect();
-            if exact_matches.is_empty() && exact.typo_eligible() {
-                let fuzzy = compile_mail_search(query, &self.accounts, true);
-                result.retain(|mail| fuzzy.matches(mail));
-                typo_fallback = true;
-            } else {
-                result = exact_matches;
-            }
+            let matcher = compile_mail_search(query, &self.accounts, self.search_typos);
+            result.retain(|mail| matcher.matches(mail));
+            typo_fallback = self.search_typos;
         }
 
         match self.mail_sort {
@@ -1531,6 +2639,7 @@ impl AppState {
         self.route = NavRoute::Mail(mail_view);
         self.inbox_tab = view.definition.tab;
         self.search_edit.replace_text(view.definition.query.clone());
+        self.apply_search_text(view.definition.query.clone(), false);
         self.account_filter = (!account_filter.is_empty()).then(|| account_filter.to_string());
         self.read_filter = view.definition.read_filter;
         self.mail_sort = match view.definition.sort {
@@ -1540,11 +2649,296 @@ impl AppState {
         };
         self.close_reader();
         self.selected_mail_ids.clear();
+        self.record_navigation_visit(false);
+    }
+
+    pub fn set_mail_unread(&mut self, mail_id: &str, unread: bool) {
+        let mut changed = false;
+        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
+            && mail.unread != unread
+        {
+            mail.unread = unread;
+            changed = true;
+        }
+        if changed {
+            self.save_mail_command(mail_id);
+        }
+    }
+
+    pub fn move_mail_to_inbox(&mut self, mail_id: &str) {
+        let mut changed = false;
+        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
+            && (mail.archived
+                || mail.handled.is_some()
+                || mail.snoozed_until.is_some()
+                || is_trash(mail))
+        {
+            mail.archived = false;
+            mail.handled = None;
+            mail.snoozed_until = None;
+            if let Some(mailbox) = mail.mailbox.as_mut()
+                && mailbox.path.eq_ignore_ascii_case("trash")
+            {
+                mailbox.path = "INBOX".into();
+            }
+            changed = true;
+        }
+        if changed {
+            self.save_mail_command(mail_id);
+        }
+    }
+
+    pub fn toggle_cursor_selection(&mut self) {
+        let Some(id) = self.cursor_mail_id.clone() else {
+            return;
+        };
+        if !self.selected_mail_ids.remove(&id) {
+            self.selected_mail_ids.insert(id);
+        }
+    }
+
+    pub fn toggle_density(&mut self) {
+        self.theme.density = match self.theme.density {
+            crate::theme::Density::Comfortable => crate::theme::Density::Compact,
+            crate::theme::Density::Compact => crate::theme::Density::Comfortable,
+        };
+    }
+
+    pub fn advance_inbox_tab(&mut self) {
+        use InboxTab as T;
+        const TABS: [T; 6] = [
+            T::Primary,
+            T::Social,
+            T::Promotions,
+            T::Newsletters,
+            T::Transactions,
+            T::Updates,
+        ];
+        let index = TABS
+            .iter()
+            .position(|tab| *tab == self.inbox_tab)
+            .unwrap_or(0);
+        self.set_inbox_tab_nav(TABS[(index + 1) % TABS.len()]);
+    }
+
+    fn mail_shortcut_scope(&self) -> bool {
+        matches!(self.route, NavRoute::Mail(view) if view != MailView::Drafts)
+            || (matches!(self.route, NavRoute::Work(_)) && self.open_mail_id.is_some())
+    }
+
+    fn run_interaction_action(&mut self, action: InteractionAction) -> bool {
+        use InteractionAction as A;
+        let mail_scope = self.mail_shortcut_scope();
+        match action {
+            A::Next if mail_scope => {
+                self.select_next_mail();
+                true
+            }
+            A::Previous if mail_scope => {
+                self.select_prev_mail();
+                true
+            }
+            A::Open if mail_scope => {
+                if let Some(id) = self.cursor_mail_id.clone() {
+                    self.open_mail(&id);
+                    self.focus_region = ShellRegion::Reader;
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Important => {
+                self.navigate_to(NavRoute::Mail(MailView::Inbox));
+                true
+            }
+            A::Other if self.route == NavRoute::Mail(MailView::Inbox) => {
+                self.advance_inbox_tab();
+                true
+            }
+            A::Search => {
+                self.search_edit.focused = true;
+                self.focus_region = ShellRegion::Search;
+                true
+            }
+            A::Compose => {
+                self.open_new_compose();
+                true
+            }
+            A::ForwardMail if mail_scope => {
+                if let Some(id) = self.action_mail_id() {
+                    self.open_forward(&id);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Reply if mail_scope => {
+                if let Some(id) = self.action_mail_id() {
+                    self.open_reply(&id, false, true);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::ReplyAll if mail_scope => {
+                if let Some(id) = self.action_mail_id() {
+                    self.open_reply(&id, true, true);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Done if mail_scope => {
+                if !self.selected_mail_ids.is_empty() {
+                    self.bulk_archive();
+                    true
+                } else if let Some(id) = self.action_mail_id() {
+                    self.archive_mail(&id);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Snooze if mail_scope => {
+                if let Some(id) = self.action_mail_id() {
+                    self.dialog = Some(DialogKind::Snooze(id));
+                    true
+                } else {
+                    false
+                }
+            }
+            A::SelectMail if mail_scope => {
+                self.toggle_cursor_selection();
+                true
+            }
+            A::Pin if mail_scope => {
+                if !self.selected_mail_ids.is_empty() {
+                    self.bulk_toggle_pin();
+                    true
+                } else if let Some(id) = self.action_mail_id() {
+                    self.toggle_pin(&id);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Unread if mail_scope => {
+                if !self.selected_mail_ids.is_empty() {
+                    self.bulk_mark_read(true);
+                    true
+                } else if let Some(id) = self.action_mail_id() {
+                    self.set_mail_unread(&id, true);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Read if mail_scope => {
+                if !self.selected_mail_ids.is_empty() {
+                    self.bulk_mark_read(false);
+                    true
+                } else if let Some(id) = self.action_mail_id() {
+                    self.set_mail_unread(&id, false);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Inbox if mail_scope => {
+                if let Some(id) = self.action_mail_id() {
+                    self.move_mail_to_inbox(&id);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Teach if mail_scope => {
+                if let Some(id) = self.action_mail_id() {
+                    self.open_teach_dialog(&id);
+                    true
+                } else {
+                    false
+                }
+            }
+            A::Density => {
+                self.toggle_density();
+                true
+            }
+            A::Sidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                true
+            }
+            A::Privacy => {
+                self.privacy_mode = !self.privacy_mode;
+                if self.privacy_mode {
+                    self.privacy_session_show_images = false;
+                }
+                true
+            }
+            A::Settings => {
+                let section = match self.route {
+                    NavRoute::Settings(section) => section,
+                    _ => SettingsSection::Interaction,
+                };
+                if self.settings_modal {
+                    self.close_settings();
+                } else {
+                    self.open_settings(section);
+                }
+                true
+            }
+            A::Help => {
+                self.dialog = Some(DialogKind::Shortcuts);
+                true
+            }
+            A::Back => self.go_back(),
+            A::Forward => self.go_forward(),
+            A::GoInbox => {
+                self.navigate_to(NavRoute::Mail(MailView::Inbox));
+                true
+            }
+            A::GoSent => {
+                self.navigate_to(NavRoute::Mail(MailView::Sent));
+                true
+            }
+            A::GoDrafts => {
+                self.navigate_to(NavRoute::Mail(MailView::Drafts));
+                true
+            }
+            A::GoAll => {
+                self.navigate_to(NavRoute::Mail(MailView::AllCached));
+                true
+            }
+            A::GoPinned => {
+                self.navigate_to(NavRoute::Mail(MailView::AllCached));
+                self.relevance_filter = RelevanceFilter::High;
+                self.record_navigation_visit(false);
+                true
+            }
+            A::GoSnoozed => {
+                self.navigate_to(NavRoute::Mail(MailView::Snoozed));
+                true
+            }
+            A::ReturnToList if self.open_mail_id.is_some() => {
+                self.close_reader();
+                self.focus_region = ShellRegion::List;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn handle_key_shortcut(&mut self, key: Key, mods: Mods) -> bool {
         if !self.keyboard_shortcuts_enabled {
             return false;
+        }
+        let now = self.now_ms();
+        if self
+            .sequence_started_ms
+            .is_some_and(|started| now.saturating_sub(started) > 1500)
+        {
+            self.pending_sequence_prefix = None;
+            self.sequence_started_ms = None;
         }
         let command_character = match &key {
             Key::Command(character) => Some(character.to_ascii_lowercase()),
@@ -1558,17 +2952,50 @@ impl AppState {
             _ => None,
         };
 
+        if key == Key::BrowserBack {
+            return self.go_back();
+        }
+        if key == Key::BrowserForward {
+            return self.go_forward();
+        }
+        if key == Key::Function(6) {
+            let scoped_out = self.dialog.is_some()
+                || self.compose.is_some()
+                || self.settings_modal
+                || (self.any_text_input_focused() && !self.search_edit.focused);
+            if !scoped_out {
+                self.cycle_focus_region(mods.shift);
+                return true;
+            }
+            return false;
+        }
         if command_character == Some('k')
             || (shortcut_modifier(mods) && text_character == Some('k'))
         {
-            self.dialog = Some(DialogKind::CommandPalette);
-            self.command_palette_edit.focused = true;
+            if matches!(self.dialog, Some(DialogKind::CommandPalette)) {
+                self.dialog = None;
+                self.command_palette_edit.focused = false;
+            } else {
+                self.dialog = Some(DialogKind::CommandPalette);
+                self.command_palette_edit.focused = true;
+            }
             return true;
         }
 
         if key == Key::Escape {
+            self.pending_sequence_prefix = None;
+            self.sequence_started_ms = None;
             if self.dialog.take().is_some() {
                 self.command_palette_edit.focused = false;
+                return true;
+            }
+            if self.settings_modal || matches!(self.route, NavRoute::Settings(_)) {
+                self.close_settings();
+                return true;
+            }
+            if self.search_edit.focused {
+                self.clear_search();
+                self.search_edit.focused = false;
                 return true;
             }
             if self.compose.is_some() {
@@ -1576,7 +3003,12 @@ impl AppState {
                 self.compose = None;
                 return true;
             }
+            if self.mobile_sidebar_open {
+                self.mobile_sidebar_open = false;
+                return true;
+            }
             if self.open_mail_id.take().is_some() {
+                self.focus_region = ShellRegion::List;
                 return true;
             }
             if !self.selected_mail_ids.is_empty() {
@@ -1604,54 +3036,121 @@ impl AppState {
             }
             return false;
         }
+        if shortcut_modifier(mods) && matches!(&key, Key::Text(text) if text == "=" || text == "+")
+        {
+            self.theme.font_scale = (self.theme.font_scale + 0.1).min(1.5);
+            return true;
+        }
+        if shortcut_modifier(mods) && matches!(&key, Key::Text(text) if text == "-") {
+            self.theme.font_scale = (self.theme.font_scale - 0.1).max(0.85);
+            return true;
+        }
+        if shortcut_modifier(mods) && matches!(&key, Key::Text(text) if text == "0") {
+            self.theme.font_scale = 1.0;
+            return true;
+        }
 
-        if key == Key::Down || text_character == Some('j') {
-            self.select_next_mail();
-            return true;
-        }
-        if key == Key::Up || text_character == Some('k') {
-            self.select_prev_mail();
-            return true;
-        }
-        if key == Key::Enter {
-            if let Some(id) = self.cursor_mail_id.clone() {
-                self.open_mail(&id);
+        if !mods.ctrl
+            && !mods.cmd
+            && !mods.alt
+            && !mods.logo
+            && !mods.shift
+            && let Key::Text(text) = &key
+            && text.chars().count() == 1
+            && let Some(digit) = text.chars().next().and_then(|c| c.to_digit(10))
+        {
+            if digit == 0 && self.route == NavRoute::Mail(MailView::Inbox) {
+                self.set_account_filter_nav(None);
                 return true;
             }
-            return false;
-        }
-        if text_character == Some('c') {
-            self.open_new_compose();
-            return true;
-        }
-        if text_character == Some('e') {
-            if let Some(id) = self.action_mail_id() {
-                self.archive_mail(&id);
+            let index = digit.saturating_sub(1) as usize;
+            if digit >= 1
+                && self.route == NavRoute::Mail(MailView::Inbox)
+                && index < self.accounts.len().min(9)
+            {
+                let id = self.accounts[index].id.clone();
+                self.set_account_filter_nav(Some(id));
                 return true;
             }
-            return false;
         }
-        if text_character == Some('r') {
-            if let Some(id) = self.action_mail_id() {
-                self.open_reply(&id, false, true);
-                return true;
+
+        if cfg!(target_os = "macos") && mods.cmd && !mods.alt && !mods.ctrl {
+            if matches!(&key, Key::Text(text) if text == "[") {
+                return self.go_back();
             }
-            return false;
-        }
-        if text_character == Some('s') {
-            if let Some(id) = self.action_mail_id() {
-                self.dialog = Some(DialogKind::Snooze(id));
-                return true;
+            if matches!(&key, Key::Text(text) if text == "]") {
+                return self.go_forward();
             }
-            return false;
         }
-        if matches!(&key, Key::Text(text) if text == "/") {
-            self.search_edit.focused = true;
+
+        if key == Key::Down {
+            return self.run_interaction_action(InteractionAction::Next);
+        }
+        if key == Key::Up {
+            return self.run_interaction_action(InteractionAction::Previous);
+        }
+
+        if let Some(prefix) = self.pending_sequence_prefix.clone() {
+            self.pending_sequence_prefix = None;
+            self.sequence_started_ms = None;
+            for action in InteractionAction::ALL {
+                if self
+                    .interaction
+                    .binding(action)
+                    .matches(&key, mods, Some(&prefix))
+                    && self.run_interaction_action(action)
+                {
+                    return true;
+                }
+            }
+            return text_character.is_some_and(|character| character.is_ascii_alphabetic());
+        }
+
+        if !mods.ctrl
+            && !mods.cmd
+            && !mods.alt
+            && !mods.logo
+            && !mods.shift
+            && text_character == Some('g')
+        {
+            self.pending_sequence_prefix = Some("g".into());
+            self.sequence_started_ms = Some(now);
             return true;
         }
-        if matches!(&key, Key::Text(text) if text == "?") {
-            self.dialog = Some(DialogKind::Shortcuts);
-            return true;
+
+        for action in InteractionAction::ALL {
+            if self.interaction.binding(action).prefix.is_none()
+                && self.interaction.binding(action).matches(&key, mods, None)
+                && self.run_interaction_action(action)
+            {
+                return true;
+            }
+        }
+
+        let open_default = self
+            .interaction
+            .binding(InteractionAction::Open)
+            .clone()
+            .canonical()
+            == ShortcutBinding::new("o").canonical();
+        if open_default && key == Key::Enter {
+            return self.run_interaction_action(InteractionAction::Open);
+        }
+        let teach_default = self
+            .interaction
+            .binding(InteractionAction::Teach)
+            .clone()
+            .canonical()
+            == ShortcutBinding::new("m").canonical();
+        if teach_default
+            && !mods.ctrl
+            && !mods.cmd
+            && !mods.alt
+            && !mods.logo
+            && !mods.shift
+            && text_character == Some('t')
+        {
+            return self.run_interaction_action(InteractionAction::Teach);
         }
         false
     }
@@ -2066,7 +3565,7 @@ mod tests {
     fn search_filters_and_uses_one_typo_fallback() {
         let mut state = AppState::demo();
         state.route = NavRoute::Mail(MailView::AllCached);
-        state.search_edit.replace_text("atlas");
+        state.apply_search_text("atlas".into(), false);
         let (exact, typo) = state.visible_messages();
         assert!(!exact.is_empty());
         assert!(!typo);
@@ -2076,7 +3575,7 @@ mod tests {
                 .any(|mail| mail.subject.to_lowercase().contains("atlas"))
         );
 
-        state.search_edit.replace_text("atlsa");
+        state.apply_search_text("atlsa".into(), false);
         let (fuzzy, typo) = state.visible_messages();
         assert!(typo);
         assert!(
@@ -2089,6 +3588,7 @@ mod tests {
     #[test]
     fn archive_pushes_save_command_and_undo_restores_message() {
         let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
         state.inbox_tab = InboxTab::Primary;
         let id = first_visible_id(&state);
         let command_start = state.pending_commands.len();
@@ -2127,6 +3627,7 @@ mod tests {
     #[test]
     fn mark_handled_leaves_inbox_without_archiving() {
         let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
         let id = first_visible_id(&state);
         state.mark_handled(&id);
         let mail = state
@@ -2298,6 +3799,7 @@ mod tests {
     #[test]
     fn keyboard_navigation_archive_reader_escape_and_command_palette_work() {
         let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
         assert!(state.handle_key_shortcut(key_text("j"), Mods::default()));
         let first = state.cursor_mail_id.clone().expect("j selects first row");
         assert!(state.handle_key_shortcut(key_text("j"), Mods::default()));
@@ -2329,6 +3831,11 @@ mod tests {
 
         assert!(state.handle_key_shortcut(Key::Command('k'), Mods::default()));
         assert_eq!(state.dialog, Some(DialogKind::CommandPalette));
+        assert!(state.handle_key_shortcut(Key::Command('k'), Mods::default()));
+        assert_eq!(state.dialog, None);
+        assert!(!state.command_palette_edit.focused);
+        assert!(state.handle_key_shortcut(Key::Command('k'), Mods::default()));
+        assert_eq!(state.dialog, Some(DialogKind::CommandPalette));
         assert!(state.handle_key_shortcut(Key::Escape, Mods::default()));
         assert_eq!(state.dialog, None);
     }
@@ -2341,5 +3848,221 @@ mod tests {
         state.search_edit.focused = false;
         assert!(state.handle_key_shortcut(key_text("?"), Mods::default()));
         assert_eq!(state.dialog, Some(DialogKind::Shortcuts));
+    }
+
+    #[test]
+    fn default_route_is_today_and_sidebar_counts_follow_original_truth() {
+        let state = AppState::demo();
+        assert_eq!(state.route, NavRoute::Work(WorkView::Today));
+        assert_eq!(NavRoute::default(), NavRoute::Work(WorkView::Today));
+        assert_eq!(
+            state.visible_inbox_count(),
+            state
+                .messages
+                .iter()
+                .filter(|mail| {
+                    !mail.archived
+                        && mail.handled.is_none()
+                        && mail.direction != Some(MailDirection::Sent)
+                        && !mail
+                            .mailbox
+                            .as_ref()
+                            .is_some_and(|mailbox| mailbox.path.eq_ignore_ascii_case("trash"))
+                        && mail
+                            .snoozed_until
+                            .is_none_or(|until| until <= state.now_ms())
+                })
+                .count()
+        );
+        assert!(state.due_count().is_some());
+    }
+
+    #[test]
+    fn navigation_history_coalesces_search_and_restores_reader_forward() {
+        let mut state = AppState::demo();
+        state.navigate_to(NavRoute::Mail(MailView::Inbox));
+        assert_eq!(state.navigation.entries.len(), 2);
+
+        state.apply_search_text("atlas".into(), true);
+        assert_eq!(state.route, NavRoute::Mail(MailView::AllCached));
+        assert_eq!(state.navigation.entries.len(), 3);
+        let id = state
+            .visible_messages()
+            .0
+            .first()
+            .map(|mail| mail.id.clone())
+            .expect("search result");
+        state.apply_search_text("atlas project".into(), true);
+        assert_eq!(
+            state.navigation.entries.len(),
+            3,
+            "continued search editing replaces the entry"
+        );
+        state.open_mail(&id);
+        assert!(state.can_go_back());
+        assert!(state.go_back());
+        assert_eq!(state.open_mail_id, None, "back first closes the reader");
+        assert!(state.can_go_forward());
+        assert!(state.go_forward());
+        assert_eq!(
+            state.open_mail_id.as_deref(),
+            Some(id.as_str()),
+            "forward restores the stashed reader"
+        );
+    }
+
+    #[test]
+    fn search_debounce_commits_after_120ms_and_invalid_queries_are_exposed() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.search_edit.replace_text("atlas");
+        state.search_pending = true;
+        state.search_edit_changed_ms = Some(1_000);
+        state.poll_shell(1.0);
+        assert!(state.search_pending);
+        assert!(state.search_applied.is_empty());
+        assert!(state.poll_shell(1.120));
+        assert_eq!(state.search_applied, "atlas");
+        assert_eq!(state.route, NavRoute::Mail(MailView::AllCached));
+
+        state.search_edit.replace_text("before:bad");
+        state.search_pending = true;
+        state.search_edit_changed_ms = Some(2_000);
+        state.poll_shell(2.0);
+        state.poll_shell(2.120);
+        assert!(state.search_invalid.is_some());
+    }
+
+    #[test]
+    fn shortcut_registry_uses_original_mail_actions_and_route_guards() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        assert!(state.handle_key_shortcut(key_text("j"), Mods::default()));
+        let id = state.cursor_mail_id.clone().expect("cursor");
+
+        assert!(state.handle_key_shortcut(key_text("s"), Mods::default()));
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == id)
+                .is_some_and(|mail| mail.pinned.unwrap_or(false))
+        );
+        assert!(state.handle_key_shortcut(key_text("b"), Mods::default()));
+        assert!(matches!(state.dialog, Some(DialogKind::Snooze(_))));
+        state.dialog = None;
+
+        state.route = NavRoute::Mail(MailView::Drafts);
+        let before = state.cursor_mail_id.clone();
+        assert!(!state.handle_key_shortcut(key_text("j"), Mods::default()));
+        assert_eq!(
+            state.cursor_mail_id, before,
+            "list movement is inert on Drafts"
+        );
+
+        state.route = NavRoute::Work(WorkView::Today);
+        assert!(state.handle_key_shortcut(key_text("g"), Mods::default()));
+        assert!(state.handle_key_shortcut(key_text("i"), Mods::default()));
+        assert_eq!(state.route, NavRoute::Mail(MailView::Inbox));
+    }
+
+    #[test]
+    fn shortcut_validation_rejects_conflicts_sequences_and_reserved_keys() {
+        let prefs = InteractionPreferences::default();
+        assert!(prefs.validate().is_none());
+        assert!(
+            validate_shortcut(InteractionAction::Next, &ShortcutBinding::new("k"), &prefs)
+                .is_some()
+        );
+        assert!(
+            validate_shortcut(
+                InteractionAction::Search,
+                &ShortcutBinding::new("1"),
+                &prefs
+            )
+            .is_some()
+        );
+        assert!(
+            validate_shortcut(
+                InteractionAction::Search,
+                &ShortcutBinding::sequence("t", "x"),
+                &prefs
+            )
+            .is_some()
+        );
+        assert!(
+            validate_shortcut(
+                InteractionAction::Search,
+                &ShortcutBinding::new("Escape"),
+                &prefs
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn settings_is_modal_history_state_and_restores_return_route() {
+        let mut state = AppState::demo();
+        state.navigate_to(NavRoute::Mail(MailView::Inbox));
+        state.open_settings(SettingsSection::Interaction);
+        assert_eq!(
+            state.route,
+            NavRoute::Settings(SettingsSection::Interaction)
+        );
+        assert!(state.settings_modal);
+        assert_eq!(
+            state.settings_return_route,
+            Some(NavRoute::Mail(MailView::Inbox))
+        );
+        state.close_settings();
+        assert_eq!(state.route, NavRoute::Mail(MailView::Inbox));
+        assert!(!state.settings_modal);
+    }
+
+    #[test]
+    fn shell_preferences_round_trip_through_store() {
+        let store = ShellPreferenceStore::memory();
+        let mut state = AppState::demo();
+        state.install_shell_preferences(store.clone());
+        state.sidebar_open = false;
+        state.sidebar_folded.insert("mail".into());
+        state.reading_layout = ReadingLayout::Full;
+        state.frame_inset = FrameInset::Flush;
+        state.single_click_open = true;
+        assert!(state.persist_shell_preferences_if_changed());
+
+        let mut restored = AppState::empty();
+        restored.install_shell_preferences(store);
+        assert!(!restored.sidebar_open);
+        assert!(restored.sidebar_folded.contains("mail"));
+        assert_eq!(restored.reading_layout, ReadingLayout::Full);
+        assert_eq!(restored.frame_inset, FrameInset::Flush);
+        assert!(restored.single_click_open);
+        assert!(restored.interaction.opening_single_click);
+    }
+
+    #[test]
+    fn f6_cycles_shell_regions() {
+        let mut state = AppState::demo();
+        assert_eq!(state.focus_region, ShellRegion::List);
+        assert!(state.handle_key_shortcut(Key::Function(6), Mods::default()));
+        assert_eq!(
+            state.focus_region,
+            ShellRegion::Sidebar,
+            "a closed reader is skipped"
+        );
+        assert!(state.handle_key_shortcut(
+            Key::Function(6),
+            Mods {
+                shift: true,
+                ..Mods::default()
+            }
+        ));
+        assert_eq!(state.focus_region, ShellRegion::List);
+        state.dialog = Some(DialogKind::Shortcuts);
+        assert!(
+            !state.handle_key_shortcut(Key::Function(6), Mods::default()),
+            "dialogs keep their focus scope"
+        );
     }
 }

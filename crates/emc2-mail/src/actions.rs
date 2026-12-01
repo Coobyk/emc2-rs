@@ -33,19 +33,22 @@ fn payload_content(payload: &SendPayload) -> DraftContent {
 /// Mail operations shared by the desktop API, outbox worker and MCP server.
 /// Provider mutations go through MailTransport; Handled, Snooze and Pin remain
 /// strictly local to this client.
-#[derive(Clone)]
 pub struct MailService {
-    store: MailStore,
+    store: Arc<MailStore>,
     transport: SharedTransport,
 }
 
 impl MailService {
     pub fn new(store: MailStore, transport: Arc<dyn MailTransport>) -> Self {
+        Self::new_shared(Arc::new(store), transport)
+    }
+
+    pub fn new_shared(store: Arc<MailStore>, transport: Arc<dyn MailTransport>) -> Self {
         Self { store, transport }
     }
 
     pub fn store(&self) -> &MailStore {
-        &self.store
+        self.store.as_ref()
     }
     pub fn transport(&self) -> &SharedTransport {
         &self.transport

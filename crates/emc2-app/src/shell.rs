@@ -1,12 +1,10 @@
-use emc2_core::{
-    Account, AgentProposalStatus, CommitmentStatus, Mail, MailDirection, provider_name,
-};
+use emc2_core::{Account, provider_name};
 use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, text, text_input};
 use rune_kit::{Kit, Loader};
 
 use crate::icons;
 use crate::state::{
-    AppState, BackendCommand, DialogKind, MailView, NavRoute, SettingsSection, WorkView,
+    AppState, BackendCommand, DialogKind, FrameInset, MailView, NavRoute, SettingsSection, WorkView,
 };
 use crate::theme::{
     BackdropMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE, RADIUS_PRIMARY,
@@ -62,64 +60,73 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
 
     let mut navigation = col().key("sidebar-nav-content").w_full().px(10.0).pb(10.0);
 
-    navigation = navigation.child(section_heading("Workspace", theme, kit));
-    for (key, glyph, label, route, count) in workspace_items(state) {
-        navigation = navigation.child(nav_item(
-            key,
-            glyph,
-            label,
-            count,
-            state.route == route,
-            theme,
-            kit,
-            move |s| navigate_to(s, route),
-        ));
+    navigation = navigation.child(fold_heading("workspace", "Workspace", state, theme, kit));
+    if !state.sidebar_folded.contains("workspace") {
+        for (key, glyph, label, route, count) in workspace_items(state) {
+            navigation = navigation.child(nav_item(
+                key,
+                glyph,
+                label,
+                count,
+                state.route == route,
+                theme,
+                kit,
+                move |s| navigate_to(s, route),
+            ));
+        }
     }
 
-    navigation = navigation.child(section_heading("Mail", theme, kit));
-    for (view, key, glyph, label, count) in mail_items(state) {
-        let route = NavRoute::Mail(view);
-        navigation = navigation.child(nav_item(
-            key,
-            glyph,
-            label,
-            count,
-            state.route == route,
-            theme,
-            kit,
-            move |s| navigate_to(s, route),
-        ));
+    navigation = navigation.child(fold_heading("mail", "Mail", state, theme, kit));
+    if !state.sidebar_folded.contains("mail") {
+        for (view, key, glyph, label, count) in mail_items(state) {
+            let route = NavRoute::Mail(view);
+            navigation = navigation.child(nav_item(
+                key,
+                glyph,
+                label,
+                count,
+                state.route == route,
+                theme,
+                kit,
+                move |s| navigate_to(s, route),
+            ));
+        }
     }
 
-    navigation = navigation.child(section_heading("Accounts", theme, kit));
-    navigation = navigation.child(account_item(state, None, theme, kit));
-    for (index, account) in state.accounts.iter().enumerate() {
-        navigation = navigation.child(account_item(state, Some((index, account)), theme, kit));
+    navigation = navigation.child(fold_heading("accounts", "Accounts", state, theme, kit));
+    if !state.sidebar_folded.contains("accounts") {
+        navigation = navigation.child(account_item(state, None, theme, kit));
+        for (index, account) in state.accounts.iter().enumerate() {
+            navigation = navigation.child(account_item(state, Some((index, account)), theme, kit));
+        }
+        navigation = navigation.child(
+            row()
+                .key("nav-connect-account")
+                .label("Connect account")
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .center_y()
+                .gap(8.0)
+                .radius(RADIUS_CONTROL)
+                .hover_fill(theme.hover)
+                .press_fill(theme.selected)
+                .focusable(true)
+                .child(icon(&icons::PLUS, 14.0).color(theme.text_muted))
+                .child(
+                    text("Connect account")
+                        .font(type_style(kit, 12.5, 500.0, theme))
+                        .color(theme.text_secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .on_press(|s: &mut AppState| {
+                    s.dialog = Some(DialogKind::ConnectAccount);
+                    s.mobile_sidebar_open = false;
+                }),
+        );
     }
-    navigation = navigation.child(
-        row()
-            .key("nav-connect-account")
-            .label("Connect account")
-            .w_full()
-            .h(30.0)
-            .px(8.0)
-            .center_y()
-            .gap(8.0)
-            .radius(RADIUS_CONTROL)
-            .hover_fill(theme.hover)
-            .press_fill(theme.selected)
-            .focusable(true)
-            .child(icon(&icons::PLUS, 14.0).color(theme.text_muted))
-            .child(
-                text("Connect account")
-                    .font(type_style(kit, 12.5, 500.0, theme))
-                    .color(theme.text_secondary)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .on_press(|s: &mut AppState| s.dialog = Some(DialogKind::ConnectAccount)),
-    );
 
     if !state.saved_views.is_empty() {
         navigation = navigation.child(section_heading("Saved views", theme, kit));
@@ -148,7 +155,10 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                             .min_w(0.0)
                             .truncate(),
                     )
-                    .on_press(move |s: &mut AppState| s.apply_saved_view(&id)),
+                    .on_press(move |s: &mut AppState| {
+                        s.apply_saved_view(&id);
+                        s.mobile_sidebar_open = false;
+                    }),
             );
         }
     }
@@ -173,7 +183,7 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .child(sidebar_footer(state, theme, kit))
 }
 
-pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit, narrow: bool) -> El {
     let mut left = row()
         .key("toolbar-left")
         .h_full()
@@ -190,7 +200,13 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             },
             false,
             theme,
-            |s| s.sidebar_open = !s.sidebar_open,
+            move |s| {
+                if narrow {
+                    s.mobile_sidebar_open = !s.mobile_sidebar_open;
+                } else {
+                    s.sidebar_open = !s.sidebar_open;
+                }
+            },
         ))
         .child(
             text(view_title(state.route))
@@ -233,10 +249,15 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     }
 
     let input_style = type_style(kit, 13.0, 400.0, theme);
+    let placeholder = if state.privacy_mode {
+        "Search (hidden while privacy is on)"
+    } else {
+        "Search cached mail and saved drafts"
+    };
     let input = text_input(&state.search_edit, input_style)
         .key("toolbar-search")
         .label("Search")
-        .placeholder("Search", theme.text_faint)
+        .placeholder(placeholder, theme.text_faint)
         .placeholder_font(input_style)
         .caret(theme.accent, theme.accent.alpha(0.22))
         .color(theme.text)
@@ -249,7 +270,7 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .key("toolbar-search-box")
         .h(34.0)
         .grow(1.0)
-        .max_w(460.0)
+        .max_w(430.0)
         .min_w(0.0)
         .center_y()
         .gap(7.0)
@@ -257,9 +278,38 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .pr(6.0)
         .radius(RADIUS_CONTROL)
         .fill(theme.raised)
-        .border(1.0, theme.control_border)
+        .border(
+            1.0,
+            if state.search_invalid.is_some() {
+                theme.danger
+            } else if state.search_options_open {
+                theme.accent
+            } else {
+                theme.control_border
+            },
+        )
         .child(icon(&icons::SEARCH, 14.0).color(theme.text_muted))
         .child(input);
+
+    if state.search_pending {
+        search = search.child(Loader::new().size(13.0).color(theme.text_muted).build(kit));
+    } else if state.search_invalid.is_some() {
+        search = search.child(
+            text("!")
+                .key("toolbar-search-invalid")
+                .font(type_style(kit, 12.0, 750.0, theme))
+                .color(theme.danger)
+                .label("Invalid search"),
+        );
+    } else if state.search_typos {
+        search = search.child(
+            text("fuzzy")
+                .key("toolbar-search-typo")
+                .font(type_style(kit, 10.0, 650.0, theme))
+                .color(theme.warning)
+                .label("Showing typo-tolerant matches"),
+        );
+    }
 
     if state.search_edit.text.is_empty() {
         search = search
@@ -277,11 +327,19 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .focusable(true)
                 .child(icon(&icons::CLOSE, 12.0).color(theme.text_muted))
                 .on_press(|s: &mut AppState| {
-                    s.search_edit.replace_text("");
+                    s.clear_search();
                     s.search_edit.focused = true;
                 }),
         );
     }
+
+    let filters_active = state.read_filter != crate::state::ReadFilter::All
+        || state.relevance_filter != crate::state::RelevanceFilter::All
+        || state.label_filter.is_some()
+        || state.mail_sort != crate::state::MailSort::Newest;
+    let save_view_enabled =
+        !state.search_edit.text.trim().is_empty() && state.search_edit.text == state.search_applied;
+    let images_on = state.effective_show_images();
 
     let center = row()
         .key("toolbar-center")
@@ -290,23 +348,55 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .h_full()
         .center_y()
         .justify_center()
-        .gap(6.0)
+        .gap(5.0)
         .child(search)
-        .child(shell_icon_button(
-            "toolbar-commands",
-            &icons::COMMANDS,
-            "Commands",
-            false,
-            theme,
-            |s| s.dialog = Some(DialogKind::CommandPalette),
-        ));
-
-    let images_on = state.effective_show_images();
-    let right = row()
-        .key("toolbar-right")
-        .h_full()
-        .center_y()
-        .gap(4.0)
+        .child(
+            el().key("toolbar-filters")
+                .label(if filters_active {
+                    "Search filters, active"
+                } else {
+                    "Search filters"
+                })
+                .size(32.0, 32.0)
+                .center()
+                .radius(RADIUS_CONTROL)
+                .fill(if filters_active || state.search_options_open {
+                    theme.accent_soft
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(theme.hover)
+                .press_fill(theme.selected)
+                .focusable(true)
+                .child(icon(&icons::FILTER, 15.0).color(if filters_active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }))
+                .on_press(|s: &mut AppState| s.search_options_open = !s.search_options_open),
+        )
+        .child(
+            el().key("toolbar-save-view")
+                .label("Save search as view")
+                .size(32.0, 32.0)
+                .center()
+                .radius(RADIUS_CONTROL)
+                .disabled(!save_view_enabled)
+                .hover_fill(theme.hover)
+                .press_fill(theme.selected)
+                .focusable(save_view_enabled)
+                .child(icon(&icons::PLUS, 15.0).color(if save_view_enabled {
+                    theme.text_secondary
+                } else {
+                    theme.text_faint
+                }))
+                .on_press(move |s: &mut AppState| {
+                    if save_view_enabled {
+                        s.status_note =
+                            Some("Saving searches needs the saved-view backend command.".into());
+                    }
+                }),
+        )
         .child(shell_icon_button(
             "toolbar-images",
             if images_on {
@@ -338,14 +428,40 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             state.privacy_mode,
             theme,
             |s| s.toggle_privacy_mode(),
+        ));
+
+    let right = row()
+        .key("toolbar-right")
+        .h_full()
+        .center_y()
+        .gap(4.0)
+        .child(history_button(
+            "toolbar-back",
+            &icons::CHEVRON_LEFT,
+            "Back",
+            state.can_go_back(),
+            theme,
+            |s| {
+                s.go_back();
+            },
+        ))
+        .child(history_button(
+            "toolbar-forward",
+            &icons::CHEVRON_RIGHT,
+            "Forward",
+            state.can_go_forward(),
+            theme,
+            |s| {
+                s.go_forward();
+            },
         ))
         .child(shell_icon_button(
-            "toolbar-sync",
-            &icons::SYNC,
-            "Sync now",
-            state.syncing,
+            "toolbar-commands",
+            &icons::COMMANDS,
+            "Commands",
+            false,
             theme,
-            request_sync,
+            |s| s.dialog = Some(DialogKind::CommandPalette),
         ))
         .child(shell_icon_button(
             "toolbar-shortcuts",
@@ -369,8 +485,207 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .child(right)
 }
 
+pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    fn option_button(
+        key: impl Into<String>,
+        label: &'static str,
+        selected: bool,
+        theme: &Emc2Theme,
+        kit: &Kit,
+        action: impl Fn(&mut AppState) + 'static,
+    ) -> El {
+        el().key(key)
+            .label(label)
+            .h(28.0)
+            .px(8.0)
+            .center_y()
+            .radius(RADIUS_CONTROL)
+            .fill(if selected {
+                theme.accent_soft
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(theme.hover)
+            .press_fill(theme.selected)
+            .focusable(true)
+            .child(
+                text(label)
+                    .font(type_style(
+                        kit,
+                        11.5,
+                        if selected { 650.0 } else { 500.0 },
+                        theme,
+                    ))
+                    .color(if selected {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    }),
+            )
+            .on_press(action)
+    }
+
+    col()
+        .key("toolbar-search-options")
+        .role("dialog")
+        .label("Search filters")
+        .absolute(210.0, 46.0)
+        .w(280.0)
+        .padding(10.0)
+        .gap(7.0)
+        .radius(RADIUS_PANE)
+        .fill(theme.surface)
+        .border(1.0, theme.control_border)
+        .shadow(10.0, 28.0, Color::BLACK.alpha(0.24))
+        .child(
+            row()
+                .gap(5.0)
+                .child(
+                    text("Read")
+                        .font(type_style(kit, 11.0, 650.0, theme))
+                        .color(theme.text_faint)
+                        .w(64.0),
+                )
+                .child(option_button(
+                    "filter-read-all",
+                    "All",
+                    state.read_filter == crate::state::ReadFilter::All,
+                    theme,
+                    kit,
+                    |s| {
+                        s.read_filter = crate::state::ReadFilter::All;
+                        s.record_navigation_visit(false);
+                    },
+                ))
+                .child(option_button(
+                    "filter-read-unread",
+                    "Unread",
+                    state.read_filter == crate::state::ReadFilter::Unread,
+                    theme,
+                    kit,
+                    |s| {
+                        s.read_filter = crate::state::ReadFilter::Unread;
+                        s.record_navigation_visit(false);
+                    },
+                )),
+        )
+        .child(
+            row()
+                .gap(5.0)
+                .child(
+                    text("Relevance")
+                        .font(type_style(kit, 11.0, 650.0, theme))
+                        .color(theme.text_faint)
+                        .w(64.0),
+                )
+                .child(option_button(
+                    "filter-relevance-all",
+                    "All",
+                    state.relevance_filter == crate::state::RelevanceFilter::All,
+                    theme,
+                    kit,
+                    |s| {
+                        s.relevance_filter = crate::state::RelevanceFilter::All;
+                        s.record_navigation_visit(false);
+                    },
+                ))
+                .child(option_button(
+                    "filter-relevance-low",
+                    "Low",
+                    state.relevance_filter == crate::state::RelevanceFilter::Low,
+                    theme,
+                    kit,
+                    |s| {
+                        s.relevance_filter = crate::state::RelevanceFilter::Low;
+                        s.record_navigation_visit(false);
+                    },
+                ))
+                .child(option_button(
+                    "filter-relevance-medium",
+                    "Med",
+                    state.relevance_filter == crate::state::RelevanceFilter::Medium,
+                    theme,
+                    kit,
+                    |s| {
+                        s.relevance_filter = crate::state::RelevanceFilter::Medium;
+                        s.record_navigation_visit(false);
+                    },
+                ))
+                .child(option_button(
+                    "filter-relevance-high",
+                    "High",
+                    state.relevance_filter == crate::state::RelevanceFilter::High,
+                    theme,
+                    kit,
+                    |s| {
+                        s.relevance_filter = crate::state::RelevanceFilter::High;
+                        s.record_navigation_visit(false);
+                    },
+                )),
+        )
+        .child(
+            row()
+                .gap(5.0)
+                .child(
+                    text("Sort")
+                        .font(type_style(kit, 11.0, 650.0, theme))
+                        .color(theme.text_faint)
+                        .w(64.0),
+                )
+                .child(option_button(
+                    "filter-sort-newest",
+                    "Newest",
+                    state.mail_sort == crate::state::MailSort::Newest,
+                    theme,
+                    kit,
+                    |s| {
+                        s.mail_sort = crate::state::MailSort::Newest;
+                        s.record_navigation_visit(false);
+                    },
+                ))
+                .child(option_button(
+                    "filter-sort-oldest",
+                    "Oldest",
+                    state.mail_sort == crate::state::MailSort::Oldest,
+                    theme,
+                    kit,
+                    |s| {
+                        s.mail_sort = crate::state::MailSort::Oldest;
+                        s.record_navigation_visit(false);
+                    },
+                ))
+                .child(option_button(
+                    "filter-sort-relevance",
+                    "Relevance",
+                    state.mail_sort == crate::state::MailSort::Relevance,
+                    theme,
+                    kit,
+                    |s| {
+                        s.mail_sort = crate::state::MailSort::Relevance;
+                        s.record_navigation_visit(false);
+                    },
+                )),
+        )
+}
+
 pub fn wrap_viewport(content: El, theme: &Emc2Theme, sidebar_open: bool, window_width: f32) -> El {
-    let flush = window_width < 760.0;
+    wrap_viewport_with_inset(
+        content,
+        theme,
+        sidebar_open,
+        window_width,
+        FrameInset::Inset,
+    )
+}
+
+pub fn wrap_viewport_with_inset(
+    content: El,
+    theme: &Emc2Theme,
+    sidebar_open: bool,
+    window_width: f32,
+    frame_inset: FrameInset,
+) -> El {
+    let flush = window_width < 760.0 || frame_inset == FrameInset::Flush;
     let inset = if flush { 0.0 } else { 8.0 };
     let left_inset = if flush || sidebar_open { 0.0 } else { 8.0 };
     let radius = if flush { 0.0 } else { RADIUS_PANE };
@@ -430,11 +745,57 @@ fn section_heading(label: &'static str, theme: &Emc2Theme, kit: &Kit) -> El {
         .single_line()
 }
 
+fn fold_heading(
+    id: &'static str,
+    label: &'static str,
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+) -> El {
+    let folded = state.sidebar_folded.contains(id);
+    row()
+        .key(format!("sidebar-fold-{id}"))
+        .label(if folded {
+            format!("Expand {label}")
+        } else {
+            format!("Fold {label}")
+        })
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .mt(8.0)
+        .center_y()
+        .gap(5.0)
+        .radius(RADIUS_CONTROL)
+        .hover_fill(theme.hover)
+        .press_fill(theme.selected)
+        .focusable(true)
+        .child(
+            icon(
+                if folded {
+                    &icons::CHEVRON_RIGHT
+                } else {
+                    &icons::CHEVRON_DOWN
+                },
+                12.0,
+            )
+            .color(theme.text_faint),
+        )
+        .child(
+            text(label)
+                .font(type_style(kit, 11.0, 650.0, theme))
+                .color(theme.text_faint)
+                .single_line(),
+        )
+        .on_press(move |s: &mut AppState| s.toggle_sidebar_fold(id))
+}
+
 fn navigate_to(state: &mut AppState, route: NavRoute) {
-    state.route = route;
     state.close_reader();
     state.selected_mail_ids.clear();
     state.cursor_mail_id = None;
+    state.navigate_to(route);
+    state.mobile_sidebar_open = false;
 }
 
 fn workspace_items(
@@ -444,126 +805,107 @@ fn workspace_items(
     &'static rune::Icon,
     &'static str,
     NavRoute,
-    usize,
+    Option<usize>,
 ); 5] {
-    let open_commitments = state
-        .commitments
-        .iter()
-        .filter(|commitment| {
-            matches!(
-                commitment.status,
-                CommitmentStatus::NeedsReply
-                    | CommitmentStatus::NeedsWork
-                    | CommitmentStatus::Waiting
-            )
-        })
-        .count();
-    let pending_proposals = state
-        .proposals
-        .iter()
-        .filter(|proposal| proposal.status == AgentProposalStatus::Pending)
-        .count();
     [
         (
             "nav-today",
             &icons::TODAY,
             "Today",
             NavRoute::Work(WorkView::Today),
-            open_commitments,
-        ),
-        (
-            "nav-projects",
-            &icons::PROJECTS,
-            "Projects",
-            NavRoute::Work(WorkView::Projects),
-            0,
+            state.due_count(),
         ),
         (
             "nav-calendar",
             &icons::CALENDAR,
             "Calendar",
             NavRoute::Work(WorkView::Calendar),
-            0,
+            None,
+        ),
+        (
+            "nav-projects",
+            &icons::PROJECTS,
+            "Projects",
+            NavRoute::Work(WorkView::Projects),
+            None,
         ),
         (
             "nav-agent-review",
             &icons::AGENT,
             "Agent review",
             NavRoute::Work(WorkView::AgentReview),
-            pending_proposals,
+            None,
         ),
         (
             "nav-contacts",
             &icons::CONTACTS,
             "Contacts",
             NavRoute::Work(WorkView::Contacts),
-            0,
+            None,
         ),
     ]
 }
 
 fn mail_items(
     state: &AppState,
-) -> [(
+) -> Vec<(
     MailView,
     &'static str,
     &'static rune::Icon,
     &'static str,
-    usize,
-); 9] {
-    [
+    Option<usize>,
+)> {
+    let snoozed = state.snoozed_count();
+    let mut items = vec![
         (
             MailView::Inbox,
             "nav-inbox",
             &icons::INBOX,
             "Inbox",
-            inbox_unread_count(state),
+            Some(state.visible_inbox_count()),
         ),
-        (MailView::Sent, "nav-sent", &icons::SENT, "Sent", 0),
         (
             MailView::Drafts,
             "nav-drafts",
             &icons::DRAFTS,
             "Drafts",
-            state.mail_view_count(MailView::Drafts),
+            Some(state.mail_view_count(MailView::Drafts)),
         ),
-        (
-            MailView::Scheduled,
-            "nav-scheduled",
-            &icons::SCHEDULED,
-            "Scheduled",
-            state.mail_view_count(MailView::Scheduled),
-        ),
-        (
+    ];
+    if snoozed > 0 || state.route == NavRoute::Mail(MailView::Snoozed) {
+        items.push((
             MailView::Snoozed,
             "nav-snoozed",
             &icons::SNOOZED,
             "Snoozed",
-            state.mail_view_count(MailView::Snoozed),
-        ),
+            Some(snoozed),
+        ));
+    }
+    items.extend([
         (
             MailView::Handled,
             "nav-handled",
             &icons::HANDLED,
             "Handled",
-            state.mail_view_count(MailView::Handled),
+            Some(state.handled_count()),
         ),
         (
             MailView::Archive,
             "nav-archive",
             &icons::ARCHIVE,
             "Archive",
-            0,
+            None,
         ),
+        (MailView::Sent, "nav-sent", &icons::SENT, "Sent", None),
         (
             MailView::AllCached,
             "nav-all-cached",
             &icons::ALL_MAIL,
             "All cached",
-            0,
+            None,
         ),
-        (MailView::Trash, "nav-trash", &icons::TRASH, "Trash", 0),
-    ]
+    ]);
+    items
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -571,7 +913,7 @@ fn nav_item(
     key: &'static str,
     glyph: &'static rune::Icon,
     label: &'static str,
-    count: usize,
+    count: Option<usize>,
     selected: bool,
     theme: &Emc2Theme,
     kit: &Kit,
@@ -620,7 +962,7 @@ fn nav_item(
     if selected {
         item = item.fill(theme.selected_soft);
     }
-    if count > 0 {
+    if let Some(count) = count.filter(|count| *count > 0) {
         item = item.child(count_badge(count, selected, theme, kit));
     }
     item.on_press(on_press)
@@ -658,13 +1000,12 @@ fn account_item(
     theme: &Emc2Theme,
     kit: &Kit,
 ) -> El {
-    let (key, label, dot, account_id, unread) = if let Some((index, account)) = account {
+    let (key, label, dot, account_id) = if let Some((index, account)) = account {
         (
             format!("nav-account-{}", account.id),
             account_label(state, index, account),
             theme.account_dot(index),
             Some(account.id.clone()),
-            state.account_unread_count(&account.id),
         )
     } else {
         (
@@ -672,11 +1013,6 @@ fn account_item(
             "All accounts".to_string(),
             theme.text_faint,
             None,
-            state
-                .accounts
-                .iter()
-                .map(|account| state.account_unread_count(&account.id))
-                .sum(),
         )
     };
     let selected = state.account_filter == account_id;
@@ -716,17 +1052,32 @@ fn account_item(
             icon(&icons::INBOX, 13.0).color(icon_ink)
         })
         .child(
-            text(label)
-                .font(type_style(
-                    kit,
-                    12.5,
-                    if selected { 600.0 } else { 500.0 },
-                    theme,
-                ))
-                .color(ink)
+            col()
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .child(
+                    text(label)
+                        .font(type_style(
+                            kit,
+                            12.5,
+                            if selected { 600.0 } else { 500.0 },
+                            theme,
+                        ))
+                        .color(ink)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(
+                        account
+                            .map(|(_, account)| provider_name(account.provider))
+                            .unwrap_or("All connected accounts"),
+                    )
+                    .font(type_style(kit, 9.5, 500.0, theme))
+                    .color(theme.text_faint)
+                    .min_w(0.0)
+                    .truncate(),
+                ),
         );
     if ticked {
         item = item.border_sides([0.0, 0.0, 0.0, 2.0], theme.accent);
@@ -734,15 +1085,98 @@ fn account_item(
     if filled {
         item = item.fill(theme.selected_soft);
     }
-    if unread > 0 {
-        item = item.child(count_badge(unread, selected, theme, kit));
+    if account.is_none() {
+        item = item.child(
+            el().key("account-key-0")
+                .h(17.0)
+                .min_w(17.0)
+                .center()
+                .radius(4.0)
+                .border(1.0, theme.line_subtle)
+                .child(
+                    text("0")
+                        .font(type_style(kit, 9.5, 650.0, theme))
+                        .color(theme.text_faint),
+                )
+                .a11y_hidden(),
+        );
+    }
+    if let Some((index, account)) = account {
+        if index < 9 {
+            item = item.child(
+                el().key(format!("account-key-{}", index + 1))
+                    .h(17.0)
+                    .min_w(17.0)
+                    .center()
+                    .radius(4.0)
+                    .border(1.0, theme.line_subtle)
+                    .child(
+                        text((index + 1).to_string())
+                            .font(type_style(kit, 9.5, 650.0, theme))
+                            .color(theme.text_faint),
+                    )
+                    .a11y_hidden(),
+            );
+        }
+        if account.error.is_some()
+            || account.sync_failure.is_some()
+            || account.sync_warning.is_some()
+            || account.sync_status.is_some()
+        {
+            let account_id_for_settings = account.id.clone();
+            let busy = account.sync_status.is_some()
+                && account.error.is_none()
+                && account.sync_failure.is_none()
+                && account.sync_warning.is_none();
+            item = item.child(
+                el().key(format!("account-warning-{}", account.id))
+                    .label(format!(
+                        "{}: {} Open account settings.",
+                        account_label(state, index, account),
+                        account_status_copy(account)
+                    ))
+                    .size(20.0, 20.0)
+                    .center()
+                    .radius(10.0)
+                    .fill(if busy {
+                        theme.warning_soft
+                    } else {
+                        theme.danger_soft
+                    })
+                    .focusable(true)
+                    .child(
+                        text(if busy { "…" } else { "!" })
+                            .font(type_style(kit, 11.0, 750.0, theme))
+                            .color(if busy { theme.warning } else { theme.danger }),
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        let _ = &account_id_for_settings;
+                        s.open_settings(SettingsSection::Accounts);
+                        s.mobile_sidebar_open = false;
+                    }),
+            );
+        }
     }
     item.on_press(move |s: &mut AppState| {
-        s.account_filter = account_id.clone();
-        s.close_reader();
-        s.selected_mail_ids.clear();
-        s.cursor_mail_id = None;
+        s.set_account_filter_nav(account_id.clone());
+        s.mobile_sidebar_open = false;
     })
+}
+
+fn account_status_copy(account: &Account) -> String {
+    let mut status = if account.sync_status == Some(emc2_core::SyncStatus::Queued) {
+        "Connection retry queued.".to_string()
+    } else if account.sync_status == Some(emc2_core::SyncStatus::Running) {
+        "Mail sync running.".to_string()
+    } else if account.error.is_some() || account.sync_failure.is_some() {
+        "Connection needs attention. Retry connection in Settings.".to_string()
+    } else {
+        "Connected. Cached mail may be incomplete.".to_string()
+    };
+    if account.sync_warning.is_some() {
+        status.push_str(" Mail result retained; connection cleanup failed.");
+    }
+    status
 }
 
 fn account_dot(color: Color) -> El {
@@ -784,21 +1218,83 @@ fn account_label(state: &AppState, index: usize, account: &Account) -> String {
 }
 
 fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
-    let attention = state
-        .accounts
-        .iter()
-        .filter(|account| account.error.is_some() || account.sync_failure.is_some())
-        .count();
+    let selected = state.account_filter.as_deref().and_then(|id| {
+        state
+            .accounts
+            .iter()
+            .enumerate()
+            .find(|(_, account)| account.id == id)
+    });
+    let footer_label = selected
+        .map(|(index, account)| account_label(state, index, account))
+        .unwrap_or_else(|| "All accounts".to_string());
+    let connected = state.accounts.len();
+    let account_subtitle = if connected == 0 {
+        "Connect an account".to_string()
+    } else if connected == 1 {
+        "1 connected account".to_string()
+    } else {
+        format!("{connected} connected accounts")
+    };
+    let account_card = row()
+        .key("sidebar-account-card")
+        .label(format!("Manage accounts, {footer_label}"))
+        .w_full()
+        .h(44.0)
+        .px(8.0)
+        .center_y()
+        .gap(8.0)
+        .radius(RADIUS_CONTROL)
+        .hover_fill(theme.hover)
+        .press_fill(theme.selected)
+        .focusable(true)
+        .child(
+            el().size(24.0, 24.0)
+                .center()
+                .radius(12.0)
+                .fill(theme.raised)
+                .child(
+                    selected
+                        .map(|(index, _)| account_dot(theme.account_dot(index)))
+                        .unwrap_or_else(|| icon(&icons::INBOX, 14.0).color(theme.text_muted)),
+                )
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(footer_label)
+                        .font(type_style(kit, 12.0, 650.0, theme))
+                        .color(theme.text)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(account_subtitle)
+                        .font(type_style(kit, 10.0, 500.0, theme))
+                        .color(theme.text_faint)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .on_press(|s: &mut AppState| {
+            s.open_settings(SettingsSection::Accounts);
+            s.mobile_sidebar_open = false;
+        });
+
+    let attention = state.account_attention_count();
     let sync_label = if state.syncing {
         "Syncing".to_string()
     } else if attention == 1 {
         "Needs attention".to_string()
     } else if attention > 1 {
         format!("{attention} need attention")
-    } else if state.last_sync.is_some() {
-        "Synced".to_string()
+    } else if let Some(last_sync) = state.last_sync {
+        format!("Synced {}", relative_sync(state.now_ms(), last_sync))
     } else {
-        "Sync".to_string()
+        "Not synced".to_string()
     };
 
     let sync_icon: El = if state.syncing {
@@ -813,13 +1309,18 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
 
     let mut sync_button = row()
         .key("sidebar-sync")
-        .label("Sync")
+        .label(if state.accounts.is_empty() {
+            "Sync unavailable until an account is connected".to_string()
+        } else {
+            format!("Sync mail, {sync_label}")
+        })
         .h(30.0)
-        .max_w(146.0)
+        .max_w(156.0)
         .px(7.0)
         .center_y()
         .gap(6.0)
         .radius(RADIUS_CONTROL)
+        .disabled(state.syncing || state.accounts.is_empty())
         .hover_fill(theme.hover)
         .press_fill(theme.selected)
         .focusable(true)
@@ -843,31 +1344,93 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .a11y_hidden(),
         );
     }
-    sync_button = sync_button.on_press(request_sync);
+    sync_button = sync_button.on_press(|s: &mut AppState| {
+        if !s.syncing && !s.accounts.is_empty() {
+            request_sync(s);
+        }
+    });
 
-    row()
+    col()
         .key("sidebar-footer")
         .w_full()
-        .h(FOOTER_HEIGHT)
-        .px(8.0)
-        .center_y()
-        .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
-        .child(sync_button)
+        .child(account_card)
         .child(
-            el().key("sidebar-settings")
-                .label("Settings")
-                .size(30.0, 30.0)
-                .center()
-                .radius(RADIUS_CONTROL)
-                .hover_fill(theme.hover)
-                .press_fill(theme.selected)
-                .focusable(true)
-                .child(icon(&icons::SETTINGS, 15.0).color(theme.text_muted))
-                .on_press(|s: &mut AppState| {
-                    s.route = NavRoute::Settings(SettingsSection::Appearance);
-                }),
+            row()
+                .key("sidebar-footer-actions")
+                .w_full()
+                .h(FOOTER_HEIGHT)
+                .px(8.0)
+                .center_y()
+                .justify_between()
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
+                .child(sync_button)
+                .child(
+                    el().key("sidebar-settings")
+                        .label(if state.settings_modal {
+                            "Close settings"
+                        } else {
+                            "Settings"
+                        })
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(RADIUS_CONTROL)
+                        .hover_fill(theme.hover)
+                        .press_fill(theme.selected)
+                        .focusable(true)
+                        .child(icon(&icons::SETTINGS, 15.0).color(theme.text_muted))
+                        .on_press(|s: &mut AppState| {
+                            if s.settings_modal {
+                                s.close_settings();
+                            } else {
+                                s.open_settings(SettingsSection::Appearance);
+                            }
+                            s.mobile_sidebar_open = false;
+                        }),
+                ),
         )
+}
+
+fn relative_sync(now_ms: i64, at: i64) -> String {
+    let minutes = (now_ms.saturating_sub(at) / 60_000).max(0);
+    if minutes < 1 {
+        "now".into()
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else if minutes < 1440 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{}d", minutes / 1440)
+    }
+}
+
+fn history_button(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    enabled: bool,
+    theme: &Emc2Theme,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    el().key(key)
+        .label(label)
+        .size(32.0, 32.0)
+        .center()
+        .radius(RADIUS_CONTROL)
+        .disabled(!enabled)
+        .hover_fill(theme.hover)
+        .press_fill(theme.selected)
+        .focusable(enabled)
+        .child(icon(glyph, 15.0).color(if enabled {
+            theme.text_secondary
+        } else {
+            theme.text_faint
+        }))
+        .on_press(move |s: &mut AppState| {
+            if enabled {
+                on_press(s);
+            }
+        })
 }
 
 fn shell_icon_button(
@@ -950,36 +1513,6 @@ fn view_title(route: NavRoute) -> &'static str {
     }
 }
 
-fn inbox_unread_count(state: &AppState) -> usize {
-    let now = state.now_ms();
-    state
-        .messages
-        .iter()
-        .filter(|mail| {
-            state
-                .account_filter
-                .as_ref()
-                .is_none_or(|account| *account == mail.account_id)
-        })
-        .filter(|mail| inbox_like(mail, now))
-        .filter(|mail| mail.unread)
-        .count()
-}
-
-fn inbox_like(mail: &Mail, now: i64) -> bool {
-    !mail_is_trash(mail)
-        && !mail.archived
-        && mail.snoozed_until.is_none_or(|until| until <= now)
-        && mail.handled.is_none()
-        && mail.direction != Some(MailDirection::Sent)
-}
-
-fn mail_is_trash(mail: &Mail) -> bool {
-    mail.mailbox
-        .as_ref()
-        .is_some_and(|mailbox| mailbox.path.eq_ignore_ascii_case("trash"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,7 +1533,7 @@ mod tests {
     fn toolbar_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         let theme = shell_theme();
         let kit = Kit::neutral(false);
-        view_toolbar(state, &theme, &kit)
+        view_toolbar(state, &theme, &kit, false)
     }
 
     fn wide_viewport_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -1072,19 +1605,17 @@ mod tests {
             "new-message-btn",
             "sidebar-nav-scroll",
             "nav-today",
-            "nav-projects",
             "nav-calendar",
+            "nav-projects",
             "nav-agent-review",
             "nav-contacts",
             "nav-inbox",
             "nav-sent",
             "nav-drafts",
-            "nav-scheduled",
             "nav-snoozed",
             "nav-handled",
             "nav-archive",
             "nav-all-cached",
-            "nav-trash",
             "nav-account-all",
             "nav-connect-account",
             "sidebar-sync",
@@ -1096,19 +1627,17 @@ mod tests {
         collect_keys(&tree, &mut keys);
         let expected_order = [
             "nav-today",
-            "nav-projects",
             "nav-calendar",
+            "nav-projects",
             "nav-agent-review",
             "nav-contacts",
             "nav-inbox",
-            "nav-sent",
             "nav-drafts",
-            "nav-scheduled",
             "nav-snoozed",
             "nav-handled",
             "nav-archive",
+            "nav-sent",
             "nav-all-cached",
-            "nav-trash",
             "nav-account-all",
         ];
         let positions: Vec<usize> = expected_order
@@ -1160,7 +1689,10 @@ mod tests {
             "toolbar-commands",
             "toolbar-images",
             "toolbar-privacy",
-            "toolbar-sync",
+            "toolbar-filters",
+            "toolbar-save-view",
+            "toolbar-back",
+            "toolbar-forward",
             "toolbar-shortcuts",
         ] {
             assert_node(&tree, key);
@@ -1186,6 +1718,30 @@ mod tests {
         assert!(rt.accessibility_action("toolbar-commands", Action::Click, None));
         settle(&mut rt);
         assert_eq!(rt.state.dialog, Some(DialogKind::CommandPalette));
+    }
+
+    #[test]
+    fn sidebar_sections_fold_and_persist_in_state() {
+        let mut rt = mount(sidebar_view, (SIDEBAR_WIDTH, 720.0));
+        assert!(find_node(&rt.accessibility_json(), "nav-inbox").is_some());
+        assert!(rt.accessibility_action("sidebar-fold-mail", Action::Click, None));
+        settle(&mut rt);
+        assert!(rt.state.sidebar_folded.contains("mail"));
+        assert!(find_node(&rt.accessibility_json(), "nav-inbox").is_none());
+        assert!(rt.accessibility_action("sidebar-fold-mail", Action::Click, None));
+        settle(&mut rt);
+        assert!(!rt.state.sidebar_folded.contains("mail"));
+        assert!(find_node(&rt.accessibility_json(), "nav-inbox").is_some());
+    }
+
+    #[test]
+    fn sidebar_footer_exposes_account_card_and_sync_truth() {
+        let rt = mount(sidebar_view, (SIDEBAR_WIDTH, 720.0));
+        let tree = rt.accessibility_json();
+        assert_node(&tree, "sidebar-account-card");
+        assert_node(&tree, "sidebar-sync");
+        let sync = find_node(&tree, "sidebar-sync").expect("sync node");
+        assert_ne!(sync["label"], "Sync");
     }
 
     #[test]

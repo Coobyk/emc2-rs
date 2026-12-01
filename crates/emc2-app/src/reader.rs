@@ -1,12 +1,13 @@
 use chrono::{TimeZone, Utc};
 use emc2_core::{
-    Commitment, CommitmentChange, CommitmentStatus, Mail, MailContentNode, PlainTextBlock,
-    Unsubscribe, embedded_attachment, image_source, inbox_tab, mail_style, parse_mail_content,
-    parse_plain_text_quotes,
+    CASCADE_ATTRIBUTE, Commitment, CommitmentChange, CommitmentStatus, Mail, MailContentNode,
+    MailInvitation, PlainTextBlock, Unsubscribe, conversation_gaps, conversation_members,
+    embedded_attachment, image_source, inbox_tab, is_formatted_content, mail_link, mail_style,
+    parse_plain_text_quotes, parse_styled_mail_content, private_mail_link, renders_formatted,
 };
 use rune::{
-    Align, Color, El, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el, hairline, icon, rich,
-    row, text,
+    Align, Color, El, FileDialogOptions, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
+    hairline, icon, rich, row, text,
 };
 use rune_kit::Kit;
 
@@ -19,7 +20,10 @@ pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let Some(open_id) = state.open_mail_id.as_deref() else {
         return col().key("reader-empty");
     };
-    let conversation = state.conversation_for(open_id);
+    let Some(source) = state.messages.iter().find(|mail| mail.id == open_id) else {
+        return col().key("reader-empty");
+    };
+    let conversation = conversation_members(source, &state.messages);
     let Some(open_mail) = conversation
         .iter()
         .copied()
@@ -169,17 +173,18 @@ fn reader_scroll(
     if let Some(banner) = unsubscribe_banner(state, theme, open_mail) {
         measure = measure.child(banner);
     }
+    if conversation.len() > 1 {
+        measure = measure.child(conversation_summary(state, theme, open_mail, &conversation));
+    }
     for mail in &conversation {
-        let expanded = conversation.len() == 1 || state.expanded_thread_ids.contains(&mail.id);
+        let expanded = conversation.len() == 1
+            || mail.id == open_mail.id
+            || state.expanded_thread_ids.contains(&mail.id);
         measure = measure.child(if expanded {
-            expanded_message(state, theme, mail)
+            expanded_message(state, theme, kit, mail, mail.id == open_mail.id)
         } else {
             collapsed_message(state, theme, mail)
         });
-    }
-    measure = measure.child(reply_strip(state, theme, kit, open_mail));
-    if let Some(inline) = compose::view_inline_reply(state, theme, kit, &open_mail.id) {
-        measure = measure.child(inline);
     }
 
     col()
@@ -349,7 +354,45 @@ fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
         )
 }
 
-fn expanded_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+fn conversation_summary(
+    state: &AppState,
+    theme: &Emc2Theme,
+    open_mail: &Mail,
+    conversation: &[&Mail],
+) -> El {
+    let mut notes = col().gap(2.0).child(
+        text(format!(
+            "{} messages in this conversation",
+            conversation.len()
+        ))
+        .font(TextStyle::new(12.0, 500.0))
+        .color(theme.text_secondary),
+    );
+    for gap in conversation_gaps(conversation).into_iter().take(4) {
+        notes = notes.child(
+            text(state.display_text(&gap, Some(open_mail)))
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_muted)
+                .wrap(),
+        );
+    }
+    col()
+        .key("conversation-notes")
+        .w_full()
+        .padding(8.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .border(1.0, theme.line_subtle)
+        .child(notes)
+}
+
+fn expanded_message(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    mail: &Mail,
+    selected: bool,
+) -> El {
     let mut article = col()
         .key(format!("thread-message-{}", mail.id))
         .w_full()
@@ -367,10 +410,107 @@ fn expanded_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
         article = article.child(images_banner(theme, mail));
     }
     article = article.child(mail_body(state, theme, mail));
+    if let Some(invitation) = invitation_panel(state, theme, mail) {
+        article = article.child(invitation);
+    }
     if let Some(attachments) = mail.attachments.as_ref().filter(|items| !items.is_empty()) {
         article = article.child(attachment_list(theme, attachments));
     }
+    if selected {
+        if let Some(inline) = compose::view_inline_reply(state, theme, kit, &mail.id) {
+            article = article.child(inline);
+        } else {
+            article = article.child(reply_strip(state, theme, kit, mail));
+        }
+    }
     article
+}
+
+fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<El> {
+    let invitation = mail.invitation.as_ref()?;
+    let (heading, lines) = match invitation {
+        MailInvitation::Ok { invitation } => {
+            let get = |key: &str| {
+                invitation
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+            };
+            let mut lines = vec![
+                format!(
+                    "Organizer: {}",
+                    state.display_text(get("organizer"), Some(mail))
+                ),
+                format!("{} – {}", get("start"), get("end")),
+            ];
+            if !get("location").is_empty() {
+                lines.push(format!(
+                    "Location: {}",
+                    state.display_text(get("location"), Some(mail))
+                ));
+            }
+            if !get("notes").is_empty() {
+                lines.push(state.display_text(get("notes"), Some(mail)));
+            }
+            let sender_domain = mail
+                .address
+                .rsplit('@')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let organizer_domain = get("organizer")
+                .rsplit('@')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !sender_domain.is_empty()
+                && !organizer_domain.is_empty()
+                && sender_domain != organizer_domain
+            {
+                lines
+                    .push("Review carefully: the organizer domain differs from the sender.".into());
+            }
+            (
+                format!(
+                    "Calendar invitation: {}",
+                    state.display_text(get("title"), Some(mail))
+                ),
+                lines,
+            )
+        }
+        MailInvitation::Invalid { reason } => (
+            "Calendar invitation could not be read".to_string(),
+            vec![format!("Invalid invitation: {reason}")],
+        ),
+        MailInvitation::Unsupported { reason } => (
+            "Calendar invitation is unsupported".to_string(),
+            vec![reason.clone()],
+        ),
+    };
+    let mut content = col().gap(3.0).child(
+        text(heading)
+            .font(TextStyle::new(13.0, 600.0))
+            .color(theme.text),
+    );
+    for line in lines {
+        content = content.child(
+            text(line)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_secondary)
+                .wrap(),
+        );
+    }
+    Some(
+        col()
+            .key(format!("invitation-{}", mail.id))
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(RADIUS_CONTROL)
+            .fill(theme.raised)
+            .border(1.0, theme.line_subtle)
+            .child(content),
+    )
 }
 
 fn message_header(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
@@ -550,6 +690,57 @@ fn attachment_list(theme: &Emc2Theme, attachments: &[emc2_core::MailAttachment])
     let mut list = col().key("reader-attachments").w_full().gap(4.0);
     for attachment in attachments {
         let key = format!("attachment-download-{}", attachment.id);
+        const DOWNLOAD_LIMIT: u64 = 25 * 1024 * 1024;
+        let oversized =
+            attachment.size > DOWNLOAD_LIMIT && attachment.size_is_estimate != Some(true);
+        let download: El = if oversized {
+            text("Over 25 MB download limit")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_muted)
+        } else if attachment.unavailable == Some(true) {
+            text("Attachment must be retrieved before download")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_muted)
+        } else if let Some(bytes) = attachment.content.clone() {
+            let filename = if attachment.filename.trim().is_empty() {
+                "attachment".to_string()
+            } else {
+                attachment.filename.clone()
+            };
+            row()
+                .key(key)
+                .role("button")
+                .label(format!("Download {}", attachment.filename))
+                .focusable(true)
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .hover(theme.hover)
+                .on_press_tx(move |_s: &mut AppState, tx: &mut rune::Tx| {
+                    let bytes = bytes.clone();
+                    let options = FileDialogOptions {
+                        title: "Save attachment".into(),
+                        file_name: Some(filename.clone()),
+                        ..Default::default()
+                    };
+                    tx.save_file::<AppState>(options, move |_s, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            let _ = std::fs::write(path, &bytes);
+                        }
+                    });
+                })
+                .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
+                .child(
+                    text("Download")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.link),
+                )
+        } else {
+            text("Download requires backend retrieval")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_muted)
+        };
         list = list.child(
             row()
                 .key(format!("attachment-{}", attachment.id))
@@ -587,25 +778,7 @@ fn attachment_list(theme: &Emc2Theme, attachments: &[emc2_core::MailAttachment])
                             .truncate(),
                         ),
                 )
-                .child(
-                    row()
-                        .key(key)
-                        .role("button")
-                        .label(format!("Download {}", attachment.filename))
-                        .focusable(true)
-                        .h(26.0)
-                        .px(8.0)
-                        .center()
-                        .radius(6.0)
-                        .hover(theme.hover)
-                        .on_press(|_: &mut AppState| {})
-                        .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
-                        .child(
-                            text("Download")
-                                .font(TextStyle::new(12.0, 500.0))
-                                .color(theme.link),
-                        ),
-                ),
+                .child(download),
         );
     }
     list
@@ -619,55 +792,111 @@ fn html_dimension(value: &str) -> Option<f32> {
     css_length(value).filter(|number| *number > 0.0 && *number <= 1200.0)
 }
 
+#[cfg(test)]
 fn linkified_plain_text(value: &str, theme: &Emc2Theme) -> (String, Vec<Span>, Vec<Link>) {
-    let bytes = value.as_bytes();
+    linkified_plain_text_privacy(value, theme, None, None)
+}
+
+fn linkified_plain_text_privacy(
+    value: &str,
+    theme: &Emc2Theme,
+    state: Option<&AppState>,
+    mail: Option<&Mail>,
+) -> (String, Vec<Span>, Vec<Link>) {
+    let mut content = String::new();
     let mut spans = Vec::new();
     let mut links = Vec::new();
-    let mut at = 0usize;
-    while at < bytes.len() {
-        let http = bytes[at..].windows(7).position(|w| w == b"http://");
-        let https = bytes[at..].windows(8).position(|w| w == b"https://");
+    let mut last = 0usize;
+    let mut scan = 0usize;
+
+    while scan < value.len() {
+        let rest = &value[scan..];
+        let http = rest.find("http://");
+        let https = rest.find("https://");
         let found = match (http, https) {
-            (Some(a), Some(b)) => Some(at + a.min(b)),
-            (Some(a), None) => Some(at + a),
-            (None, Some(b)) => Some(at + b),
-            (None, None) => None,
+            (Some(a), Some(b)) => scan + a.min(b),
+            (Some(a), None) => scan + a,
+            (None, Some(b)) => scan + b,
+            (None, None) => break,
         };
-        let Some(start) = found else { break };
-        if start > 0
-            && !bytes[start - 1].is_ascii_whitespace()
-            && !matches!(bytes[start - 1], b'(' | b'[' | b'<')
-        {
-            at = start + 4;
+        if found > 0 {
+            let previous = value[..found].chars().next_back().unwrap_or(' ');
+            if previous.is_alphanumeric() || matches!(previous, '_' | ':' | '/') {
+                scan = found + 4;
+                continue;
+            }
+        }
+
+        let mut end = value.len();
+        for (index, ch) in value[found..].char_indices() {
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '“' | '”' | '‘' | '’')
+            {
+                end = found + index;
+                break;
+            }
+        }
+        let mut url_end = end;
+        loop {
+            let url = &value[found..url_end];
+            if url.is_empty() {
+                break;
+            }
+            let trailing = url
+                .chars()
+                .next_back()
+                .is_some_and(|ch| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'));
+            let parentheses = url.matches(')').count() as isize - url.matches('(').count() as isize;
+            let brackets = url.matches(']').count() as isize - url.matches('[').count() as isize;
+            let unbalanced_close =
+                (url.ends_with(')') && parentheses > 0) || (url.ends_with(']') && brackets > 0);
+            if !trailing && !unbalanced_close {
+                break;
+            }
+            url_end -= url.chars().next_back().map(char::len_utf8).unwrap_or(0);
+        }
+        scan = end.max(found + 8);
+        if url_end <= found + 8 {
             continue;
         }
-        let mut end = start;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b'<' | b'>' | b'"' | 39)
-        {
-            end += 1;
+        let url = &value[found..url_end];
+        let Some(canonical) = mail_link(url) else {
+            continue;
+        };
+
+        let before = &value[last..found];
+        if let (Some(state), Some(mail)) = (state, mail) {
+            content.push_str(&state.display_text(before, Some(mail)));
+        } else {
+            content.push_str(before);
         }
-        while end > start
-            && matches!(
-                bytes[end - 1],
-                b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']'
-            )
-        {
-            end -= 1;
-        }
-        if end > start + 8 {
+        let private = state
+            .zip(mail)
+            .is_some_and(|(state, mail)| state.privacy_mode && private_url(state, mail, url));
+        let shown = if private {
+            "Private link hidden"
+        } else {
+            canonical.as_str()
+        };
+        let start_offset = content.len();
+        content.push_str(shown);
+        let end_offset = content.len();
+        if !private {
             spans.push(
-                Span::new(start, end)
+                Span::new(start_offset, end_offset)
                     .color(theme.link)
                     .underline(theme.link),
             );
-            let url = value[start..end].to_string();
-            links.push(Link::new(start..end, url.clone()).href(url));
+            links.push(Link::new(start_offset..end_offset, canonical.clone()).href(canonical));
         }
-        at = end.max(start + 8);
+        last = url_end;
     }
-    (value.to_string(), spans, links)
+    let tail = &value[last.min(value.len())..];
+    if let (Some(state), Some(mail)) = (state, mail) {
+        content.push_str(&state.display_text(tail, Some(mail)));
+    } else {
+        content.push_str(tail);
+    }
+    (content, spans, links)
 }
 
 fn human_size(size: u64) -> String {
@@ -693,13 +922,30 @@ fn short_date(date_ms: i64, now_ms: i64) -> String {
 }
 
 fn mail_body(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let attachments = mail.attachments.as_deref().unwrap_or(&[]);
     if let Some(Some(html)) = mail.html.as_ref()
-        && let Some(nodes) = parse_mail_content(html, false)
+        && renders_formatted(html, attachments)
+        && let Some(styled) = parse_styled_mail_content(html, 560.0)
+        && is_formatted_content(&styled.nodes, attachments)
     {
+        let nodes = styled.nodes;
         let mut body = col()
             .key(format!("html-body-{}", mail.id))
             .w_full()
             .gap(10.0);
+        if !styled.root_style.is_empty() {
+            let mut root_attributes = std::collections::BTreeMap::new();
+            root_attributes.insert(
+                CASCADE_ATTRIBUTE.into(),
+                styled
+                    .root_style
+                    .iter()
+                    .map(|(name, value)| format!("{}:{value}", name))
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            );
+            body = sender_block(body, &root_attributes, theme);
+        }
         for node in &nodes {
             for element in render_html_node(state, theme, mail, node) {
                 body = body.child(element);
@@ -707,7 +953,11 @@ fn mail_body(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
         }
         return body;
     }
-    plain_body(state, theme, mail)
+    let mut body = plain_body(state, theme, mail);
+    if mail.html.is_some() {
+        body = body.child(image_gallery(state, theme, mail));
+    }
+    body
 }
 
 #[derive(Clone, Copy, Default)]
@@ -747,6 +997,9 @@ fn sender_css_attributes(
         && matches!(align.as_str(), "left" | "center" | "right" | "justify")
     {
         declarations.push(format!("text-align:{align}"));
+    }
+    if let Some(cascade) = attributes.get(CASCADE_ATTRIBUTE) {
+        declarations.push(cascade.clone());
     }
     if let Some(style) = attributes.get("style") {
         declarations.push(style.clone());
@@ -1102,12 +1355,13 @@ fn inline_context(
     style = sender_inline_style(attributes, style);
     let mut next_link = link_url;
     if tag == "a"
-        && let Some(href) = attributes.get("href")
-        && safe_web_url(href)
-        && !private_url(state, mail, href)
+        && let Some(raw_href) = attributes.get("href")
+        && let Some(href) = mail_link(raw_href)
+        && !private_url(state, mail, raw_href)
+        && !private_url(state, mail, &href)
     {
         style.link = true;
-        next_link = Some(href.clone());
+        next_link = Some(href);
     }
     (style, next_link)
 }
@@ -1427,12 +1681,14 @@ fn inline_paragraph(out: InlineOut, theme: &Emc2Theme, font: TextStyle) -> El {
     })
 }
 
-fn safe_web_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
-}
-
 fn private_url(state: &AppState, mail: &Mail, url: &str) -> bool {
-    state.privacy_mode && state.display_text(url, Some(mail)) != url
+    private_mail_link(url, |text| {
+        if state.privacy_mode {
+            state.display_text(text, Some(mail))
+        } else {
+            text.to_string()
+        }
+    })
 }
 
 fn pre_block(state: &AppState, theme: &Emc2Theme, mail: &Mail, children: &[MailContentNode]) -> El {
@@ -1520,6 +1776,106 @@ fn list_block(
     list
 }
 
+fn image_gallery(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let mut gallery = col()
+        .key(format!("image-gallery-{}", mail.id))
+        .w_full()
+        .gap(8.0);
+    let mut retry_sources = Vec::new();
+    for image in mail.images.as_deref().unwrap_or(&[]).iter().take(8) {
+        let raw_src = image.src.trim();
+        let Some(src) = image_source(raw_src) else {
+            continue;
+        };
+        let private_src = private_url(state, mail, raw_src);
+        let images_on = state.effective_show_images() && !private_src;
+        let loaded = state.remote_image(&src);
+        let failed = state.remote_image_failed(&src);
+        if failed {
+            retry_sources.push(src.clone());
+        }
+        let reason = if private_src {
+            "Image unavailable while personal information is hidden."
+        } else if !state.effective_show_images() {
+            "Image hidden. Use Show images in the toolbar to load it."
+        } else if failed {
+            "Image could not be loaded."
+        } else {
+            "Loading image…"
+        };
+        let natural = loaded.and_then(|image| image.intrinsic_size());
+        let width = natural
+            .map(|[width, _]| width)
+            .unwrap_or(420.0)
+            .clamp(24.0, 560.0);
+        let height = natural
+            .and_then(|[natural_width, natural_height]| {
+                (natural_width > 0.0).then(|| width * natural_height / natural_width)
+            })
+            .unwrap_or(220.0)
+            .clamp(18.0, 420.0);
+        let mut figure = col()
+            .key(format!("gallery-image-{}-{}", mail.id, src))
+            .w_full()
+            .max_w(width)
+            .gap(4.0);
+        if images_on && let Some(loaded) = loaded {
+            figure = figure.child(
+                el().pixels_fit(loaded.pixels(), SurfaceFit::Fit)
+                    .w_full()
+                    .h(height)
+                    .radius(RADIUS_CONTROL),
+            );
+        } else {
+            figure = figure.child(
+                el().w_full()
+                    .h(height)
+                    .radius(RADIUS_CONTROL)
+                    .fill(theme.raised)
+                    .border(1.0, theme.line_subtle)
+                    .center()
+                    .label(reason)
+                    .child(
+                        text(reason)
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(theme.text_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+        let alt = state.display_text(&image.alt, Some(mail));
+        if !alt.trim().is_empty() {
+            figure = figure.child(
+                text(alt)
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(theme.text_muted)
+                    .wrap(),
+            );
+        }
+        gallery = gallery.child(figure);
+    }
+    if !retry_sources.is_empty() {
+        gallery = gallery.child(
+            text("Try images again")
+                .key(format!("retry-gallery-{}", mail.id))
+                .role("button")
+                .label("Try images again")
+                .focusable(true)
+                .font(TextStyle::new(12.5, 500.0))
+                .color(theme.link)
+                .on_press(move |s: &mut AppState| {
+                    for source in &retry_sources {
+                        if s.remote_image_failed(source) {
+                            s.remote_images.remove(source);
+                        }
+                    }
+                    s.request_open_remote_images();
+                }),
+        );
+    }
+    gallery
+}
+
 fn image_block(
     state: &AppState,
     theme: &Emc2Theme,
@@ -1556,13 +1912,12 @@ fn image_block(
                 .and_then(|raw| mail_style(raw).get("height").cloned())
                 .and_then(|value| css_length(&value))
         });
-    if declared_width.is_some_and(|width| width <= 2.0)
-        || declared_height.is_some_and(|height| height <= 2.0)
-    {
+    let tiny = declared_width.is_some_and(|width| width <= 2.0)
+        || declared_height.is_some_and(|height| height <= 2.0);
+    let images_on = state.effective_show_images() && !private_src;
+    if tiny && !images_on {
         return el().size(0.0, 0.0);
     }
-
-    let images_on = state.effective_show_images() && !private_src;
     let image = source_key
         .as_deref()
         .and_then(|source| state.remote_image(source));
@@ -1570,7 +1925,7 @@ fn image_block(
     let width = declared_width
         .or_else(|| natural.map(|[width, _]| width))
         .unwrap_or(560.0)
-        .clamp(24.0, 560.0);
+        .clamp(if tiny { 1.0 } else { 24.0 }, 560.0);
     let height = declared_height
         .or_else(|| {
             natural.and_then(|[natural_width, natural_height]| {
@@ -1582,7 +1937,7 @@ fn image_block(
         } else {
             180.0
         })
-        .clamp(18.0, 420.0);
+        .clamp(if tiny { 1.0 } else { 18.0 }, 420.0);
 
     let failed = source_key
         .as_deref()
@@ -1718,8 +2073,8 @@ fn plain_block(state: &AppState, theme: &Emc2Theme, mail: &Mail, block: &PlainTe
             text: value,
             attribution,
         } => {
-            let display = state.display_text(value, Some(mail));
-            let (content, spans, links) = linkified_plain_text(&display, theme);
+            let (content, spans, links) =
+                linkified_plain_text_privacy(value, theme, Some(state), Some(mail));
             let mut element = rich(content, spans)
                 .font(
                     TextStyle::new(
@@ -1762,8 +2117,12 @@ fn plain_block(state: &AppState, theme: &Emc2Theme, mail: &Mail, block: &PlainTe
 fn reply_strip(_state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> El {
     let _ = kit;
     let id = mail.id.clone();
-    let has_reply_all =
-        mail.cc.as_deref().is_some_and(|cc| !cc.trim().is_empty()) || mail.to.contains(',');
+    let recipients = format!("{};{}", mail.to, mail.cc.as_deref().unwrap_or(""));
+    let has_reply_all = recipients
+        .split([',', ';'])
+        .filter(|part| !part.trim().is_empty())
+        .count()
+        > 1;
     let mut actions = row()
         .key(format!("reply-strip-{id}"))
         .w_full()
@@ -2108,5 +2467,64 @@ mod tests {
         assert!(joined.contains(emc2_core::PRIVACY_MASK));
         assert!(!joined.contains("Maya Chen"));
         assert!(!joined.contains("maya.chen@example.org"));
+    }
+
+    #[test]
+    fn plain_scanner_strips_prose_delimiters_and_rejects_malformed_urls() {
+        let theme = Emc2Theme::resolve(&crate::theme::ThemeConfig::default(), true);
+        let (_, spans, links) = linkified_plain_text(
+            "See (https://example.com/a(b)), and https://example.com/%zz plus wordhttps://example.com/no",
+            &theme,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(links.len(), 1);
+        assert!(
+            links[0]
+                .href
+                .as_deref()
+                .is_some_and(|href| href.ends_with("a(b)"))
+        );
+    }
+
+    #[test]
+    fn semicolon_recipients_expose_reply_all() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "work-001")
+                .unwrap();
+            mail.to = "one@example.com; two@example.com".into();
+        }
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(visible_text(&runtime).contains("Reply all"));
+    }
+
+    #[test]
+    fn non_rendering_html_falls_back_to_plain_text_and_gallery_surface() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "work-001")
+                .unwrap();
+            mail.body = "Plain fallback sentinel".into();
+            mail.html = Some(Some("<div><hr><br></div>".into()));
+            mail.images = Some(vec![emc2_core::MailImage {
+                src: "https://images.example.com/fallback.png".into(),
+                alt: "Fallback image".into(),
+            }]);
+        }
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let text = visible_text(&runtime);
+        assert!(text.contains("Plain fallback sentinel"), "{text}");
+        assert!(text.contains("Loading image"), "{text}");
+        assert!(text.contains("Fallback image"), "{text}");
     }
 }

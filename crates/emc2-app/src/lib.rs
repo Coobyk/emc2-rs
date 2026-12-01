@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use backend::{BackendBridge, BackendEvent, ProfileConfig, StateSnapshot, default_profile_dir};
-use rune::{AppSpec, Cx, El, Tx, col, el, row};
+use rune::{AppSpec, Color, Cx, El, Tx, col, el, row, text};
 use state::{
-    AppState, AppToast, DialogKind, MailView, NavRoute, SettingsSection, ToastKind, WorkView,
+    AppState, AppToast, DialogKind, MailView, NavRoute, ReadingLayout, SettingsSection,
+    ShellPreferenceStore, ToastKind, WorkView,
 };
 use theme::{AppearanceMode, Emc2Theme};
 
@@ -29,7 +30,7 @@ static NEXT_NOTICE_ID: AtomicU64 = AtomicU64::new(1 << 62);
 
 type SceneEntry = (&'static str, fn(&mut AppState));
 
-const DEFAULT_WIDTH: f32 = 1360.0;
+const DEFAULT_WIDTH: f32 = 1440.0;
 
 fn mail_list_width(window_width: f32, font_scale: f32) -> f32 {
     let upper = (448.0 * font_scale.max(1.0)).min(560.0);
@@ -56,11 +57,24 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .layout_size("app-root")
         .map_or(DEFAULT_WIDTH, |size| size[0]);
 
-    let content = match state.route {
+    let narrow = window_width < 760.0;
+    let settings_open = matches!(state.route, NavRoute::Settings(_));
+    let content_route = match state.route {
+        NavRoute::Settings(_) => state
+            .settings_return_route
+            .filter(|route| !matches!(route, NavRoute::Settings(_)))
+            .unwrap_or(NavRoute::Work(WorkView::Today)),
+        route => route,
+    };
+
+    let content = match content_route {
         NavRoute::Mail(MailView::Drafts) => compose::view_drafts_page(state, &theme, &kit),
         NavRoute::Mail(MailView::Scheduled) => compose::view_scheduled_page(state, &theme, &kit),
         NavRoute::Mail(_) => {
-            if state.open_mail_id.is_some() && window_width >= 1200.0 {
+            if state.open_mail_id.is_some()
+                && state.reading_layout == ReadingLayout::Split
+                && window_width >= 1200.0
+            {
                 let list_width = mail_list_width(window_width, state.theme.font_scale);
                 row()
                     .key("mail-split")
@@ -106,8 +120,15 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(theme.bg)
-        .on_key(|s: &mut AppState, ev, _tx| s.handle_key_shortcut(ev.key.clone(), ev.mods));
-    if state.sidebar_open {
+        .on_key(|s: &mut AppState, ev, tx| {
+            let key = ev.key.clone();
+            let handled = s.handle_key_shortcut(key.clone(), ev.mods);
+            if handled && matches!(key, rune::Key::Function(6)) {
+                tx.focus(s.focus_key_for_region(), true);
+            }
+            handled
+        });
+    if !narrow && state.sidebar_open {
         base = base.child(shell::view_sidebar(state, &theme, &kit));
     }
     let base = base.child(
@@ -117,15 +138,149 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_w(0.0)
             .min_h(0.0)
             .h_full()
-            .child(shell::view_toolbar(state, &theme, &kit))
+            .child(shell::view_toolbar(state, &theme, &kit, narrow))
             .child(
-                shell::wrap_viewport(content, &theme, state.sidebar_open, window_width)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0),
+                shell::wrap_viewport_with_inset(
+                    content,
+                    &theme,
+                    state.sidebar_open,
+                    window_width,
+                    state.frame_inset,
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0),
             ),
     );
-    rune_kit::root(base, dialogs::view_overlays(state, &theme, &kit))
+    let mut overlays = Vec::new();
+    if narrow && state.mobile_sidebar_open {
+        overlays.push(mobile_sidebar_overlay(state, &theme, &kit));
+    }
+    if state.search_options_open {
+        overlays.push(shell::search_options_popover(state, &theme, &kit));
+    }
+    if settings_open && let NavRoute::Settings(section) = state.route {
+        overlays.push(settings_overlay(state, &theme, &kit, section));
+    }
+    overlays.extend(dialogs::view_overlays(state, &theme, &kit));
+    rune_kit::root(base, overlays)
+}
+
+fn close_settings_action(state: &mut AppState) {
+    state.close_settings();
+}
+
+fn close_mobile_sidebar(state: &mut AppState) {
+    state.mobile_sidebar_open = false;
+    state.focus_region = state::ShellRegion::List;
+}
+
+fn mobile_sidebar_overlay(state: &AppState, theme: &Emc2Theme, kit: &rune_kit::Kit) -> El {
+    el().key("mobile-sidebar-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key("mobile-sidebar-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(0.32))
+                .on_background_press(close_mobile_sidebar),
+        )
+        .child(
+            el().key("mobile-sidebar-drawer")
+                .absolute(0.0, 0.0)
+                .h_full()
+                .fill(theme.surface)
+                .shadow(18.0, 34.0, Color::BLACK.alpha(0.28))
+                .child(shell::view_sidebar(state, theme, kit)),
+        )
+}
+
+fn settings_overlay(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &rune_kit::Kit,
+    section: SettingsSection,
+) -> El {
+    let panel = col()
+        .key("settings-dialog")
+        .role("dialog")
+        .label("Settings")
+        .w(920.0)
+        .max_w(920.0)
+        .h(680.0)
+        .max_h(680.0)
+        .radius(crate::theme::RADIUS_PANE)
+        .fill(theme.surface)
+        .border(1.0, theme.control_border)
+        .shadow(
+            14.0,
+            38.0,
+            Color::BLACK.alpha(if theme.is_dark { 0.46 } else { 0.2 }),
+        )
+        .clip_rounded(crate::theme::RADIUS_PANE)
+        .child(
+            row()
+                .key("settings-dialog-header")
+                .w_full()
+                .h(42.0)
+                .pl(16.0)
+                .pr(10.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.line_subtle)
+                .child(
+                    text("Settings")
+                        .font(kit.ty.ui_medium)
+                        .color(theme.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    el().key("settings-close")
+                        .label("Close settings")
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(crate::theme::RADIUS_CONTROL)
+                        .hover_fill(theme.hover)
+                        .press_fill(theme.selected)
+                        .focusable(true)
+                        .child(rune::icon(&icons::CLOSE, 14.0).color(theme.text_muted))
+                        .on_press(close_settings_action),
+                ),
+        )
+        .child(
+            settings::view_settings(state, theme, kit, section)
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full(),
+        )
+        .modal(true, close_settings_action);
+
+    el().key("settings-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key("settings-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(theme.bg.alpha(0.52))
+                .on_background_press(close_settings_action),
+        )
+        .child(
+            col()
+                .key("settings-center")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .padding(18.0)
+                .center()
+                .child(panel),
+        )
 }
 
 pub fn run() {
@@ -137,25 +292,25 @@ pub fn run() {
 fn app_spec() -> AppSpec<AppState> {
     AppSpec {
         title: "Emc²",
-        size: (1360.0, 860.0),
-        min_size: Some((760.0, 560.0)),
+        size: (1440.0, 900.0),
+        min_size: Some((900.0, 560.0)),
         init: init_app_state,
         view,
         scenes: SCENES,
         setup: Some(setup_backend),
         poll: Some(poll_backend),
         on_key: Some(app_key),
-        ..AppSpec::new("Emc²", (1360.0, 860.0), init_app_state, view)
+        ..AppSpec::new("Emc²", (1440.0, 900.0), init_app_state, view)
     }
 }
 
 fn init_app_state() -> AppState {
     if headless_requested() {
-        return AppState::demo();
+        return finalize_app_state(AppState::demo());
     }
     let profile = PROFILE.get().cloned().unwrap_or_default();
     let ProfileConfig::IsolatedProfile(path) = profile else {
-        return AppState::demo();
+        return finalize_app_state(AppState::demo());
     };
     match BackendBridge::connect(&ProfileConfig::IsolatedProfile(path.clone())) {
         Ok(Some(bridge)) => match bridge.initial_state() {
@@ -163,15 +318,22 @@ fn init_app_state() -> AppState {
                 if let Ok(mut slot) = BACKEND.lock() {
                     *slot = Some(bridge);
                 }
-                state
+                finalize_app_state(state)
             }
-            Err(error) => {
-                profile_error_state(format!("Unable to load the selected profile: {error}"))
-            }
+            Err(error) => finalize_app_state(profile_error_state(format!(
+                "Unable to load the selected profile: {error}",
+            ))),
         },
-        Ok(None) => AppState::demo(),
-        Err(error) => profile_error_state(format!("Unable to open the selected profile: {error}")),
+        Ok(None) => finalize_app_state(AppState::demo()),
+        Err(error) => finalize_app_state(profile_error_state(format!(
+            "Unable to open the selected profile: {error}",
+        ))),
     }
+}
+
+fn finalize_app_state(mut state: AppState) -> AppState {
+    state.install_shell_preferences(ShellPreferenceStore::open("dev.emc2.mail"));
+    state
 }
 
 fn profile_error_state(message: String) -> AppState {
@@ -241,11 +403,18 @@ fn setup_backend(state: &mut AppState, waker: rune::Waker) {
     with_backend(|bridge| bridge.set_waker(waker));
 }
 
-fn app_key(state: &mut AppState, event: &rune::KeyEvent, _tx: &mut Tx) -> bool {
-    state.handle_key_shortcut(event.key.clone(), event.mods)
+fn app_key(state: &mut AppState, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let key = event.key.clone();
+    let handled = state.handle_key_shortcut(key.clone(), event.mods);
+    if handled && matches!(key, rune::Key::Function(6)) {
+        tx.focus(state.focus_key_for_region(), true);
+    }
+    handled
 }
 
-fn poll_backend(state: &mut AppState, _time: f64, _tx: &mut Tx) -> bool {
+fn poll_backend(state: &mut AppState, time: f64, _tx: &mut Tx) -> bool {
+    let mut shell_changed = state.poll_shell(time as f32);
+    shell_changed |= state.persist_shell_preferences_if_changed();
     let commands = state.drain_pending_commands();
     let Some((failed, events, snapshot)) = with_backend(|bridge| {
         let mut failed = 0usize;
@@ -256,10 +425,10 @@ fn poll_backend(state: &mut AppState, _time: f64, _tx: &mut Tx) -> bool {
         }
         (failed, bridge.drain_events(), bridge.take_snapshot())
     }) else {
-        return false;
+        return shell_changed;
     };
 
-    let mut changed = failed > 0;
+    let mut changed = failed > 0 || shell_changed;
     if failed > 0 {
         state.status_note = Some("The backend stopped before every change could be saved.".into());
     }
@@ -486,6 +655,79 @@ mod tests {
         assert_eq!(ProfileConfig::default(), ProfileConfig::Demo);
         let state = AppState::demo();
         assert!(state.demo_mode);
+    }
+
+    #[test]
+    fn shell_window_spec_uses_original_desktop_dimensions() {
+        let spec = app_spec();
+        assert_eq!(spec.size, (1440.0, 900.0));
+        assert_eq!(spec.min_size, Some((900.0, 560.0)));
+    }
+
+    #[test]
+    fn reading_layout_controls_split_reader_at_wide_viewport() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.open_mail(state.visible_messages().0[0].id.clone().as_str());
+        state.reading_layout = ReadingLayout::Split;
+        let mut runtime = Runtime::new(state.clone(), view, (1300.0, 820.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("mail-split"))
+        );
+
+        let mut full = state;
+        full.reading_layout = ReadingLayout::Full;
+        let mut runtime = Runtime::new(full, view, (1300.0, 820.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("mail-split"))
+        );
+    }
+
+    #[test]
+    fn settings_mounts_as_modal_over_the_return_route() {
+        let mut state = AppState::demo();
+        state.navigate_to(NavRoute::Mail(MailView::Inbox));
+        state.open_settings(SettingsSection::Interaction);
+        let mut runtime = Runtime::new(state, view, (1100.0, 760.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("settings-dialog"))
+        );
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("mail-list"))
+        );
+    }
+
+    #[test]
+    fn narrow_viewport_uses_mobile_sidebar_overlay_state() {
+        let mut state = AppState::demo();
+        state.mobile_sidebar_open = true;
+        let mut runtime = Runtime::new(state, view, (700.0, 760.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("mobile-sidebar-overlay"))
+        );
     }
 
     #[test]

@@ -1280,6 +1280,1137 @@ pub fn parse_unsubscribe(headers: &[HeaderLine]) -> Option<Unsubscribe> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Wave 8 workspace parity primitives. These are pure validation/projection
+// helpers: durable execution still belongs to the store/backend transaction.
+// ---------------------------------------------------------------------------
+
+pub const WORKSPACE_LOAD_FAILURE_COPY: &str =
+    "Workspace could not be loaded. Cached work may be stale. Refresh before editing.";
+pub const WORKSPACE_REFRESH_AFTER_WRITE_COPY: &str = "Change was saved, but workspace refresh failed. Your input remains here. Refresh the workspace to inspect the saved result before making another change.";
+pub const WORKSPACE_UNKNOWN_WRITE_COPY: &str = "Change was not confirmed. Your input is still here. Refresh and review saved work before retrying; the change may already have been saved.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMutationBlock {
+    Unloaded,
+    Stale,
+    Pending,
+    ReviewRequired,
+}
+
+impl WorkspaceMutationBlock {
+    pub fn copy(self) -> &'static str {
+        match self {
+            Self::Unloaded => "Workspace has not loaded. Refresh saved work before editing.",
+            Self::Stale => "Workspace data may be stale. Refresh saved work before editing.",
+            Self::Pending => "Another workspace change is still saving.",
+            Self::ReviewRequired => {
+                "A workspace change has an unknown outcome. Refresh and review saved work before retrying."
+            }
+        }
+    }
+}
+
+pub fn workspace_mutation_block(
+    loaded: bool,
+    stale: bool,
+    pending: bool,
+    review_required: bool,
+) -> Option<WorkspaceMutationBlock> {
+    if !loaded {
+        Some(WorkspaceMutationBlock::Unloaded)
+    } else if stale {
+        Some(WorkspaceMutationBlock::Stale)
+    } else if pending {
+        Some(WorkspaceMutationBlock::Pending)
+    } else if review_required {
+        Some(WorkspaceMutationBlock::ReviewRequired)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceWriteOutcome {
+    Confirmed,
+    ProvenRejected,
+    Unknown,
+}
+
+pub fn classify_workspace_write_status(
+    status: Option<u16>,
+    single_request: bool,
+) -> WorkspaceWriteOutcome {
+    match status {
+        Some(status) if (200..300).contains(&status) => WorkspaceWriteOutcome::Confirmed,
+        Some(status) if single_request && (400..500).contains(&status) => {
+            WorkspaceWriteOutcome::ProvenRejected
+        }
+        _ => WorkspaceWriteOutcome::Unknown,
+    }
+}
+
+pub fn require_captured_revision(
+    expected: u32,
+    current: Option<u32>,
+    noun: &str,
+) -> Result<(), String> {
+    match current {
+        None => Err(format!("{noun} not found.")),
+        Some(current) if current != expected => Err(format!(
+            "{noun} changed. Read the current revision before saving."
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+fn trimmed_len(value: &str) -> usize {
+    value.trim().chars().count()
+}
+
+fn valid_date_only(value: &str) -> bool {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
+
+pub fn validate_commitment_text(text: &str) -> Result<String, String> {
+    let value = text.trim();
+    if value.is_empty() {
+        return Err("Describe what needs to happen.".into());
+    }
+    if trimmed_len(value) > 1000 {
+        return Err("Keep the work title under 1000 characters.".into());
+    }
+    Ok(value.to_string())
+}
+
+pub fn validate_commitment_reason(reason: &str) -> Result<String, String> {
+    let value = reason.trim();
+    if value.is_empty() {
+        return Err("Say why this work is tracked or changed.".into());
+    }
+    if trimmed_len(value) > 2000 {
+        return Err("Keep the reason under 2000 characters.".into());
+    }
+    Ok(value.to_string())
+}
+
+pub fn validate_evidence_ids(ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Err("Choose at least one supporting email.".into());
+    }
+    if ids.len() > 200 {
+        return Err("Choose at most 200 supporting emails.".into());
+    }
+    if ids
+        .iter()
+        .any(|id| id.trim().is_empty() || id.chars().count() > 300)
+    {
+        return Err("Supporting email identities are invalid.".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CommitmentPatch {
+    pub expected_revision: Option<u32>,
+    pub text: Option<String>,
+    pub reason: Option<String>,
+    pub status: Option<CommitmentStatus>,
+    pub due_date: Option<Option<String>>,
+    pub follow_up_at: Option<Option<i64>>,
+    pub evidence_mail_ids: Option<Vec<String>>,
+    pub project_id: Option<Option<String>>,
+}
+
+fn deadline_from_date(value: &str) -> Option<i64> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(12, 0, 0)
+        .map(|time| time.and_utc().timestamp_millis())
+}
+
+pub fn open_commitment(status: CommitmentStatus) -> bool {
+    matches!(
+        status,
+        CommitmentStatus::NeedsReply | CommitmentStatus::NeedsWork | CommitmentStatus::Waiting
+    )
+}
+
+/// Validate and apply a commitment edit with a captured revision. The helper is
+/// pure; callers still need acknowledged exactly-once backend execution.
+pub fn apply_commitment_patch(
+    current: &Commitment,
+    patch: CommitmentPatch,
+    now: i64,
+) -> Result<Commitment, String> {
+    if let Some(expected) = patch.expected_revision {
+        require_captured_revision(expected, Some(current.revision), "Commitment")?;
+    }
+    let mut next = current.clone();
+    if let Some(text) = patch.text {
+        next.text = validate_commitment_text(&text)?;
+    }
+    if let Some(reason) = patch.reason {
+        next.reason = validate_commitment_reason(&reason)?;
+    }
+    if let Some(status) = patch.status {
+        next.status = status;
+    }
+    if let Some(due_date) = patch.due_date {
+        match due_date {
+            Some(day) => {
+                if !valid_date_only(&day) {
+                    return Err("Choose a valid calendar date.".into());
+                }
+                next.due_at = deadline_from_date(&day);
+                next.due_date = Some(day);
+            }
+            None => {
+                next.due_at = None;
+                next.due_date = None;
+            }
+        }
+    }
+    if let Some(follow_up_at) = patch.follow_up_at {
+        if let Some(at) = follow_up_at {
+            if !(0..=253_402_300_799_999).contains(&at) {
+                return Err("Choose a valid reminder time.".into());
+            }
+            next.follow_up_at = Some(at);
+        } else {
+            next.follow_up_at = None;
+        }
+    }
+    if let Some(evidence) = patch.evidence_mail_ids {
+        validate_evidence_ids(&evidence)?;
+        next.evidence_mail_ids = evidence;
+    }
+    if let Some(project_id) = patch.project_id {
+        next.project_id = project_id.filter(|id| !id.trim().is_empty());
+    }
+    next.revision = current.revision.saturating_add(1);
+    next.updated_at = now;
+    next.history.push(CommitmentChange {
+        at: now,
+        status: next.status,
+        due_at: next.due_at,
+        due_date: next.due_date.clone(),
+        follow_up_at: next.follow_up_at,
+        reason: next.reason.clone(),
+        text: next.text.clone(),
+        evidence_mail_ids: next.evidence_mail_ids.clone(),
+    });
+    Ok(next)
+}
+
+pub fn validate_project_input(
+    name: &str,
+    source_mail_ids: &[String],
+    account_ids: &[String],
+    confirm_account_ids: Option<&[String]>,
+    previously_confirmed: bool,
+) -> Result<bool, String> {
+    let name = name.trim();
+    if name.is_empty() || trimmed_len(name) > 200 {
+        return Err("Enter a project name up to 200 characters.".into());
+    }
+    validate_evidence_ids(source_mail_ids)?;
+    let mut accounts = account_ids.to_vec();
+    accounts.sort();
+    accounts.dedup();
+    if accounts.is_empty() {
+        return Err("Select at least one source message.".into());
+    }
+    if accounts.len() > 1 && !previously_confirmed {
+        let mut confirmed = confirm_account_ids.unwrap_or(&[]).to_vec();
+        confirmed.sort();
+        confirmed.dedup();
+        if confirmed != accounts {
+            return Err("Confirm the exact account set before combining these sources.".into());
+        }
+    }
+    Ok(accounts.len() > 1)
+}
+
+pub fn validate_project_decision(
+    text: &str,
+    source_mail_ids: &[String],
+    project_source_mail_ids: &[String],
+) -> Result<String, String> {
+    let value = text.trim();
+    if value.is_empty() || trimmed_len(value) > 2000 {
+        return Err("Record what was agreed in at most 2000 characters.".into());
+    }
+    validate_evidence_ids(source_mail_ids)?;
+    if source_mail_ids
+        .iter()
+        .any(|id| !project_source_mail_ids.contains(id))
+    {
+        return Err("Decision sources must be explicitly selected project sources.".into());
+    }
+    Ok(value.to_string())
+}
+
+pub const AGENT_APP_ORIGIN_CUTOFF_MS: i64 = 1_794_070_125_000;
+
+pub fn agent_tool_for_action(action: AgentAction) -> AgentTool {
+    match action {
+        AgentAction::Send => AgentTool::ReplyToEmail,
+        AgentAction::Draft => AgentTool::ProposeDraft,
+        AgentAction::Archive => AgentTool::ArchiveEmail,
+        AgentAction::Read => AgentTool::MarkRead,
+    }
+}
+
+pub fn agent_proposal_is_app_prepared(
+    proposal: &AgentProposal,
+    agent_provider_key_exists: bool,
+) -> bool {
+    proposal.origin.as_deref() == Some("app")
+        || (proposal.origin.is_none()
+            && proposal.action == AgentAction::Draft
+            && proposal.created_at < AGENT_APP_ORIGIN_CUTOFF_MS
+            && agent_provider_key_exists)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentApprovalBlocker {
+    NotPending,
+    DigestMismatch,
+    PermissionMissing,
+    AccountMissing,
+    McpDisabled,
+    SourceMissing,
+    SourceChanged,
+}
+
+impl AgentApprovalBlocker {
+    pub fn copy(self) -> &'static str {
+        match self {
+            Self::NotPending | Self::DigestMismatch => {
+                "Proposal changed or has already been consumed."
+            }
+            Self::PermissionMissing => "This agent has no grant for that account and tool.",
+            Self::AccountMissing => "The proposal account is unavailable.",
+            Self::McpDisabled => "MCP is disabled. Agent approvals are revoked.",
+            Self::SourceMissing => "Source unavailable. Refresh evidence before approval.",
+            Self::SourceChanged => {
+                "Evidence changed since this proposal. Reject it and request a fresh proposal."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentApprovalAssessment {
+    pub blockers: Vec<AgentApprovalBlocker>,
+    pub required_tool: AgentTool,
+    pub app_prepared: bool,
+    pub creates_draft: bool,
+    pub mutates_mail: bool,
+}
+
+impl AgentApprovalAssessment {
+    pub fn can_approve(&self) -> bool {
+        self.blockers.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AgentApprovalContext<'a> {
+    pub grant: Option<&'a AgentGrant>,
+    pub account_exists: bool,
+    pub source_exists: bool,
+    pub current_source_fingerprint: Option<&'a str>,
+    pub mcp_enabled: bool,
+    pub agent_provider_key_exists: bool,
+}
+
+pub fn assess_agent_proposal_approval(
+    proposal: &AgentProposal,
+    submitted_digest: &str,
+    context: AgentApprovalContext<'_>,
+) -> AgentApprovalAssessment {
+    let mut blockers = Vec::new();
+    if proposal.status != AgentProposalStatus::Pending {
+        blockers.push(AgentApprovalBlocker::NotPending);
+    }
+    if proposal.digest != submitted_digest {
+        blockers.push(AgentApprovalBlocker::DigestMismatch);
+    }
+    if !context.account_exists {
+        blockers.push(AgentApprovalBlocker::AccountMissing);
+    }
+    let required_tool = agent_tool_for_action(proposal.action);
+    let permitted = context.grant.is_some_and(|grant| {
+        grant.id == proposal.agent_id
+            && grant.tools.contains(&required_tool)
+            && grant.account_ids.contains(&proposal.account_id)
+            && context.account_exists
+    });
+    if !permitted {
+        blockers.push(AgentApprovalBlocker::PermissionMissing);
+    }
+    let app_prepared = agent_proposal_is_app_prepared(proposal, context.agent_provider_key_exists);
+    if !app_prepared && !context.mcp_enabled {
+        blockers.push(AgentApprovalBlocker::McpDisabled);
+    }
+    if proposal.source_mail_id.is_some() {
+        if !context.source_exists {
+            blockers.push(AgentApprovalBlocker::SourceMissing);
+        } else if proposal.source_changed == Some(true)
+            || proposal
+                .source_fingerprint
+                .as_deref()
+                .is_some_and(|expected| context.current_source_fingerprint != Some(expected))
+        {
+            blockers.push(AgentApprovalBlocker::SourceChanged);
+        }
+    }
+    AgentApprovalAssessment {
+        blockers,
+        required_tool,
+        app_prepared,
+        creates_draft: matches!(proposal.action, AgentAction::Draft | AgentAction::Send),
+        mutates_mail: matches!(proposal.action, AgentAction::Archive | AgentAction::Read),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarEntryKind {
+    Deadline,
+    FollowUp,
+    NoDeadline,
+    Snoozed,
+    Event,
+}
+
+impl CalendarEntryKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deadline => "Deadline",
+            Self::FollowUp => "Follow-up",
+            Self::NoDeadline => "No deadline",
+            Self::Snoozed => "Snoozed",
+            Self::Event => "Event",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CalendarEntryItem<'a> {
+    Commitment(&'a Commitment),
+    Mail(&'a Mail),
+    Event(&'a CalendarEvent),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalendarEntry<'a> {
+    pub item: CalendarEntryItem<'a>,
+    pub day: String,
+    pub kind: CalendarEntryKind,
+    pub at: Option<i64>,
+}
+
+impl<'a> CalendarEntry<'a> {
+    pub fn id(&self) -> &str {
+        match self.item {
+            CalendarEntryItem::Commitment(item) => &item.id,
+            CalendarEntryItem::Mail(item) => &item.id,
+            CalendarEntryItem::Event(item) => &item.id,
+        }
+    }
+}
+
+fn local_day_from_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .with_timezone(&Local)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn commitment_deadline_day(item: &Commitment) -> Option<String> {
+    item.due_date
+        .clone()
+        .or_else(|| item.due_at.map(local_day_from_ms))
+}
+
+pub fn calendar_entries<'a>(
+    commitments: &'a [Commitment],
+    messages: &'a [Mail],
+    now: i64,
+    events: &'a [CalendarEvent],
+    window: Option<(&str, &str)>,
+) -> Vec<CalendarEntry<'a>> {
+    let today = local_day_from_ms(now);
+    let mut entries = Vec::new();
+    for item in commitments
+        .iter()
+        .filter(|item| open_commitment(item.status))
+    {
+        let mut dated = false;
+        if let Some(day) = commitment_deadline_day(item) {
+            entries.push(CalendarEntry {
+                item: CalendarEntryItem::Commitment(item),
+                day,
+                kind: CalendarEntryKind::Deadline,
+                at: item.due_at,
+            });
+            dated = true;
+        }
+        if let Some(at) = item.follow_up_at {
+            entries.push(CalendarEntry {
+                item: CalendarEntryItem::Commitment(item),
+                day: local_day_from_ms(at),
+                kind: CalendarEntryKind::FollowUp,
+                at: Some(at),
+            });
+            dated = true;
+        }
+        if !dated {
+            entries.push(CalendarEntry {
+                item: CalendarEntryItem::Commitment(item),
+                day: today.clone(),
+                kind: CalendarEntryKind::NoDeadline,
+                at: None,
+            });
+        }
+    }
+    for mail in messages.iter().filter(|mail| {
+        !mail.archived
+            && mail.direction != Some(crate::types::MailDirection::Sent)
+            && mail.snoozed_until.is_some_and(|at| at > now)
+    }) {
+        let at = mail.snoozed_until.unwrap_or_default();
+        entries.push(CalendarEntry {
+            item: CalendarEntryItem::Mail(mail),
+            day: local_day_from_ms(at),
+            kind: CalendarEntryKind::Snoozed,
+            at: Some(at),
+        });
+    }
+    for event in events.iter().filter(|event| {
+        event
+            .work_session
+            .as_ref()
+            .is_none_or(|session| session.status != WorkSessionStatus::Removed)
+    }) {
+        let at = (!event.all_day)
+            .then(|| {
+                chrono::DateTime::parse_from_rfc3339(&event.start)
+                    .ok()
+                    .map(|date| date.timestamp_millis())
+            })
+            .flatten();
+        for day in event.event_days(window) {
+            entries.push(CalendarEntry {
+                item: CalendarEntryItem::Event(event),
+                day,
+                kind: CalendarEntryKind::Event,
+                at,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.day
+            .cmp(&b.day)
+            .then(a.at.unwrap_or(0).cmp(&b.at.unwrap_or(0)))
+            .then(a.id().cmp(b.id()))
+    });
+    entries
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EventFields {
+    pub title: String,
+    pub all_day: bool,
+    pub start_date: String,
+    pub start_time: String,
+    pub end_date: String,
+    pub end_time: String,
+    pub attendees: String,
+    pub location: String,
+    pub meet_link: String,
+    pub notes: String,
+    pub account_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_mail_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEventInput {
+    pub title: String,
+    pub start: String,
+    pub end: String,
+    pub all_day: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meet_link: Option<String>,
+    pub attendees: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_mail_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSessionInput {
+    pub start: String,
+    pub end: String,
+    pub busy: bool,
+    pub time_zone: String,
+}
+
+fn add_days_to_date(day: &str, days: i64) -> Option<String> {
+    NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()?
+        .checked_add_signed(Duration::days(days))
+        .map(format_day)
+}
+
+fn parse_local_event_time(
+    date: &str,
+    time: &str,
+    unambiguous: bool,
+) -> Option<chrono::DateTime<Local>> {
+    let naive =
+        chrono::NaiveDateTime::parse_from_str(&format!("{date}T{time}:00"), "%Y-%m-%dT%H:%M:%S")
+            .ok()?;
+    let resolved = Local.from_local_datetime(&naive);
+    if unambiguous {
+        resolved.single()
+    } else {
+        resolved.earliest()
+    }
+}
+
+pub fn parse_attendee_list(value: &str) -> Result<Vec<String>, String> {
+    let mut attendees = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in value.split([',', ';']) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let address = if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>'))
+            && start < end
+        {
+            &trimmed[start + 1..end]
+        } else {
+            trimmed
+        }
+        .trim();
+        if !valid_email(address) {
+            return Err("Check the attendee addresses. Separate them with commas.".into());
+        }
+        if seen.insert(address.to_lowercase()) {
+            attendees.push(address.to_string());
+        }
+        if attendees.len() > 50 {
+            return Err("Invite at most 50 attendees.".into());
+        }
+    }
+    if !value.trim().is_empty() && attendees.is_empty() {
+        return Err("Check the attendee addresses. Separate them with commas.".into());
+    }
+    Ok(attendees)
+}
+
+fn event_input_with_mode(
+    fields: &EventFields,
+    unambiguous: bool,
+) -> Result<CalendarEventInput, String> {
+    let title = fields.title.trim();
+    if title.is_empty() {
+        return Err("Add a title.".into());
+    }
+    if trimmed_len(title) > 300 {
+        return Err("Keep the title under 300 characters.".into());
+    }
+    let (start, end, length_ms) = if fields.all_day {
+        if !valid_date_only(&fields.start_date) || !valid_date_only(&fields.end_date) {
+            return Err("Choose the first and last day.".into());
+        }
+        let Some(exclusive_end) = add_days_to_date(&fields.end_date, 1) else {
+            return Err("Choose a valid calendar date.".into());
+        };
+        let start_ms = NaiveDate::parse_from_str(&fields.start_date, "%Y-%m-%d")
+            .ok()
+            .and_then(|day| day.and_hms_opt(0, 0, 0))
+            .map(|time| time.and_utc().timestamp_millis())
+            .unwrap_or_default();
+        let end_ms = NaiveDate::parse_from_str(&exclusive_end, "%Y-%m-%d")
+            .ok()
+            .and_then(|day| day.and_hms_opt(0, 0, 0))
+            .map(|time| time.and_utc().timestamp_millis())
+            .unwrap_or_default();
+        (fields.start_date.clone(), exclusive_end, end_ms - start_ms)
+    } else {
+        if fields.start_date.is_empty()
+            || fields.end_date.is_empty()
+            || fields.start_time.is_empty()
+            || fields.end_time.is_empty()
+        {
+            return Err("Choose a start and end time.".into());
+        }
+        let error = || {
+            if unambiguous {
+                "This local time does not exist or occurs twice. Choose an unambiguous time."
+                    .to_string()
+            } else {
+                "This local time does not exist. Choose another time.".to_string()
+            }
+        };
+        let Some(start) =
+            parse_local_event_time(&fields.start_date, &fields.start_time, unambiguous)
+        else {
+            return Err(error());
+        };
+        let Some(end) = parse_local_event_time(&fields.end_date, &fields.end_time, unambiguous)
+        else {
+            return Err(error());
+        };
+        (
+            start.with_timezone(&chrono::Utc).to_rfc3339(),
+            end.with_timezone(&chrono::Utc).to_rfc3339(),
+            end.timestamp_millis() - start.timestamp_millis(),
+        )
+    };
+    if length_ms <= 0 {
+        return Err("The event must end after it starts.".into());
+    }
+    if length_ms > (EVENT_MAX_DAYS as i64) * 86_400_000 {
+        return Err(format!("Events can last at most {EVENT_MAX_DAYS} days."));
+    }
+    let attendees = parse_attendee_list(&fields.attendees)?;
+    let meet_link = fields.meet_link.trim();
+    if !meet_link.is_empty() {
+        let valid = url::Url::parse(meet_link)
+            .ok()
+            .is_some_and(|url| url.scheme() == "https" && !url.host_str().unwrap_or("").is_empty());
+        if !valid {
+            return Err("Meeting links must start with https://.".into());
+        }
+    }
+    if trimmed_len(&fields.location) > 300 {
+        return Err("Keep the location under 300 characters.".into());
+    }
+    if trimmed_len(&fields.notes) > 5000 {
+        return Err("Keep notes under 5000 characters.".into());
+    }
+    Ok(CalendarEventInput {
+        title: title.to_string(),
+        start,
+        end,
+        all_day: fields.all_day,
+        account_id: (!fields.account_id.trim().is_empty())
+            .then(|| fields.account_id.trim().to_string()),
+        location: (!fields.location.trim().is_empty()).then(|| fields.location.trim().to_string()),
+        description: (!fields.notes.trim().is_empty()).then(|| fields.notes.clone()),
+        meet_link: (!meet_link.is_empty()).then(|| meet_link.to_string()),
+        attendees,
+        source_mail_id: fields.source_mail_id.clone(),
+    })
+}
+
+pub fn event_input(fields: &EventFields) -> Result<CalendarEventInput, String> {
+    event_input_with_mode(fields, false)
+}
+
+pub fn work_session_input(fields: &EventFields, busy: bool) -> Result<WorkSessionInput, String> {
+    let mut session_fields = fields.clone();
+    session_fields.title = "Work session".into();
+    session_fields.all_day = false;
+    session_fields.attendees.clear();
+    session_fields.location.clear();
+    session_fields.notes.clear();
+    session_fields.meet_link.clear();
+    let input = event_input_with_mode(&session_fields, true)?;
+    Ok(WorkSessionInput {
+        start: input.start,
+        end: input.end,
+        busy,
+        time_zone: "local".into(),
+    })
+}
+
+pub fn transition_work_session(
+    event: &CalendarEvent,
+    status: WorkSessionStatus,
+    expected_revision: u32,
+    now: i64,
+) -> Result<CalendarEvent, String> {
+    require_captured_revision(expected_revision, Some(event.revision), "Work session")?;
+    let Some(session) = &event.work_session else {
+        return Err("This event is not a local work session.".into());
+    };
+    if session.status == status {
+        return Ok(event.clone());
+    }
+    if session.status == WorkSessionStatus::Removed {
+        return Err("A removed work session cannot be changed.".into());
+    }
+    if session.status == WorkSessionStatus::Finished && status == WorkSessionStatus::Planned {
+        return Err("A finished work session cannot be reopened.".into());
+    }
+    let mut next = event.clone();
+    next.work_session = Some(WorkSession {
+        status,
+        ..session.clone()
+    });
+    next.revision = event.revision.saturating_add(1);
+    next.updated_at = now;
+    Ok(next)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvitationMethod {
+    #[serde(rename = "REQUEST")]
+    Request,
+    #[serde(rename = "REPLY")]
+    Reply,
+    #[serde(rename = "CANCEL")]
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvitationResponse {
+    #[serde(rename = "NEEDS-ACTION")]
+    NeedsAction,
+    #[serde(rename = "ACCEPTED")]
+    Accepted,
+    #[serde(rename = "TENTATIVE")]
+    Tentative,
+    #[serde(rename = "DECLINED")]
+    Declined,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationAttendee {
+    pub email: String,
+    pub response: InvitationResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Invitation {
+    pub uid: String,
+    pub sequence: u32,
+    pub method: InvitationMethod,
+    pub organizer: String,
+    pub attendees: Vec<InvitationAttendee>,
+    pub title: String,
+    pub start: String,
+    pub end: String,
+    pub all_day: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meet_link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RsvpRequest {
+    pub fingerprint: String,
+    pub response: InvitationResponse,
+    pub request_id: String,
+    #[serde(default)]
+    pub reconcile: bool,
+}
+
+pub fn validate_rsvp_request(request: &RsvpRequest) -> Result<(), String> {
+    if request.fingerprint.len() != 64
+        || !request.fingerprint.chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Err("Invitation identity unavailable. Reopen the email before responding.".into());
+    }
+    if request.request_id.trim().is_empty() || request.request_id.chars().count() > 100 {
+        return Err("Calendar request identity is invalid.".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailabilitySettings {
+    pub days: Vec<u8>,
+    pub start: String,
+    pub end: String,
+    pub duration_minutes: u32,
+    pub buffer_minutes: u32,
+    pub time_zone: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BusyPeriod {
+    pub start: String,
+    pub end: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BusySelection {
+    pub account_id: String,
+    pub calendar_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarOffer {
+    pub id: String,
+    pub account_id: String,
+    pub source_mail_id: String,
+    pub source_fingerprint: String,
+    pub recipient: String,
+    pub settings: AvailabilitySettings,
+    pub from: String,
+    pub to: String,
+    pub google: Vec<BusySelection>,
+    pub slots: Vec<BusyPeriod>,
+    pub input: String,
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<Vec<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub booking: Option<serde_json::Value>,
+}
+
+fn valid_clock_time(value: &str) -> bool {
+    chrono::NaiveTime::parse_from_str(value, "%H:%M").is_ok()
+}
+
+pub fn validate_availability_settings(settings: &AvailabilitySettings) -> Result<(), String> {
+    if settings.days.is_empty()
+        || settings.days.len() > 7
+        || settings.days.iter().any(|day| *day > 6)
+        || settings.days.iter().collect::<HashSet<_>>().len() != settings.days.len()
+    {
+        return Err("Choose at least one distinct weekday.".into());
+    }
+    if !valid_clock_time(&settings.start)
+        || !valid_clock_time(&settings.end)
+        || settings.start >= settings.end
+    {
+        return Err("Working hours must end after they start on the same day.".into());
+    }
+    if !(5..=480).contains(&settings.duration_minutes) {
+        return Err("Meeting length must be between 5 and 480 minutes.".into());
+    }
+    if settings.buffer_minutes > 120 {
+        return Err("Buffer must be at most 120 minutes.".into());
+    }
+    if settings.time_zone.trim().is_empty()
+        || settings.time_zone.chars().count() > 100
+        || !settings
+            .time_zone
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+        || !settings
+            .time_zone
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '/' | '-'))
+    {
+        return Err("Enter a valid IANA time zone.".into());
+    }
+    Ok(())
+}
+
+pub fn validate_offer_selection(offer: &CalendarOffer, selected: &[usize]) -> Result<(), String> {
+    if selected.is_empty() || selected.len() > 10 {
+        return Err("Choose between one and ten offered times.".into());
+    }
+    if selected.iter().collect::<HashSet<_>>().len() != selected.len()
+        || selected.iter().any(|index| *index >= offer.slots.len())
+    {
+        return Err("Choose valid distinct offered times.".into());
+    }
+    if offer.draft_id.is_some() {
+        return Err("This offer already has a prepared reply draft.".into());
+    }
+    Ok(())
+}
+
+/// Compute bounded UTC availability slots. Arbitrary IANA-zone conversion is a
+/// backend integration concern because the core crate intentionally has no timezone database.
+pub fn available_slots(
+    settings: &AvailabilitySettings,
+    from_ms: i64,
+    to_ms: i64,
+    busy: &[BusyPeriod],
+) -> Result<Vec<BusyPeriod>, String> {
+    validate_availability_settings(settings)?;
+    if settings.time_zone != "UTC" && settings.time_zone != "Etc/UTC" {
+        return Err("IANA time zone resolution is not available in the core crate yet.".into());
+    }
+    if to_ms <= from_ms || to_ms - from_ms > 32 * 86_400_000 {
+        return Err("Choose a range of at most 31 local dates.".into());
+    }
+    if busy.len() > 10_000 {
+        return Err("Too many busy periods.".into());
+    }
+    let buffer = i64::from(settings.buffer_minutes) * 60_000;
+    let mut busy_ms = Vec::new();
+    for period in busy {
+        let start = chrono::DateTime::parse_from_rfc3339(&period.start)
+            .map_err(|_| "A busy period must use a valid instant.".to_string())?
+            .timestamp_millis()
+            - buffer;
+        let end = chrono::DateTime::parse_from_rfc3339(&period.end)
+            .map_err(|_| "A busy period must use a valid instant.".to_string())?
+            .timestamp_millis()
+            + buffer;
+        if end <= start {
+            return Err("A busy period must end after it starts.".into());
+        }
+        busy_ms.push((start, end));
+    }
+    let parse_minutes = |value: &str| -> i64 {
+        value[..2].parse::<i64>().unwrap_or(0) * 60 + value[3..5].parse::<i64>().unwrap_or(0)
+    };
+    let duration = i64::from(settings.duration_minutes) * 60_000;
+    let start_minutes = parse_minutes(&settings.start);
+    let end_minutes = parse_minutes(&settings.end);
+    let mut slots = Vec::new();
+    let first_day = from_ms.div_euclid(86_400_000) * 86_400_000;
+    for day_offset in 0..32_i64 {
+        let day_start = first_day + day_offset * 86_400_000;
+        if day_start >= to_ms || slots.len() == 200 {
+            break;
+        }
+        let weekday = chrono::DateTime::from_timestamp_millis(day_start)
+            .map(|date| date.weekday().num_days_from_sunday() as u8)
+            .unwrap_or(0);
+        if !settings.days.contains(&weekday) {
+            continue;
+        }
+        let mut at = day_start + start_minutes * 60_000;
+        let close = day_start + end_minutes * 60_000;
+        while at + duration <= close && slots.len() < 200 {
+            let end = at + duration;
+            if end > from_ms
+                && at < to_ms
+                && !busy_ms
+                    .iter()
+                    .any(|(busy_start, busy_end)| at < *busy_end && end > *busy_start)
+            {
+                slots.push(BusyPeriod {
+                    start: chrono::DateTime::from_timestamp_millis(at)
+                        .unwrap_or_default()
+                        .to_rfc3339(),
+                    end: chrono::DateTime::from_timestamp_millis(end)
+                        .unwrap_or_default()
+                        .to_rfc3339(),
+                });
+            }
+            at += duration;
+        }
+    }
+    Ok(slots)
+}
+
+pub const MAX_SAVED_CONTACTS_PER_ACCOUNT: usize = 1000;
+pub const MAX_RECENT_RECIPIENTS_PER_ACCOUNT: usize = 200;
+
+pub fn validate_contact_fields(name: &str, email: &str) -> Result<(String, String), String> {
+    let name = name.trim();
+    let email = email.trim();
+    if name.is_empty() || !valid_contact_name(name) {
+        return Err("Enter a valid single-line name.".into());
+    }
+    if !valid_email(email) {
+        return Err("Enter a valid address.".into());
+    }
+    Ok((name.to_string(), email.to_string()))
+}
+
+pub fn reject_duplicate_contact(
+    contacts: &[SavedContact],
+    account_id: &str,
+    email: &str,
+    except_id: Option<&str>,
+) -> Result<(), String> {
+    if contacts.iter().any(|contact| {
+        Some(contact.id.as_str()) != except_id
+            && contact.account_id == account_id
+            && contact.email.eq_ignore_ascii_case(email)
+    }) {
+        return Err("This account already has a contact with that address.".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContactImportApplyPlan {
+    pub preview: ContactImportPreview,
+    pub additions: Vec<ContactImportSample>,
+    pub renames: Vec<ContactNameChange>,
+}
+
+pub fn plan_contact_import_apply(
+    content: &str,
+    format: ContactImportFormat,
+    account_id: &str,
+    existing: &[SavedContact],
+    update_names: bool,
+    expected_revision: &str,
+) -> Result<ContactImportApplyPlan, String> {
+    let parsed = parse_contact_import(content, format)?;
+    let existing_account: Vec<SavedContact> = existing
+        .iter()
+        .filter(|contact| contact.account_id == account_id)
+        .cloned()
+        .collect();
+    let revision = contact_revision(&existing_account);
+    if expected_revision != revision {
+        return Err("Contacts changed since this preview. Preview the file again.".into());
+    }
+    let preview = preview_contact_import(content, format, account_id, existing, update_names)?;
+    let by_address: HashMap<String, SavedContact> = existing_account
+        .iter()
+        .map(|contact| (contact.email.to_lowercase(), contact.clone()))
+        .collect();
+    let mut additions = Vec::new();
+    let mut renames = Vec::new();
+    for entry in &parsed.contacts {
+        if let Some(saved) = by_address.get(&entry.email.to_lowercase()) {
+            if update_names && !entry.name.is_empty() && entry.name != saved.name {
+                renames.push(ContactNameChange {
+                    email: saved.email.clone(),
+                    name: entry.name.clone(),
+                    previous_name: saved.name.clone(),
+                });
+            }
+        } else {
+            additions.push(ContactImportSample {
+                name: entry.name.clone(),
+                email: entry.email.clone(),
+            });
+        }
+    }
+    if existing_account.len() + additions.len() > MAX_SAVED_CONTACTS_PER_ACCOUNT {
+        return Err("This import exceeds the 1000-contact limit for this account. Choose a smaller export or remove contacts first.".into());
+    }
+    Ok(ContactImportApplyPlan {
+        preview,
+        additions,
+        renames,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1425,5 +2556,451 @@ Bad\u{ad} Name,bad@example.com
             serde_json::to_string(&AgentTool::ListEmails).unwrap(),
             "\"list_emails\""
         );
+    }
+    fn test_commitment() -> Commitment {
+        Commitment {
+            id: "c1".into(),
+            account_id: "a1".into(),
+            source_mail_id: "m1".into(),
+            text: "Reply".into(),
+            reason: "Because".into(),
+            status: CommitmentStatus::NeedsReply,
+            due_at: None,
+            due_date: None,
+            follow_up_at: None,
+            evidence_mail_ids: vec!["m1".into()],
+            project_id: None,
+            revision: 2,
+            updated_at: 10,
+            history: Vec::new(),
+            source_unavailable: None,
+        }
+    }
+
+    fn test_event() -> CalendarEvent {
+        CalendarEvent {
+            id: "e1".into(),
+            source: CalendarEventSource::Local,
+            title: "Session".into(),
+            start: "2026-03-10T09:00:00+00:00".into(),
+            end: "2026-03-10T10:00:00+00:00".into(),
+            all_day: false,
+            account_id: None,
+            location: None,
+            description: None,
+            meet_link: None,
+            attendees: Vec::new(),
+            source_mail_id: None,
+            remote_id: None,
+            calendar_id: Some("local".into()),
+            calendar_name: Some("Local".into()),
+            color: None,
+            html_link: None,
+            my_response: None,
+            uid: None,
+            sequence: None,
+            organizer: None,
+            cancelled: None,
+            revision: 1,
+            updated_at: 1,
+            work_session: Some(WorkSession {
+                commitment_id: "c1".into(),
+                busy: true,
+                status: WorkSessionStatus::Planned,
+                creation_input: "test".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn mutation_lifecycle_prioritizes_review_safe_states() {
+        assert_eq!(
+            workspace_mutation_block(false, true, true, true),
+            Some(WorkspaceMutationBlock::Unloaded)
+        );
+        assert_eq!(
+            workspace_mutation_block(true, true, true, false),
+            Some(WorkspaceMutationBlock::Stale)
+        );
+        assert_eq!(
+            workspace_mutation_block(true, false, true, true),
+            Some(WorkspaceMutationBlock::Pending)
+        );
+        assert_eq!(
+            workspace_mutation_block(true, false, false, true),
+            Some(WorkspaceMutationBlock::ReviewRequired)
+        );
+        assert_eq!(workspace_mutation_block(true, false, false, false), None);
+        assert_eq!(
+            classify_workspace_write_status(Some(409), true),
+            WorkspaceWriteOutcome::ProvenRejected
+        );
+        assert_eq!(
+            classify_workspace_write_status(Some(409), false),
+            WorkspaceWriteOutcome::Unknown
+        );
+        assert_eq!(
+            classify_workspace_write_status(None, true),
+            WorkspaceWriteOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn commitment_patch_checks_revision_normalizes_deadline_and_records_history() {
+        let current = test_commitment();
+        let patched = apply_commitment_patch(
+            &current,
+            CommitmentPatch {
+                expected_revision: Some(2),
+                status: Some(CommitmentStatus::Waiting),
+                due_date: Some(Some("2026-03-11".into())),
+                project_id: Some(Some("p1".into())),
+                ..Default::default()
+            },
+            99,
+        )
+        .unwrap();
+        assert_eq!(patched.revision, 3);
+        assert_eq!(patched.updated_at, 99);
+        assert_eq!(patched.due_date.as_deref(), Some("2026-03-11"));
+        assert!(patched.due_at.is_some());
+        assert_eq!(patched.project_id.as_deref(), Some("p1"));
+        assert_eq!(patched.history.len(), 1);
+        assert!(
+            apply_commitment_patch(
+                &current,
+                CommitmentPatch {
+                    expected_revision: Some(1),
+                    ..Default::default()
+                },
+                99,
+            )
+            .unwrap_err()
+            .contains("changed")
+        );
+        assert!(
+            apply_commitment_patch(
+                &current,
+                CommitmentPatch {
+                    due_date: Some(Some("2026-02-31".into())),
+                    ..Default::default()
+                },
+                99,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn project_validation_requires_exact_cross_account_confirmation_and_project_sources() {
+        assert!(
+            validate_project_input(
+                "Project",
+                &["m1".into()],
+                &["a1".into(), "a2".into()],
+                Some(&["a2".into(), "a1".into()]),
+                false,
+            )
+            .unwrap()
+        );
+        assert!(
+            validate_project_input(
+                "Project",
+                &["m1".into()],
+                &["a1".into(), "a2".into()],
+                Some(&["a1".into()]),
+                false,
+            )
+            .unwrap_err()
+            .contains("exact account set")
+        );
+        assert!(
+            validate_project_decision("Agreed", &["m2".into()], &["m1".into()])
+                .unwrap_err()
+                .contains("project sources")
+        );
+    }
+
+    #[test]
+    fn proposal_assessment_requires_digest_scope_account_source_and_mcp_state() {
+        let proposal = AgentProposal {
+            id: "p".into(),
+            agent_id: "agent".into(),
+            account_id: "a1".into(),
+            action: AgentAction::Archive,
+            payload: AgentProposalPayload::Mail {
+                mail_id: "m1".into(),
+            },
+            source_mail_id: Some("m1".into()),
+            source_fingerprint: Some("f".repeat(64)),
+            source_changed: Some(false),
+            origin: Some("mcp".into()),
+            digest: "d".repeat(64),
+            created_at: 1,
+            status: AgentProposalStatus::Pending,
+            receipt: None,
+        };
+        let grant = AgentGrant {
+            id: "agent".into(),
+            name: "Agent".into(),
+            account_ids: vec!["a1".into()],
+            tools: vec![AgentTool::ArchiveEmail],
+            token: "token".into(),
+            created_at: 1,
+        };
+        let ok = assess_agent_proposal_approval(
+            &proposal,
+            &proposal.digest,
+            AgentApprovalContext {
+                grant: Some(&grant),
+                account_exists: true,
+                source_exists: true,
+                current_source_fingerprint: proposal.source_fingerprint.as_deref(),
+                mcp_enabled: true,
+                agent_provider_key_exists: false,
+            },
+        );
+        assert!(ok.can_approve(), "{:?}", ok.blockers);
+        let bad = assess_agent_proposal_approval(
+            &proposal,
+            "stale",
+            AgentApprovalContext {
+                grant: Some(&grant),
+                account_exists: true,
+                source_exists: true,
+                current_source_fingerprint: Some("changed"),
+                mcp_enabled: false,
+                agent_provider_key_exists: false,
+            },
+        );
+        assert!(bad.blockers.contains(&AgentApprovalBlocker::DigestMismatch));
+        assert!(bad.blockers.contains(&AgentApprovalBlocker::SourceChanged));
+        assert!(bad.blockers.contains(&AgentApprovalBlocker::McpDisabled));
+    }
+    #[test]
+    fn calendar_projection_includes_commitment_states_and_events_in_order() {
+        let mut undated = test_commitment();
+        undated.id = "undated".into();
+        let mut deadline = test_commitment();
+        deadline.id = "deadline".into();
+        deadline.due_date = Some("2026-03-10".into());
+        deadline.due_at = Some(1_773_144_000_000);
+        let commitments = [undated, deadline];
+        let events = [test_event()];
+        let entries = calendar_entries(&commitments, &[], 0, &events, None);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.kind == CalendarEntryKind::NoDeadline)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.kind == CalendarEntryKind::Deadline)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.kind == CalendarEntryKind::Event)
+        );
+        let mut sorted = entries.clone();
+        sorted.sort_by(|a, b| {
+            a.day
+                .cmp(&b.day)
+                .then(a.at.unwrap_or(0).cmp(&b.at.unwrap_or(0)))
+                .then(a.id().cmp(b.id()))
+        });
+        assert_eq!(entries, sorted);
+        let mut removed = test_event();
+        removed.work_session.as_mut().unwrap().status = WorkSessionStatus::Removed;
+        assert!(
+            !calendar_entries(&[], &[], 0, &[removed], None)
+                .iter()
+                .any(|entry| entry.kind == CalendarEntryKind::Event)
+        );
+    }
+
+    #[test]
+    fn event_and_work_session_validation_match_local_time_contracts() {
+        let fields = EventFields {
+            title: "Offsite".into(),
+            all_day: true,
+            start_date: "2026-03-10".into(),
+            end_date: "2026-03-11".into(),
+            ..Default::default()
+        };
+        let input = event_input(&fields).unwrap();
+        assert_eq!(input.start, "2026-03-10");
+        assert_eq!(input.end, "2026-03-12");
+        assert!(input.all_day);
+        let timed = EventFields {
+            title: "Block".into(),
+            start_date: "2026-03-10".into(),
+            start_time: "09:00".into(),
+            end_date: "2026-03-10".into(),
+            end_time: "10:00".into(),
+            attendees: "Ada <ada@example.com>, bob@example.com, ada@example.com".into(),
+            meet_link: "https://meet.example.com/x".into(),
+            ..Default::default()
+        };
+        let input = event_input(&timed).unwrap();
+        assert_eq!(input.attendees, vec!["ada@example.com", "bob@example.com"]);
+        assert!(work_session_input(&timed, true).is_ok());
+        let reversed = EventFields {
+            end_time: "08:00".into(),
+            ..timed.clone()
+        };
+        assert!(event_input(&reversed).unwrap_err().contains("end after"));
+        assert!(parse_attendee_list("not-an-address").is_err());
+    }
+
+    #[test]
+    fn work_session_transitions_are_revision_checked_and_one_way() {
+        let event = test_event();
+        let finished = transition_work_session(&event, WorkSessionStatus::Finished, 1, 50).unwrap();
+        assert_eq!(finished.revision, 2);
+        assert_eq!(
+            finished.work_session.as_ref().unwrap().status,
+            WorkSessionStatus::Finished
+        );
+        assert!(
+            transition_work_session(&event, WorkSessionStatus::Finished, 2, 50)
+                .unwrap_err()
+                .contains("changed")
+        );
+        assert!(
+            transition_work_session(&finished, WorkSessionStatus::Planned, 2, 60)
+                .unwrap_err()
+                .contains("reopened")
+        );
+        assert!(transition_work_session(&finished, WorkSessionStatus::Removed, 2, 60).is_ok());
+    }
+
+    #[test]
+    fn rsvp_offer_and_availability_models_validate_safety_bounds() {
+        let good = RsvpRequest {
+            fingerprint: "a".repeat(64),
+            response: InvitationResponse::Accepted,
+            request_id: "req".into(),
+            reconcile: true,
+        };
+        assert!(validate_rsvp_request(&good).is_ok());
+        assert!(
+            validate_rsvp_request(&RsvpRequest {
+                fingerprint: "bad".into(),
+                ..good.clone()
+            })
+            .is_err()
+        );
+        let settings = AvailabilitySettings {
+            days: vec![1, 2, 3, 4, 5],
+            start: "09:00".into(),
+            end: "17:00".into(),
+            duration_minutes: 30,
+            buffer_minutes: 15,
+            time_zone: "UTC".into(),
+        };
+        assert!(validate_availability_settings(&settings).is_ok());
+        assert!(
+            validate_availability_settings(&AvailabilitySettings {
+                days: vec![1, 1],
+                ..settings.clone()
+            })
+            .is_err()
+        );
+        let offer = CalendarOffer {
+            id: "o".into(),
+            account_id: "a".into(),
+            source_mail_id: "m".into(),
+            source_fingerprint: "f".into(),
+            recipient: "r@example.com".into(),
+            settings,
+            from: "2026-03-09".into(),
+            to: "2026-03-10".into(),
+            google: Vec::new(),
+            slots: vec![BusyPeriod {
+                start: "2026-03-09T09:00:00Z".into(),
+                end: "2026-03-09T09:30:00Z".into(),
+            }],
+            input: "offer".into(),
+            created_at: 1,
+            selected: None,
+            draft_id: None,
+            booking: None,
+        };
+        assert!(validate_offer_selection(&offer, &[0]).is_ok());
+        assert!(validate_offer_selection(&offer, &[1]).is_err());
+        assert!(
+            validate_offer_selection(
+                &CalendarOffer {
+                    draft_id: Some("d".into()),
+                    ..offer.clone()
+                },
+                &[0]
+            )
+            .is_err()
+        );
+        let parse = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let slots = available_slots(
+            &offer.settings,
+            parse("2026-03-09T00:00:00Z"),
+            parse("2026-03-10T00:00:00Z"),
+            &[BusyPeriod {
+                start: "2026-03-09T09:00:00Z".into(),
+                end: "2026-03-09T09:30:00Z".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(slots.len(), 14);
+        assert!(slots[0].start.starts_with("2026-03-09T10:00:00"));
+        assert!(available_slots(&offer.settings, 1, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn contact_import_apply_plan_checks_revision_cap_and_rename_set() {
+        let existing = vec![SavedContact {
+            kind: SavedContactKind::Saved,
+            id: "c".into(),
+            account_id: "a".into(),
+            name: "Old".into(),
+            email: "old@example.com".into(),
+            updated_at: 1,
+        }];
+        let revision = contact_revision(&existing);
+        let plan = plan_contact_import_apply(
+            "Name,Email
+New Name,old@example.com
+New,new@example.com
+",
+            ContactImportFormat::Csv,
+            "a",
+            &existing,
+            true,
+            &revision,
+        )
+        .unwrap();
+        assert_eq!(plan.additions.len(), 1);
+        assert_eq!(plan.renames.len(), 1);
+        assert_eq!(plan.preview.added, 1);
+        assert!(
+            plan_contact_import_apply(
+                "Name,Email
+New,new@example.com
+",
+                ContactImportFormat::Csv,
+                "a",
+                &existing,
+                true,
+                "stale",
+            )
+            .unwrap_err()
+            .contains("Preview the file again")
+        );
+        assert!(reject_duplicate_contact(&existing, "a", "OLD@example.com", None).is_err());
+        assert!(validate_contact_fields("Ada", "ada@example.com").is_ok());
     }
 }

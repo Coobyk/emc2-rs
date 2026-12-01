@@ -1,12 +1,16 @@
-use chrono::{Datelike, Duration, TimeZone, Timelike, Utc, Weekday};
+use chrono::{Duration, Local, TimeZone};
 use emc2_core::{
-    Commitment, CommitmentChange, CommitmentStatus, INBOX_TABS, Provider, Unsubscribe,
-    UnsubscribeBlockedReason, app_password_help, provider_name,
+    Commitment, CommitmentChange, CommitmentStatus, INBOX_TABS, Mail, Provider, Rule,
+    RuleCondition, RuleConditionFlagField, RuleConditionTextField, Unsubscribe,
+    UnsubscribeBlockedReason, app_password_help, matches_rule, provider_name, rule_preview_digest,
+    unsubscribe_url,
 };
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, Key, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, State, TextInput,
 };
+use std::cell::RefCell;
+use std::collections::HashSet;
 
 use crate::compose;
 use crate::icons;
@@ -16,7 +20,58 @@ use crate::state::{
 };
 use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TeachConditionChoice {
+    #[default]
+    Sender,
+    Subject,
+    Body,
+    Recipient,
+    HasAttachment,
+    DirectQuestion,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TeachUiState {
+    condition: TeachConditionChoice,
+    apply_existing: bool,
+    preview_digest: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SnoozeUiState {
+    custom_open: bool,
+    initialized_for: Option<String>,
+    error: Option<String>,
+}
+
+thread_local! {
+    static PALETTE_ACTIVE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static CONNECT_FORM_VISIBLE: RefCell<bool> = const { RefCell::new(false) };
+    static SNOOZE_UI: RefCell<SnoozeUiState> = RefCell::new(SnoozeUiState::default());
+    static TEACH_UI: RefCell<TeachUiState> = RefCell::new(TeachUiState::default());
+    static UNSUBSCRIBE_REVEALED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static UNSUBSCRIBE_PRIVACY_WAS_ON: RefCell<bool> = const { RefCell::new(false) };
+}
+
 fn close_dialog(s: &mut AppState) {
+    if matches!(s.dialog, Some(DialogKind::ConnectAccount)) {
+        CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow_mut() = false);
+    }
+    if matches!(s.dialog, Some(DialogKind::CommandPalette)) {
+        PALETTE_ACTIVE.with(|active| *active.borrow_mut() = None);
+    }
+    if matches!(s.dialog, Some(DialogKind::Snooze(_))) {
+        SNOOZE_UI.with(|ui| *ui.borrow_mut() = SnoozeUiState::default());
+        s.command_palette_edit.replace_text("");
+        s.command_palette_edit.focused = false;
+    }
+    if matches!(s.dialog, Some(DialogKind::Teach)) {
+        TEACH_UI.with(|ui| *ui.borrow_mut() = TeachUiState::default());
+        s.command_palette_edit.replace_text("");
+        s.command_palette_edit.focused = false;
+    }
     s.dialog = None;
     s.command_palette_edit.focused = false;
 }
@@ -103,8 +158,7 @@ fn dialog_frame(
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .fill(theme.bg.alpha(0.48))
-                .on_background_press(close_dialog),
+                .fill(theme.bg.alpha(0.48)),
         )
         .child(
             col()
@@ -153,6 +207,61 @@ fn secure_input_field(
         .key(key)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MailActionKind {
+    Open,
+    Read,
+    Unread,
+    Inbox,
+    Pin,
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    Handle,
+    Unhandle,
+    Snooze,
+    Unsnooze,
+    Trash,
+    Track,
+    Meeting,
+    Teach,
+}
+
+impl MailActionKind {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Read => "read",
+            Self::Unread => "unread",
+            Self::Inbox => "inbox",
+            Self::Pin => "pin",
+            Self::Reply => "reply",
+            Self::ReplyAll => "reply-all",
+            Self::Forward => "forward-mail",
+            Self::Archive => "archive",
+            Self::Handle => "handle",
+            Self::Unhandle => "unhandle",
+            Self::Snooze => "snooze",
+            Self::Unsnooze => "unsnooze",
+            Self::Trash => "trash",
+            Self::Track => "track",
+            Self::Meeting => "meeting",
+            Self::Teach => "teach",
+        }
+    }
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Archive => &["done"],
+            Self::Snooze | Self::Unsnooze => &["later"],
+            Self::Trash => &["delete"],
+            Self::Reply => &["answer"],
+            Self::Teach => &["learn"],
+            _ => &[],
+        }
+    }
+}
+
 #[derive(Clone)]
 enum PaletteAction {
     NewMessage,
@@ -164,102 +273,374 @@ enum PaletteAction {
     ConnectAccount,
     Shortcuts,
     SavedView(String),
+    Mail(MailActionKind, String),
 }
 
+#[derive(Clone)]
 struct PaletteCommand {
     id: String,
     title: String,
     section: &'static str,
+    aliases: Vec<&'static str>,
+    shortcut: Option<&'static str>,
+    disabled_reason: Option<String>,
     action: PaletteAction,
 }
 
-fn palette_commands(state: &AppState) -> Vec<PaletteCommand> {
-    let mut commands = vec![
-        PaletteCommand {
-            id: "new-message".into(),
-            title: "New message".into(),
-            section: "Actions",
-            action: PaletteAction::NewMessage,
-        },
-        PaletteCommand {
-            id: "go-inbox".into(),
-            title: "Go to Inbox".into(),
-            section: "Navigation",
-            action: PaletteAction::Route(NavRoute::Mail(MailView::Inbox)),
-        },
-        PaletteCommand {
-            id: "go-today".into(),
-            title: "Go to Today".into(),
-            section: "Navigation",
-            action: PaletteAction::Route(NavRoute::Work(WorkView::Today)),
-        },
-        PaletteCommand {
-            id: "go-projects".into(),
-            title: "Go to Projects".into(),
-            section: "Navigation",
-            action: PaletteAction::Route(NavRoute::Work(WorkView::Projects)),
-        },
-        PaletteCommand {
-            id: "go-calendar".into(),
-            title: "Go to Calendar".into(),
-            section: "Navigation",
-            action: PaletteAction::Route(NavRoute::Work(WorkView::Calendar)),
-        },
-        PaletteCommand {
-            id: "go-contacts".into(),
-            title: "Go to Contacts".into(),
-            section: "Navigation",
-            action: PaletteAction::Route(NavRoute::Work(WorkView::Contacts)),
-        },
-        PaletteCommand {
-            id: "go-settings".into(),
-            title: "Go to Settings".into(),
-            section: "Navigation",
-            action: PaletteAction::Route(NavRoute::Settings(SettingsSection::Appearance)),
-        },
-        PaletteCommand {
-            id: "toggle-privacy".into(),
-            title: "Toggle Privacy mode".into(),
-            section: "Actions",
-            action: PaletteAction::TogglePrivacy,
-        },
-        PaletteCommand {
-            id: "toggle-images".into(),
-            title: "Toggle Remote images".into(),
-            section: "Actions",
-            action: PaletteAction::ToggleImages,
-        },
-        PaletteCommand {
-            id: "toggle-theme".into(),
-            title: "Toggle Dark/Light theme".into(),
-            section: "Actions",
-            action: PaletteAction::ToggleTheme,
-        },
-        PaletteCommand {
-            id: "sync-all".into(),
-            title: "Sync all accounts".into(),
-            section: "Actions",
-            action: PaletteAction::SyncAll,
-        },
-        PaletteCommand {
-            id: "connect-account".into(),
-            title: "Connect account".into(),
-            section: "Actions",
-            action: PaletteAction::ConnectAccount,
-        },
-        PaletteCommand {
-            id: "keyboard-shortcuts".into(),
-            title: "Keyboard shortcuts".into(),
-            section: "Actions",
-            action: PaletteAction::Shortcuts,
-        },
+impl PaletteCommand {
+    fn new(id: &str, title: &str, section: &'static str, action: PaletteAction) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            section,
+            aliases: Vec::new(),
+            shortcut: None,
+            disabled_reason: None,
+            action,
+        }
+    }
+}
+
+fn palette_rank(command: &PaletteCommand, query: &str) -> Option<u8> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let title = command.title.to_lowercase();
+    if title == query {
+        Some(0)
+    } else if command
+        .aliases
+        .iter()
+        .any(|alias| alias.to_lowercase().contains(&query))
+    {
+        Some(1)
+    } else if title.contains(&query) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn selected_action_mail(state: &AppState) -> Option<Mail> {
+    let id = state
+        .open_mail_id
+        .as_ref()
+        .or(state.cursor_mail_id.as_ref())?;
+    state.messages.iter().find(|mail| mail.id == *id).cloned()
+}
+
+fn trash_unavailable_reason(state: &AppState, mail: &Mail) -> Option<String> {
+    let provider = state
+        .accounts
+        .iter()
+        .find(|account| account.id == mail.account_id)
+        .map(|account| account.provider);
+    (mail.archived && provider != Some(Provider::Gmail) && mail.message_id.is_none()).then(|| {
+        "Move to Trash is unavailable for this archived email because its Message-ID is missing. Move it in your provider.".into()
+    })
+}
+
+fn mail_busy_reason(state: &AppState, mail: &Mail) -> Option<String> {
+    if state
+        .pending_commands
+        .iter()
+        .any(|command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail.id))
+    {
+        Some("An action is pending for this email".into())
+    } else if state.compose.is_some() {
+        Some("Another action is in progress".into())
+    } else if state.syncing {
+        Some("Mail is syncing".into())
+    } else {
+        None
+    }
+}
+
+fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) -> Option<String> {
+    let Some(mail) = mail else {
+        return Some("Select an email first".into());
+    };
+    let sent = mail.direction == Some(emc2_core::MailDirection::Sent);
+    match kind {
+        MailActionKind::Open => None,
+        MailActionKind::Read if sent => Some("Sent mail is already read".into()),
+        MailActionKind::Read if !mail.unread => Some("Already read".into()),
+        MailActionKind::Unread if sent => Some("Not available for sent mail".into()),
+        MailActionKind::Unread if mail.unread => Some("Already unread".into()),
+        MailActionKind::Inbox if sent => Some("Not available for sent mail".into()),
+        MailActionKind::Inbox
+            if !mail.archived && mail.handled.is_none() && mail.snoozed_until.is_none() =>
+        {
+            Some("Already in Inbox".into())
+        }
+        MailActionKind::Reply
+        | MailActionKind::ReplyAll
+        | MailActionKind::Forward
+        | MailActionKind::Track => state
+            .compose
+            .is_some()
+            .then(|| "Another action is in progress".into()),
+        MailActionKind::Meeting => Some("Meeting scheduling is not connected in this build".into()),
+        MailActionKind::Trash => {
+            trash_unavailable_reason(state, mail).or_else(|| mail_busy_reason(state, mail))
+        }
+        MailActionKind::Teach => {
+            if state.compose.is_some() {
+                Some("Another action is in progress".into())
+            } else if state.syncing {
+                Some("Mail is syncing".into())
+            } else {
+                None
+            }
+        }
+        _ => mail_busy_reason(state, mail),
+    }
+}
+
+fn execute_mail_action(s: &mut AppState, kind: MailActionKind, mail_id: &str) {
+    match kind {
+        MailActionKind::Open => s.open_mail(mail_id),
+        MailActionKind::Read => {
+            if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == mail_id)
+                && mail.unread
+            {
+                mail.unread = false;
+                let saved = mail.clone();
+                s.pending_commands.push(BackendCommand::SaveMail(saved));
+            }
+        }
+        MailActionKind::Unread => s.toggle_unread(mail_id),
+        MailActionKind::Inbox | MailActionKind::Unsnooze => s.move_mail_to_inbox(mail_id),
+        MailActionKind::Pin => s.toggle_pin(mail_id),
+        MailActionKind::Reply => s.open_reply(mail_id, false, false),
+        MailActionKind::ReplyAll => s.open_reply(mail_id, true, false),
+        MailActionKind::Forward => s.open_forward(mail_id),
+        MailActionKind::Archive => s.archive_mail(mail_id),
+        MailActionKind::Handle => s.mark_handled(mail_id),
+        MailActionKind::Unhandle => {
+            if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == mail_id) {
+                mail.handled = None;
+                let saved = mail.clone();
+                s.pending_commands.push(BackendCommand::SaveMail(saved));
+            }
+        }
+        MailActionKind::Snooze => {
+            s.dialog = Some(DialogKind::Snooze(mail_id.to_string()));
+        }
+        MailActionKind::Trash => {
+            s.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+                "{mail_id}\u{1f}trash-confirm"
+            )));
+        }
+        MailActionKind::Track => track_as_commitment(s, mail_id),
+        MailActionKind::Meeting => {
+            s.status_note = Some("Meeting scheduling is not connected in this build".into());
+        }
+        MailActionKind::Teach => {
+            if let Some(mail) = s.messages.iter().find(|mail| mail.id == mail_id).cloned() {
+                s.open_teach_dialog(&mail.id);
+            }
+        }
+    }
+}
+
+fn mail_palette_entries(
+    state: &AppState,
+) -> Vec<(MailActionKind, String, Option<&'static str>, String)> {
+    let selected = selected_action_mail(state);
+    let snoozed = selected
+        .as_ref()
+        .is_some_and(|mail| mail.snoozed_until.is_some());
+    let handled = selected.as_ref().is_some_and(|mail| mail.handled.is_some());
+    let items: [(MailActionKind, &str, Option<&'static str>); 16] = [
+        (MailActionKind::Open, "Open", Some("Enter")),
+        (MailActionKind::Read, "Mark as read", Some("r")),
+        (MailActionKind::Unread, "Mark as unread", Some("u")),
+        (MailActionKind::Inbox, "Move to Inbox", Some("i")),
+        (MailActionKind::Pin, "Pin email", Some("p")),
+        (MailActionKind::Reply, "Reply", Some("r")),
+        (MailActionKind::ReplyAll, "Reply all", Some("a")),
+        (MailActionKind::Forward, "Forward message", Some("f")),
+        (MailActionKind::Archive, "Archive", Some("e")),
+        (MailActionKind::Handle, "Mark handled", None),
+        (MailActionKind::Snooze, "Snooze", Some("s")),
+        (MailActionKind::Unsnooze, "Return to inbox", None),
+        (MailActionKind::Trash, "Move to Trash", None),
+        (MailActionKind::Track, "Track work", None),
+        (MailActionKind::Meeting, "Schedule meeting", None),
+        (MailActionKind::Teach, "Teach sorting", Some("t")),
     ];
-    commands.extend(state.saved_views.iter().map(|view| PaletteCommand {
-        id: format!("saved-view-{}", view.id),
-        title: format!("Saved view: {}", view.name),
-        section: "Saved views",
-        action: PaletteAction::SavedView(view.id.clone()),
+    items
+        .into_iter()
+        .filter_map(|(kind, label, shortcut)| {
+            let (kind, label) = if kind == MailActionKind::Handle && handled {
+                (MailActionKind::Unhandle, "Return to inbox (undo Handled)")
+            } else {
+                (kind, label)
+            };
+            if kind == MailActionKind::Snooze && snoozed {
+                return None;
+            }
+            if kind == MailActionKind::Unsnooze && !snoozed {
+                return None;
+            }
+            let mail_id = selected
+                .as_ref()
+                .map(|mail| mail.id.clone())
+                .unwrap_or_default();
+            let reason = action_disabled(state, selected.as_ref(), kind).unwrap_or_default();
+            Some((
+                kind,
+                label.to_string(),
+                shortcut,
+                mail_id + "\u{1f}" + &reason,
+            ))
+        })
+        .collect()
+}
+
+fn palette_commands(state: &AppState) -> Vec<PaletteCommand> {
+    let mut commands = Vec::new();
+    for (id, title, route) in [
+        ("inbox", "Open Inbox", NavRoute::Mail(MailView::Inbox)),
+        ("actions", "Open Today", NavRoute::Work(WorkView::Today)),
+        (
+            "calendar",
+            "Open Calendar",
+            NavRoute::Work(WorkView::Calendar),
+        ),
+        (
+            "projects",
+            "Open Projects",
+            NavRoute::Work(WorkView::Projects),
+        ),
+        (
+            "agents",
+            "Open Agent review",
+            NavRoute::Work(WorkView::AgentReview),
+        ),
+        (
+            "contacts",
+            "Open Contacts",
+            NavRoute::Work(WorkView::Contacts),
+        ),
+        ("sent", "Open Sent", NavRoute::Mail(MailView::Sent)),
+        (
+            "all",
+            "Open All cached",
+            NavRoute::Mail(MailView::AllCached),
+        ),
+        ("drafts", "Open Drafts", NavRoute::Mail(MailView::Drafts)),
+        (
+            "scheduled",
+            "Open Scheduled",
+            NavRoute::Mail(MailView::Scheduled),
+        ),
+        ("archive", "Show Archive", NavRoute::Mail(MailView::Archive)),
+        ("handled", "Show Handled", NavRoute::Mail(MailView::Handled)),
+        ("snoozed", "Show Snoozed", NavRoute::Mail(MailView::Snoozed)),
+    ] {
+        let mut command = PaletteCommand::new(id, title, "Navigation", PaletteAction::Route(route));
+        if id == "drafts" && state.accounts.is_empty() {
+            command.disabled_reason = Some("Add an account first".into());
+        }
+        commands.push(command);
+    }
+    for (id, title, action, aliases) in [
+        (
+            "compose",
+            "New message",
+            PaletteAction::NewMessage,
+            vec!["new", "write"],
+        ),
+        (
+            "search",
+            "Search mail",
+            PaletteAction::Route(NavRoute::Mail(MailView::Inbox)),
+            vec!["find"],
+        ),
+        (
+            "settings",
+            "Settings",
+            PaletteAction::Route(NavRoute::Settings(SettingsSection::Appearance)),
+            vec!["preferences"],
+        ),
+        (
+            "privacy",
+            "Toggle Privacy mode",
+            PaletteAction::TogglePrivacy,
+            vec!["redact", "hide"],
+        ),
+        (
+            "images",
+            "Toggle Remote images",
+            PaletteAction::ToggleImages,
+            vec![],
+        ),
+        (
+            "theme",
+            "Toggle Dark/Light theme",
+            PaletteAction::ToggleTheme,
+            vec![],
+        ),
+        ("sync", "Sync mail", PaletteAction::SyncAll, vec!["refresh"]),
+        (
+            "connect-account",
+            "Connect account",
+            PaletteAction::ConnectAccount,
+            vec!["add account"],
+        ),
+        (
+            "help",
+            "Keyboard shortcuts",
+            PaletteAction::Shortcuts,
+            vec!["keys"],
+        ),
+    ] {
+        let mut command = PaletteCommand::new(id, title, "Navigation", action);
+        command.aliases = aliases;
+        if id == "compose" && state.accounts.is_empty() {
+            command.disabled_reason = Some("Add an account first".into());
+        }
+        if id == "sync" {
+            command.disabled_reason = if state.accounts.is_empty() {
+                Some("Add an account first".into())
+            } else if state.syncing {
+                Some("Already syncing".into())
+            } else {
+                None
+            };
+        }
+        commands.push(command);
+    }
+    commands.extend(state.saved_views.iter().map(|view| {
+        PaletteCommand::new(
+            &format!("saved-view-{}", view.id),
+            &format!("Saved view: {}", view.name),
+            "Navigation",
+            PaletteAction::SavedView(view.id.clone()),
+        )
     }));
+    commands.extend(mail_palette_entries(state).into_iter().map(
+        |(kind, title, shortcut, packed)| {
+            let mut parts = packed.split('\u{1f}');
+            let mail_id = parts.next().unwrap_or_default().to_string();
+            let reason = parts.next().unwrap_or_default();
+            let mut command = PaletteCommand::new(
+                &format!("mail-{}", kind.id()),
+                &title,
+                "Selected email",
+                PaletteAction::Mail(kind, mail_id),
+            );
+            command.aliases = kind.aliases().to_vec();
+            command.shortcut = shortcut;
+            if !reason.is_empty() {
+                command.disabled_reason = Some(reason.into());
+            }
+            command
+        },
+    ));
     commands
 }
 
@@ -281,24 +662,34 @@ fn execute_palette_action(s: &mut AppState, action: PaletteAction) {
             };
         }
         PaletteAction::SyncAll => {
-            s.pending_commands.push(BackendCommand::SyncAll);
-            s.syncing = true;
+            if !s.accounts.is_empty() && !s.syncing {
+                s.pending_commands.push(BackendCommand::SyncAll);
+                s.syncing = true;
+            }
         }
         PaletteAction::ConnectAccount => next_dialog = Some(DialogKind::ConnectAccount),
         PaletteAction::Shortcuts => next_dialog = Some(DialogKind::Shortcuts),
         PaletteAction::SavedView(id) => s.apply_saved_view(&id),
+        PaletteAction::Mail(kind, mail_id) => execute_mail_action(s, kind, &mail_id),
     }
+    if s.compose.is_some() {
+        s.save_current_draft();
+    }
+    PALETTE_ACTIVE.with(|active| *active.borrow_mut() = None);
     s.command_palette_edit.focused = false;
     s.dialog = next_dialog;
 }
 
-fn command_row(command: PaletteCommand, theme: &Emc2Theme, kit: &Kit) -> El {
+fn command_row(command: PaletteCommand, active: bool, theme: &Emc2Theme, kit: &Kit) -> El {
     let action = command.action.clone();
-    row()
+    let disabled = command.disabled_reason.is_some();
+    let mut item = row()
         .key(format!("command-{}", command.id))
-        .role("button")
+        .role("option")
         .label(command.title.clone())
-        .focusable(true)
+        .focus_selected(active)
+        .disabled(disabled)
+        .focusable(!disabled)
         .hit()
         .w_full()
         .min_h(34.0)
@@ -316,7 +707,11 @@ fn command_row(command: PaletteCommand, theme: &Emc2Theme, kit: &Kit) -> El {
                     text(command.title)
                         .key("command-title")
                         .font(kit.ty.ui)
-                        .color(theme.text)
+                        .color(if disabled {
+                            theme.text_faint
+                        } else {
+                            theme.text
+                        })
                         .truncate(),
                 )
                 .child(
@@ -325,36 +720,84 @@ fn command_row(command: PaletteCommand, theme: &Emc2Theme, kit: &Kit) -> El {
                         .font(kit.ty.text_xsmall)
                         .color(theme.text_faint),
                 ),
-        )
-        .child(
+        );
+    if let Some(reason) = command.disabled_reason {
+        item = item.description(reason.clone()).child(
+            text(reason)
+                .key("command-disabled-reason")
+                .font(kit.ty.text_xsmall)
+                .color(theme.text_faint)
+                .truncate(),
+        );
+    } else {
+        item = item.child(
             text("↵")
                 .key("command-enter")
                 .font(kit.ty.text_xsmall)
                 .color(theme.text_faint),
-        )
-        .on_press(move |s: &mut AppState| execute_palette_action(s, action.clone()))
+        );
+    }
+    if active {
+        item = item.fill(theme.selected);
+    }
+    item.on_press(move |s: &mut AppState| {
+        if !disabled {
+            execute_palette_action(s, action.clone())
+        }
+    })
 }
 
 fn filtered_palette_commands(state: &AppState) -> Vec<PaletteCommand> {
     let query = state.command_palette_edit.text.trim().to_lowercase();
-    palette_commands(state)
+    let mut ranked = palette_commands(state)
         .into_iter()
-        .filter(|command| {
-            query.is_empty()
-                || command.title.to_lowercase().contains(&query)
-                || command.section.to_lowercase().contains(&query)
-        })
-        .collect()
+        .filter_map(|command| palette_rank(&command, &query).map(|rank| (rank, command)))
+        .collect::<Vec<_>>();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, command)| command).collect()
 }
 
-fn execute_first_palette_command(s: &mut AppState) {
-    if let Some(command) = filtered_palette_commands(s).first() {
-        execute_palette_action(s, command.action.clone());
+fn active_palette_command(state: &AppState) -> Option<PaletteCommand> {
+    let commands = filtered_palette_commands(state);
+    let active = PALETTE_ACTIVE.with(|value| value.borrow().clone());
+    commands
+        .iter()
+        .find(|command| Some(command.id.clone()) == active && command.disabled_reason.is_none())
+        .or_else(|| {
+            commands
+                .iter()
+                .find(|command| command.disabled_reason.is_none())
+        })
+        .cloned()
+}
+
+fn move_palette_active(s: &mut AppState, delta: isize) {
+    let enabled = filtered_palette_commands(s)
+        .into_iter()
+        .filter(|command| command.disabled_reason.is_none())
+        .collect::<Vec<_>>();
+    if enabled.is_empty() {
+        return;
+    }
+    let current = PALETTE_ACTIVE.with(|value| value.borrow().clone());
+    let index = enabled
+        .iter()
+        .position(|command| Some(command.id.clone()) == current)
+        .unwrap_or(0);
+    let next = (index as isize + delta).rem_euclid(enabled.len() as isize) as usize;
+    let id = enabled[next].id.clone();
+    PALETTE_ACTIVE.with(|value| *value.borrow_mut() = Some(id));
+}
+
+fn execute_active_palette_command(s: &mut AppState) {
+    if let Some(command) = active_palette_command(s) {
+        execute_palette_action(s, command.action);
     }
 }
 
 fn command_palette(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let commands = filtered_palette_commands(state);
+    let active = active_palette_command(state).map(|command| command.id);
     let list = if commands.is_empty() {
         col().key("command-results").w_full().padding(12.0).child(
             text("No matching commands")
@@ -363,7 +806,7 @@ fn command_palette(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .color(theme.text_muted),
         )
     } else {
-        col()
+        let mut groups = col()
             .key("command-results")
             .w_full()
             .max_h(360.0)
@@ -371,12 +814,28 @@ fn command_palette(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .gap(2.0)
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
-            })
-            .children(
-                commands
-                    .into_iter()
-                    .map(|command| command_row(command, theme, kit)),
-            )
+            });
+        let mut last = "";
+        for command in commands {
+            if command.section != last {
+                last = command.section;
+                groups = groups.child(
+                    text(command.section)
+                        .key(format!(
+                            "command-group-{}",
+                            command.section.replace(' ', "-")
+                        ))
+                        .font(kit.ty.text_xsmall_medium)
+                        .color(theme.text_faint)
+                        .px(10.0)
+                        .pt(7.0)
+                        .pb(2.0),
+                );
+            }
+            let is_active = active.as_deref() == Some(command.id.as_str());
+            groups = groups.child(command_row(command, is_active, theme, kit));
+        }
+        groups
     };
     let body = col()
         .key("command-palette-body")
@@ -386,105 +845,529 @@ fn command_palette(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .child(
             TextInput::new(&state.command_palette_edit)
                 .width(None)
-                .label("Command search")
-                .placeholder("Type a command or search")
+                .label("Search commands")
+                .placeholder("Search commands…")
                 .on_edit(|s: &mut AppState| &mut s.command_palette_edit)
-                .on_submit(|s: &mut AppState, _| execute_first_palette_command(s))
+                .on_change(|_s: &mut AppState, _| {
+                    PALETTE_ACTIVE.with(|active| *active.borrow_mut() = None)
+                })
+                .on_key(|s: &mut AppState, event, _| match event.key {
+                    Key::Down => {
+                        move_palette_active(s, 1);
+                        true
+                    }
+                    Key::Up => {
+                        move_palette_active(s, -1);
+                        true
+                    }
+                    _ => false,
+                })
+                .on_submit(|s: &mut AppState, _| execute_active_palette_command(s))
                 .build(kit)
-                .key("command-palette-search"),
+                .key("command-palette-search")
+                .autofocus(),
         )
         .child(list);
     dialog_frame("command-palette", "Commands", 560.0, theme, kit, body)
 }
-
-fn snooze_presets(now_ms: i64) -> [(&'static str, i64); 4] {
+fn snooze_presets(now_ms: i64) -> [(&'static str, i64); 3] {
     [
-        ("Later today (+3h)", now_ms + 3 * 60 * 60 * 1_000),
-        ("Tomorrow morning (8:00 AM)", next_day_at(now_ms, 1, 8)),
-        ("This weekend", next_weekday_at(now_ms, Weekday::Sat, 8)),
-        (
-            "Next week",
-            next_weekday_at(now_ms, Weekday::Mon, 8).max(now_ms + 6 * 24 * 60 * 60 * 1_000),
-        ),
+        ("In one hour", now_ms + 60 * 60 * 1_000),
+        ("Tomorrow morning", next_day_at(now_ms, 1, 9)),
+        ("In one week", now_ms + 7 * 24 * 60 * 60 * 1_000),
     ]
 }
 
 fn next_day_at(now_ms: i64, days: i64, hour: u32) -> i64 {
-    let now = Utc
+    let now = Local
         .timestamp_millis_opt(now_ms)
         .single()
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(Local::now);
     let date = now.date_naive() + Duration::days(days);
     date.and_hms_opt(hour, 0, 0)
-        .and_then(|time| Utc.from_local_datetime(&time).single())
+        .and_then(|time| Local.from_local_datetime(&time).single())
         .map(|time| time.timestamp_millis())
         .unwrap_or(now_ms + days * 24 * 60 * 60 * 1_000)
 }
 
-fn next_weekday_at(now_ms: i64, weekday: Weekday, hour: u32) -> i64 {
-    let now = Utc
-        .timestamp_millis_opt(now_ms)
+fn parse_local_datetime_input(value: &str) -> Option<i64> {
+    let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M").ok()?;
+    Local
+        .from_local_datetime(&naive)
         .single()
-        .unwrap_or_else(Utc::now);
-    let today = now.date_naive();
-    let current = today.weekday().num_days_from_monday() as i64;
-    let target = weekday.num_days_from_monday() as i64;
-    let mut days = (target - current).rem_euclid(7);
-    if days == 0 && now.hour() >= hour {
-        days = 7;
+        .map(|time| time.timestamp_millis())
+}
+
+fn format_local_datetime_input(timestamp_ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .map(|time| time.format("%Y-%m-%dT%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn apply_snooze_time(s: &mut AppState, mail_id: &str, until_ms: i64) {
+    s.snooze_mail(mail_id, until_ms);
+    close_dialog(s);
+}
+
+fn save_custom_snooze(s: &mut AppState, mail_id: &str) {
+    let value = s.command_palette_edit.text.trim().to_string();
+    let now = s.now_ms();
+    match parse_local_datetime_input(&value) {
+        Some(timestamp) if timestamp > now => apply_snooze_time(s, mail_id, timestamp),
+        Some(_) => {
+            SNOOZE_UI.with(|ui| ui.borrow_mut().error = Some("Choose a time in the future.".into()))
+        }
+        None => {
+            SNOOZE_UI.with(|ui| ui.borrow_mut().error = Some("Choose a time in the future.".into()))
+        }
     }
-    next_day_at(now_ms, days, hour)
 }
 
 fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let now = state.now_ms();
-    let body = col()
+    let mail = state.messages.iter().find(|mail| mail.id == mail_id);
+    let busy = mail.is_some_and(|mail| mail_busy_reason(state, mail).is_some());
+    let is_snoozed = mail.is_some_and(|mail| mail.snoozed_until.is_some_and(|until| until > now));
+    if is_snoozed {
+        SNOOZE_UI.with(|ui| {
+            let mut ui = ui.borrow_mut();
+            if ui.initialized_for.as_deref() != Some(mail_id) {
+                ui.custom_open = true;
+                ui.initialized_for = Some(mail_id.to_string());
+                ui.error = None;
+            }
+        });
+    }
+    let (custom_open, error) = SNOOZE_UI.with(|ui| {
+        let ui = ui.borrow();
+        (ui.custom_open, ui.error.clone())
+    });
+    let mut body = col()
         .key("snooze-body")
         .w_full()
         .padding(12.0)
         .gap(6.0)
         .child(
-            text("Hide this message until:")
-                .key("snooze-copy")
-                .font(kit.ty.ui)
-                .color(theme.text_secondary),
-        )
-        .children(snooze_presets(now).into_iter().map(|(label, timestamp)| {
-            let id = mail_id.to_string();
+            text(if is_snoozed {
+                "This email is snoozed."
+            } else {
+                "Hide this message until:"
+            })
+            .key("snooze-copy")
+            .font(kit.ty.ui)
+            .color(theme.text_secondary),
+        );
+    if is_snoozed {
+        let id = mail_id.to_string();
+        body = body.child(
             row()
-                .key(format!(
-                    "snooze-preset-{}",
-                    label.replace(' ', "-").replace(['(', ')', '+'], "")
-                ))
-                .role("button")
-                .label(label)
-                .focusable(true)
+                .key("snooze-return-inbox")
+                .role("menuitem")
+                .label("Return to inbox now")
+                .focusable(!busy)
+                .disabled(busy)
                 .hit()
                 .w_full()
-                .min_h(38.0)
+                .min_h(34.0)
                 .px(10.0)
                 .center_y()
                 .radius(RADIUS_CONTROL)
                 .hover(theme.hover)
                 .child(
-                    text(label)
-                        .key("snooze-preset-label")
+                    text("Return to inbox now")
                         .font(kit.ty.ui)
-                        .color(theme.text)
-                        .grow(1.0),
-                )
-                .child(
-                    text(format_timestamp(timestamp))
-                        .key("snooze-preset-time")
-                        .font(kit.ty.text_xsmall)
-                        .color(theme.text_faint),
+                        .color(theme.text),
                 )
                 .on_press(move |s: &mut AppState| {
-                    s.snooze_mail(&id, timestamp);
-                    close_dialog(s);
+                    if !busy {
+                        s.move_mail_to_inbox(&id);
+                        close_dialog(s);
+                    }
+                }),
+        );
+    }
+    if !is_snoozed {
+        body = body.children(snooze_presets(now).into_iter().map(|(label, timestamp)| {
+            let id = mail_id.to_string();
+            row()
+                .key(format!("snooze-preset-{}", label.replace(' ', "-")))
+                .role("menuitem")
+                .label(label)
+                .focusable(!busy)
+                .disabled(busy)
+                .hit()
+                .w_full()
+                .min_h(34.0)
+                .px(10.0)
+                .center_y()
+                .radius(RADIUS_CONTROL)
+                .hover(theme.hover)
+                .child(text(label).font(kit.ty.ui).color(if busy {
+                    theme.text_faint
+                } else {
+                    theme.text
+                }))
+                .on_press(move |s: &mut AppState| {
+                    if !busy {
+                        apply_snooze_time(s, &id, timestamp);
+                    }
                 })
         }));
-    dialog_frame("snooze-dialog", "Snooze", 420.0, theme, kit, body)
+    }
+    if custom_open {
+        body = body.child(
+            col()
+                .key("snooze-custom-form")
+                .w_full()
+                .gap(6.0)
+                .pt(6.0)
+                .child(
+                    TextInput::new(&state.command_palette_edit)
+                        .width(None)
+                        .label("Custom snooze date and time")
+                        .placeholder("2026-10-26T08:00")
+                        .on_edit(|s: &mut AppState| &mut s.command_palette_edit)
+                        .on_submit({
+                            let id = mail_id.to_string();
+                            move |s: &mut AppState, _| save_custom_snooze(s, &id)
+                        })
+                        .build(kit)
+                        .key("snooze-custom-input"),
+                )
+                .child(
+                    row()
+                        .key("snooze-custom-actions")
+                        .w_full()
+                        .justify_end()
+                        .gap(6.0)
+                        .child(text_button(
+                            "Snooze",
+                            "snooze-custom-save",
+                            kit,
+                            ButtonVariant::Submit,
+                            {
+                                let id = mail_id.to_string();
+                                move |s: &mut AppState| save_custom_snooze(s, &id)
+                            },
+                        )),
+                ),
+        );
+    } else {
+        let id = mail_id.to_string();
+        body = body.child(
+            row()
+                .key("snooze-custom-toggle")
+                .role("menuitem")
+                .label("Pick date and time…")
+                .focusable(!busy)
+                .disabled(busy)
+                .hit()
+                .w_full()
+                .min_h(34.0)
+                .px(10.0)
+                .center_y()
+                .radius(RADIUS_CONTROL)
+                .hover(theme.hover)
+                .child(
+                    text("Pick date and time…")
+                        .font(kit.ty.ui)
+                        .color(theme.text),
+                )
+                .on_press(move |s: &mut AppState| {
+                    let initial = s
+                        .messages
+                        .iter()
+                        .find(|mail| mail.id == id)
+                        .and_then(|mail| mail.snoozed_until)
+                        .unwrap_or_else(|| next_day_at(s.now_ms(), 1, 9));
+                    s.command_palette_edit
+                        .replace_text(format_local_datetime_input(initial));
+                    SNOOZE_UI.with(|ui| {
+                        let mut ui = ui.borrow_mut();
+                        ui.custom_open = true;
+                        ui.initialized_for = Some(id.clone());
+                        ui.error = None;
+                    });
+                }),
+        );
+    }
+    if let Some(error) = error {
+        body = body.child(
+            text(error)
+                .key("snooze-custom-error")
+                .font(kit.ty.text_xsmall)
+                .color(theme.danger),
+        );
+    }
+    dialog_frame("snooze-dialog", "Snooze", 340.0, theme, kit, body)
+}
+fn teach_condition(
+    choice: TeachConditionChoice,
+    literal: &str,
+) -> Result<Option<RuleCondition>, String> {
+    let contains = literal.trim().to_string();
+    match choice {
+        TeachConditionChoice::Sender => Ok(None),
+        TeachConditionChoice::HasAttachment => Ok(Some(RuleCondition::Flag {
+            field: RuleConditionFlagField::HasAttachment,
+        })),
+        TeachConditionChoice::DirectQuestion => Ok(Some(RuleCondition::Flag {
+            field: RuleConditionFlagField::DirectQuestion,
+        })),
+        TeachConditionChoice::Subject
+        | TeachConditionChoice::Body
+        | TeachConditionChoice::Recipient
+            if contains.is_empty() =>
+        {
+            Err("Enter literal text for this condition.".into())
+        }
+        TeachConditionChoice::Subject => Ok(Some(RuleCondition::Contains {
+            field: RuleConditionTextField::Subject,
+            contains,
+        })),
+        TeachConditionChoice::Body => Ok(Some(RuleCondition::Contains {
+            field: RuleConditionTextField::Body,
+            contains,
+        })),
+        TeachConditionChoice::Recipient => Ok(Some(RuleCondition::Contains {
+            field: RuleConditionTextField::Recipient,
+            contains,
+        })),
+    }
+}
+
+fn teach_candidate_rule(state: &AppState) -> Result<Rule, String> {
+    let form = state
+        .teach_form
+        .as_ref()
+        .ok_or_else(|| "Teach form is closed".to_string())?;
+    let choice = TEACH_UI.with(|ui| ui.borrow().condition);
+    let condition = teach_condition(choice, &state.command_palette_edit.text)?;
+    let mut rule = Rule::user(
+        "preview-rule",
+        form.sender.clone(),
+        if form.instruction.text.trim().is_empty() {
+            format!("Sort like {}", form.subject)
+        } else {
+            form.instruction.text.trim().to_string()
+        },
+        form.category,
+        form.relevance,
+    );
+    rule.tab = Some(form.target_tab);
+    rule.condition = condition;
+    rule.account_id = if form.account_scoped {
+        state
+            .messages
+            .iter()
+            .find(|mail| mail.id == form.mail_id)
+            .map(|mail| mail.account_id.clone())
+    } else {
+        None
+    };
+    Ok(rule)
+}
+
+fn teach_preview_data(state: &AppState) -> Result<(String, usize, Vec<String>), String> {
+    let rule = teach_candidate_rule(state)?;
+    let matches = state
+        .messages
+        .iter()
+        .filter(|mail| matches_rule(*mail, &rule))
+        .cloned()
+        .collect::<Vec<_>>();
+    let digest = rule_preview_digest(&rule, &state.rules, &matches);
+    let examples = matches
+        .iter()
+        .take(5)
+        .map(|mail| state.display_text(&mail.subject, Some(mail)))
+        .collect();
+    Ok((digest, matches.len(), examples))
+}
+
+fn generate_teach_preview(s: &mut AppState) {
+    match teach_preview_data(s) {
+        Ok((digest, _, _)) => TEACH_UI.with(|ui| {
+            let mut ui = ui.borrow_mut();
+            ui.preview_digest = Some(digest);
+            ui.error = None;
+        }),
+        Err(error) => TEACH_UI.with(|ui| {
+            let mut ui = ui.borrow_mut();
+            ui.preview_digest = None;
+            ui.error = Some(error);
+        }),
+    }
+}
+
+fn commit_reviewed_teach_rule(s: &mut AppState) {
+    match teach_preview_data(s) {
+        Ok((digest, _, _)) => {
+            let reviewed = TEACH_UI.with(|ui| ui.borrow().preview_digest.clone());
+            if reviewed.as_deref() == Some(digest.as_str()) {
+                let condition = teach_candidate_rule(s).ok().and_then(|rule| rule.condition);
+                let rule_count = s.rules.len();
+                s.commit_teach_rule();
+                if s.rules.len() > rule_count
+                    && let Some(rule) = s.rules.last_mut()
+                {
+                    rule.condition = condition;
+                    let saved = rule.clone();
+                    for command in &mut s.pending_commands {
+                        if matches!(command, BackendCommand::SaveRule(pending) if pending.id == saved.id)
+                        {
+                            *command = BackendCommand::SaveRule(saved.clone());
+                        }
+                    }
+                }
+                TEACH_UI.with(|ui| *ui.borrow_mut() = TeachUiState::default());
+            } else {
+                TEACH_UI.with(|ui| {
+                    ui.borrow_mut().error = Some(
+                        "Generate a fresh preview after the last edit before applying this rule."
+                            .into(),
+                    )
+                });
+            }
+        }
+        Err(error) => TEACH_UI.with(|ui| ui.borrow_mut().error = Some(error)),
+    }
+}
+
+fn teach_review_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let ui_state = TEACH_UI.with(|ui| ui.borrow().clone());
+    let choices = [
+        (TeachConditionChoice::Sender, "Sender only"),
+        (TeachConditionChoice::Subject, "Subject contains"),
+        (TeachConditionChoice::Body, "Body contains"),
+        (TeachConditionChoice::Recipient, "Recipient contains"),
+        (TeachConditionChoice::HasAttachment, "Has attachment"),
+        (TeachConditionChoice::DirectQuestion, "Direct question"),
+    ];
+    let mut section = col()
+        .key("teach-rule-contract")
+        .w_full()
+        .gap(7.0)
+        .child(
+            text("Rule contract")
+                .font(kit.ty.text_xsmall_medium)
+                .color(theme.text_muted),
+        )
+        .child(
+            row()
+                .key("teach-condition-pills")
+                .w_full()
+                .gap(5.0)
+                .flex_wrap()
+                .children(choices.into_iter().map(|(choice, label)| {
+                    text_button(
+                        label,
+                        format!("teach-condition-{}", label.replace(' ', "-").to_lowercase()),
+                        kit,
+                        if ui_state.condition == choice {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::GhostMuted
+                        },
+                        move |_s: &mut AppState| {
+                            TEACH_UI.with(|ui| {
+                                let mut ui = ui.borrow_mut();
+                                ui.condition = choice;
+                                ui.preview_digest = None;
+                                ui.error = None;
+                            });
+                        },
+                    )
+                })),
+        );
+    if matches!(
+        ui_state.condition,
+        TeachConditionChoice::Subject
+            | TeachConditionChoice::Body
+            | TeachConditionChoice::Recipient
+    ) {
+        section = section.child(input_field(
+            &state.command_palette_edit,
+            "Condition text",
+            "Literal text to match",
+            "teach-condition-text",
+            kit,
+            |s: &mut AppState| &mut s.command_palette_edit,
+        ));
+    }
+    section = section
+        .child(text_button(
+            if ui_state.apply_existing {
+                "Apply to existing mail: On"
+            } else {
+                "Apply to existing mail: Off"
+            },
+            "teach-apply-existing",
+            kit,
+            ButtonVariant::Outline,
+            |s: &mut AppState| {
+                let _ = s;
+                TEACH_UI.with(|ui| {
+                    let mut ui = ui.borrow_mut();
+                    ui.apply_existing = !ui.apply_existing;
+                    ui.preview_digest = None;
+                });
+            },
+        ))
+        .child(text_button(
+            "Preview rule",
+            "teach-generate-preview",
+            kit,
+            ButtonVariant::Outline,
+            generate_teach_preview,
+        ));
+    if let Ok((digest, count, examples)) = teach_preview_data(state)
+        && ui_state.preview_digest.as_deref() == Some(digest.as_str())
+    {
+        let mut preview = col()
+            .key("teach-preview-result")
+            .w_full()
+            .padding(9.0)
+            .gap(4.0)
+            .radius(RADIUS_CONTROL)
+            .fill(theme.raised)
+            .child(
+                text(format!("Matches {count} existing messages"))
+                    .key("teach-preview-count")
+                    .font(kit.ty.ui_medium)
+                    .color(theme.text),
+            )
+            .child(
+                text(format!("Preview digest: {digest}"))
+                    .key("teach-preview-digest")
+                    .font(kit.ty.mono)
+                    .color(theme.text_faint)
+                    .truncate(),
+            );
+        for (index, example) in examples.into_iter().enumerate() {
+            preview = preview.child(
+                text(example)
+                    .key(format!("teach-preview-example-{index}"))
+                    .font(kit.ty.text_xsmall)
+                    .color(theme.text_muted)
+                    .truncate(),
+            );
+        }
+        section = section.child(preview);
+    }
+    if let Some(error) = ui_state.error {
+        section = section.child(
+            text(error)
+                .key("teach-error")
+                .font(kit.ty.text_xsmall_medium)
+                .color(theme.danger)
+                .wrap()
+                .w_full(),
+        );
+    }
+    section
 }
 
 fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -618,6 +1501,7 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     .instruction
             },
         ))
+        .child(teach_review_section(state, theme, kit))
         .child(
             row()
                 .key("teach-actions")
@@ -637,22 +1521,96 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     "teach-save-rule",
                     kit,
                     ButtonVariant::Submit,
-                    |s: &mut AppState| s.commit_teach_rule(),
+                    |s: &mut AppState| commit_reviewed_teach_rule(s),
                 )),
         );
     body = body.key("teach-body");
     dialog_frame("teach-dialog", "Teach sorting", 500.0, theme, kit, body)
 }
 
+fn connect_provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Gmail => "Gmail (OAuth)",
+        Provider::GmailImap => "Gmail (app password)",
+        Provider::Imap => "Custom IMAP",
+        _ => provider_name(provider),
+    }
+}
+
 fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let form = &state.connect_form;
     let providers = [
         Provider::Gmail,
+        Provider::GmailImap,
         Provider::Icloud,
         Provider::Fastmail,
         Provider::Yahoo,
         Provider::Imap,
     ];
+    let form_visible = CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow());
+    if !form_visible {
+        let mut chooser = col()
+            .key("connect-provider-chooser")
+            .w_full()
+            .padding(14.0)
+            .gap(9.0)
+            .child(
+                text("Choose the kind of account to connect.")
+                    .key("connect-chooser-copy")
+                    .font(kit.ty.ui)
+                    .color(theme.text_secondary)
+                    .wrap()
+                    .w_full(),
+            );
+        for provider in providers {
+            chooser = chooser.child(text_button(
+                connect_provider_label(provider),
+                format!(
+                    "connect-choice-{}",
+                    connect_provider_label(provider)
+                        .replace(' ', "-")
+                        .replace(['(', ')'], "")
+                        .to_lowercase()
+                ),
+                kit,
+                ButtonVariant::Outline,
+                move |s: &mut AppState| {
+                    s.connect_form.provider = provider;
+                    s.connect_form.error = None;
+                    if provider == Provider::Imap {
+                        if s.connect_form.imap_port.text.trim().is_empty() {
+                            s.connect_form.imap_port.replace_text("993");
+                        }
+                        if s.connect_form.smtp_port.text.trim().is_empty() {
+                            s.connect_form.smtp_port.replace_text("465");
+                        }
+                    }
+                    CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow_mut() = true);
+                },
+            ));
+        }
+        chooser = chooser.child(
+            row()
+                .key("connect-chooser-actions")
+                .w_full()
+                .justify_end()
+                .child(text_button(
+                    "Cancel",
+                    "connect-chooser-cancel",
+                    kit,
+                    ButtonVariant::GhostMuted,
+                    close_dialog,
+                )),
+        );
+        return dialog_frame(
+            "connect-dialog",
+            "Connect account",
+            480.0,
+            theme,
+            kit,
+            chooser,
+        );
+    }
     let note = if form.provider == Provider::Gmail {
         "Gmail uses OAuth when available. No account password is stored in this form.".to_string()
     } else if let Some(help) = app_password_help(form.provider) {
@@ -673,10 +1631,13 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .flex_wrap()
                 .children(providers.into_iter().map(|provider| {
                     text_button(
-                        provider_name(provider),
+                        connect_provider_label(provider),
                         format!(
                             "connect-provider-{}",
-                            provider_name(provider).replace(' ', "-").to_lowercase()
+                            connect_provider_label(provider)
+                                .replace(' ', "-")
+                                .replace(['(', ')'], "")
+                                .to_lowercase()
                         ),
                         kit,
                         if form.provider == provider {
@@ -784,6 +1745,17 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             );
     }
 
+    if form.pending {
+        body = body.child(
+            text("Checking the account. You can close this dialog while the check continues.")
+                .key("connect-pending-note")
+                .font(kit.ty.text_xsmall)
+                .color(theme.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
     if let Some(error) = &form.error {
         body = body.child(
             text(error.clone())
@@ -802,6 +1774,16 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .justify_end()
             .center_y()
             .gap(6.0)
+            .child(text_button(
+                "Back",
+                "connect-back",
+                kit,
+                ButtonVariant::GhostMuted,
+                |s: &mut AppState| {
+                    s.connect_form.error = None;
+                    CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow_mut() = false);
+                },
+            ))
             .child(text_button(
                 "Cancel",
                 "connect-cancel",
@@ -845,6 +1827,20 @@ fn connect_account(s: &mut AppState) {
         s.connect_form.error = Some("Enter a valid email address.".into());
         return;
     }
+    if form.provider == Provider::GmailImap {
+        let compact = form
+            .password
+            .text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        if compact.len() != 16 || !compact.chars().all(|ch| ch.is_ascii_lowercase()) {
+            s.connect_form.error = Some(
+                "Google app passwords have exactly 16 lowercase letters. Generate one in your Google Account security settings.".into(),
+            );
+            return;
+        }
+    }
     let imap_port = match parse_port(&form.imap_port.text) {
         Ok(port) => port,
         Err(error) => {
@@ -859,6 +1855,19 @@ fn connect_account(s: &mut AppState) {
             return;
         }
     };
+    if form.provider == Provider::Imap {
+        if imap_port.is_some_and(|port| port == 0) || smtp_port.is_some_and(|port| port == 0) {
+            s.connect_form.error = Some("Ports must be between 1 and 65535.".into());
+            return;
+        }
+        if let Some(port) = smtp_port
+            && ![465, 587].contains(&port)
+        {
+            s.connect_form.error =
+                Some("SMTP port must be 465 for TLS or 587 for STARTTLS.".into());
+            return;
+        }
+    }
     if form.provider == Provider::Imap
         && (form.imap_host.text.trim().is_empty() || form.smtp_host.text.trim().is_empty())
     {
@@ -871,7 +1880,18 @@ fn connect_account(s: &mut AppState) {
     }
 
     let name = nonempty(form.name.text.trim());
-    let password = nonempty(form.password.text.trim());
+    let password = if form.provider == Provider::GmailImap {
+        nonempty(
+            &form
+                .password
+                .text
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>(),
+        )
+    } else {
+        nonempty(form.password.text.trim())
+    };
     let imap_host = nonempty(form.imap_host.text.trim());
     let smtp_host = nonempty(form.smtp_host.text.trim());
     s.pending_commands.push(BackendCommand::ConnectAccount {
@@ -1024,16 +2044,40 @@ fn unsubscribe_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &
         .find(|mail| mail.id == mail_id)
         .cloned();
     let action = mail.as_ref().and_then(|mail| mail.unsubscribe.clone());
-    let destination = action
+    if state.privacy_mode != UNSUBSCRIBE_PRIVACY_WAS_ON.with(|value| *value.borrow()) {
+        UNSUBSCRIBE_REVEALED.with(|revealed| revealed.borrow_mut().clear());
+        UNSUBSCRIBE_PRIVACY_WAS_ON.with(|value| *value.borrow_mut() = state.privacy_mode);
+    }
+    let revealed = UNSUBSCRIBE_REVEALED.with(|items| items.borrow().contains(mail_id));
+    let raw_destination = action
         .as_ref()
         .map(unsubscribe_destination)
         .unwrap_or_else(|| "No unsubscribe destination is available".into());
-    let can_confirm = matches!(
-        action,
-        Some(Unsubscribe::Post { .. })
-            | Some(Unsubscribe::Link { .. })
-            | Some(Unsubscribe::Mailto { .. })
-    );
+    let destination = if state.privacy_mode
+        && !revealed
+        && !matches!(action, Some(Unsubscribe::Blocked { .. }))
+    {
+        "Hidden in privacy mode. Choose Reveal destination to inspect it here.".into()
+    } else {
+        raw_destination
+    };
+    let valid_destination = match &action {
+        Some(Unsubscribe::Post { url }) | Some(Unsubscribe::Link { url }) => {
+            unsubscribe_url(url).is_some()
+        }
+        Some(Unsubscribe::Mailto { address, .. }) => {
+            !address.trim().is_empty() && address.contains('@')
+        }
+        _ => false,
+    };
+    let can_confirm = valid_destination
+        && matches!(
+            action,
+            Some(Unsubscribe::Post { .. })
+                | Some(Unsubscribe::Link { .. })
+                | Some(Unsubscribe::Mailto { .. })
+        )
+        && (!state.privacy_mode || revealed);
     let mail_id_owned = mail_id.to_string();
     let mut confirm = Button::new(match &action {
         Some(Unsubscribe::Mailto { .. }) => "Create draft",
@@ -1050,6 +2094,27 @@ fn unsubscribe_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &
         .on_press(move |s: &mut AppState| confirm_unsubscribe(s, &mail_id_owned))
         .build(kit)
         .key("unsubscribe-confirm");
+    let reveal_control = if state.privacy_mode
+        && !revealed
+        && valid_destination
+        && !matches!(action, Some(Unsubscribe::Blocked { .. }))
+    {
+        let reveal_id = mail_id.to_string();
+        text_button(
+            "Reveal destination",
+            "unsubscribe-reveal-destination",
+            kit,
+            ButtonVariant::Outline,
+            move |s: &mut AppState| {
+                let _ = s;
+                UNSUBSCRIBE_REVEALED.with(|items| {
+                    items.borrow_mut().insert(reveal_id.clone());
+                });
+            },
+        )
+    } else {
+        el().key("unsubscribe-reveal-hidden").w(0.0).h(0.0)
+    };
 
     let body = col()
         .key("unsubscribe-body")
@@ -1079,6 +2144,7 @@ fn unsubscribe_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &
                         .w_full(),
                 ),
         )
+        .child(reveal_control)
         .child(
             text("Sender-supplied destination is not authenticated. Review it exactly before continuing; uncertain outcomes are never retried automatically.")
                 .key("unsubscribe-security-note")
@@ -1142,32 +2208,187 @@ fn confirm_unsubscribe(s: &mut AppState, mail_id: &str) {
 fn menu_action(
     label: String,
     key: impl Into<String>,
+    shortcut: Option<&'static str>,
+    disabled_reason: Option<String>,
     theme: &Emc2Theme,
     kit: &Kit,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    row()
+    let disabled = disabled_reason.is_some();
+    let mut item = row()
         .key(key)
-        .role("button")
+        .role("menuitem")
         .label(label.clone())
-        .focusable(true)
+        .focusable(!disabled)
+        .disabled(disabled)
         .hit()
         .w_full()
         .min_h(34.0)
         .px(10.0)
         .center_y()
+        .gap(8.0)
         .radius(RADIUS_CONTROL)
         .hover(theme.hover)
         .child(
             text(label)
                 .key("menu-action-label")
                 .font(kit.ty.ui)
-                .color(theme.text),
-        )
-        .on_press(action)
+                .color(if disabled {
+                    theme.text_faint
+                } else {
+                    theme.text
+                })
+                .grow(1.0)
+                .shrink(),
+        );
+    if let Some(reason) = disabled_reason {
+        item = item.description(reason.clone()).child(
+            text(reason)
+                .key("menu-action-disabled-reason")
+                .font(kit.ty.text_xsmall)
+                .color(theme.text_faint)
+                .truncate(),
+        );
+    } else if let Some(shortcut) = shortcut {
+        item = item.child(
+            text(shortcut)
+                .key("menu-action-shortcut")
+                .font(kit.ty.mono)
+                .color(theme.text_faint),
+        );
+    }
+    item.on_press(move |s: &mut AppState| {
+        if !disabled {
+            action(s);
+        }
+    })
 }
 
-fn reader_more_menu(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn menu_separator(key: &'static str, theme: &Emc2Theme) -> El {
+    el().key(key)
+        .role("separator")
+        .w_full()
+        .h(1.0)
+        .my(3.0)
+        .fill(theme.line_subtle)
+}
+
+fn menu_frame(
+    key: &'static str,
+    title: &'static str,
+    width: f32,
+    theme: &Emc2Theme,
+    body: El,
+) -> El {
+    let panel = col()
+        .key(key)
+        .role("menu")
+        .label(title)
+        .w(width)
+        .max_w(width)
+        .max_h(620.0)
+        .radius(RADIUS_PANE)
+        .fill(theme.surface)
+        .border(1.0, theme.control_border)
+        .shadow(
+            10.0,
+            28.0,
+            Color::BLACK.alpha(if theme.is_dark { 0.42 } else { 0.18 }),
+        )
+        .clip_rounded(RADIUS_PANE)
+        .padding(5.0)
+        .modal(true, close_dialog)
+        .child(body);
+    el().key(format!("{key}-overlay"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().key(format!("{key}-scrim"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .on_background_press(close_dialog),
+        )
+        .child(
+            col()
+                .key(format!("{key}-center"))
+                .w_full()
+                .h_full()
+                .center()
+                .child(panel),
+        )
+}
+
+fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let mail = state.messages.iter().find(|mail| mail.id == mail_id);
+    let reason = mail.and_then(|mail| {
+        trash_unavailable_reason(state, mail).or_else(|| mail_busy_reason(state, mail))
+    });
+    let mut confirm = Button::new("Move to Trash")
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Regular);
+    if reason.is_some() {
+        confirm = confirm.state(State::Disabled);
+    }
+    let id = mail_id.to_string();
+    let confirm = confirm
+        .on_press(move |s: &mut AppState| {
+            s.move_to_trash(&id);
+            close_dialog(s);
+        })
+        .build(kit)
+        .key("trash-confirm");
+    let mut body = col()
+        .key("trash-confirmation-body")
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .child(
+            text("Move this email to your provider’s Trash? It will be removed from this inbox. This does not permanently delete it.")
+                .key("trash-confirmation-copy")
+                .font(kit.ty.ui)
+                .color(theme.text)
+                .wrap()
+                .w_full(),
+        );
+    if let Some(reason) = reason {
+        body = body.child(
+            text(reason)
+                .key("trash-disabled-reason")
+                .font(kit.ty.ui)
+                .color(theme.warning)
+                .wrap()
+                .w_full(),
+        );
+    }
+    body = body.child(
+        row()
+            .key("trash-actions")
+            .w_full()
+            .justify_end()
+            .center_y()
+            .gap(6.0)
+            .child(text_button(
+                "Cancel",
+                "trash-cancel",
+                kit,
+                ButtonVariant::GhostMuted,
+                close_dialog,
+            ))
+            .child(confirm),
+    );
+    dialog_frame(
+        "trash-confirmation-dialog",
+        "Move to Trash",
+        420.0,
+        theme,
+        kit,
+        body,
+    )
+}
+
+fn canonical_menu_rows(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> {
     let mail = state
         .messages
         .iter()
@@ -1175,91 +2396,169 @@ fn reader_more_menu(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Ki
         .cloned();
     let unread = mail.as_ref().is_some_and(|mail| mail.unread);
     let pinned = mail.as_ref().and_then(|mail| mail.pinned).unwrap_or(false);
-    let id = mail_id.to_string();
-    let body = col()
-        .key("reader-more-menu-body")
-        .w_full()
-        .padding(6.0)
-        .gap(2.0)
-        .child(menu_action(
+    let handled = mail.as_ref().is_some_and(|mail| mail.handled.is_some());
+    let snoozed = mail
+        .as_ref()
+        .is_some_and(|mail| mail.snoozed_until.is_some());
+    let entries: Vec<(MailActionKind, String, Option<&'static str>, bool)> = vec![
+        (MailActionKind::Open, "Open".into(), Some("Enter"), false),
+        (
             if unread {
-                "Mark read".into()
+                MailActionKind::Read
             } else {
-                "Mark unread".into()
+                MailActionKind::Unread
             },
-            "reader-menu-toggle-read",
-            theme,
-            kit,
-            {
-                let id = id.clone();
-                move |s: &mut AppState| {
-                    s.toggle_unread(&id);
-                    close_dialog(s);
-                }
+            if unread {
+                "Mark as read".into()
+            } else {
+                "Mark as unread".into()
             },
-        ))
-        .child(menu_action(
-            if pinned { "Unpin".into() } else { "Pin".into() },
-            "reader-menu-toggle-pin",
-            theme,
-            kit,
-            {
-                let id = id.clone();
-                move |s: &mut AppState| {
-                    s.toggle_pin(&id);
-                    close_dialog(s);
-                }
+            Some(if unread { "r" } else { "u" }),
+            false,
+        ),
+        (
+            MailActionKind::Inbox,
+            "Move to Inbox".into(),
+            Some("i"),
+            false,
+        ),
+        (
+            MailActionKind::Pin,
+            if pinned {
+                "Unpin email".into()
+            } else {
+                "Pin email".into()
             },
-        ))
-        .child(menu_action(
+            Some("p"),
+            false,
+        ),
+        (MailActionKind::Reply, "Reply".into(), Some("r"), true),
+        (
+            MailActionKind::ReplyAll,
+            "Reply all".into(),
+            Some("a"),
+            false,
+        ),
+        (
+            MailActionKind::Forward,
+            "Forward message".into(),
+            Some("f"),
+            false,
+        ),
+        (MailActionKind::Archive, "Archive".into(), Some("e"), true),
+        (
+            MailActionKind::Handle,
+            if handled {
+                "Return to inbox (undo Handled)".into()
+            } else {
+                "Mark handled".into()
+            },
+            None,
+            false,
+        ),
+        (
+            if snoozed {
+                MailActionKind::Unsnooze
+            } else {
+                MailActionKind::Snooze
+            },
+            if snoozed {
+                "Return to inbox".into()
+            } else {
+                "Snooze".into()
+            },
+            if snoozed { None } else { Some("s") },
+            false,
+        ),
+        (MailActionKind::Trash, "Move to Trash".into(), None, false),
+        (MailActionKind::Track, "Track work".into(), None, false),
+        (
+            MailActionKind::Meeting,
+            "Schedule meeting".into(),
+            None,
+            false,
+        ),
+        (
+            MailActionKind::Teach,
             "Teach sorting".into(),
-            "reader-menu-teach",
-            theme,
-            kit,
-            {
-                let id = id.clone();
-                move |s: &mut AppState| s.open_teach_dialog(&id)
-            },
-        ))
-        .child(menu_action(
-            "Track as commitment".into(),
-            "reader-menu-track",
-            theme,
-            kit,
-            {
-                let id = id.clone();
-                move |s: &mut AppState| {
-                    track_as_commitment(s, &id);
-                    close_dialog(s);
-                }
-            },
-        ))
-        .child(menu_action(
-            "Forward".into(),
-            "reader-menu-forward",
-            theme,
-            kit,
-            {
-                let id = id.clone();
-                move |s: &mut AppState| {
-                    s.open_forward(&id);
-                    close_dialog(s);
-                }
-            },
-        ))
-        .child(menu_action(
-            "Move to Trash".into(),
-            "reader-menu-trash",
+            Some("t"),
+            true,
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (index, (kind, label, shortcut, separator)) in entries.into_iter().enumerate() {
+        if separator {
+            rows.push(menu_separator(
+                if index == 4 {
+                    "menu-separator-compose"
+                } else if index == 8 {
+                    "menu-separator-mailbox"
+                } else {
+                    "menu-separator-teach"
+                },
+                theme,
+            ));
+        }
+        let actual_kind = kind;
+        let reason = if label == "Snooze" {
+            action_disabled(state, mail.as_ref(), MailActionKind::Snooze)
+        } else if label == "Return to inbox (undo Handled)" && handled {
+            if state.pending_commands.iter().any(
+                |command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail_id),
+            ) {
+                Some("An action is pending for this email".into())
+            } else {
+                None
+            }
+        } else {
+            action_disabled(state, mail.as_ref(), actual_kind)
+        };
+        let id = mail_id.to_string();
+        rows.push(menu_action(
+            label.clone(),
+            format!("menu-{}-{index}", actual_kind.id()),
+            shortcut,
+            reason,
             theme,
             kit,
             move |s: &mut AppState| {
-                s.move_to_trash(&id);
-                close_dialog(s);
+                if label == "Snooze" {
+                    s.dialog = Some(DialogKind::Snooze(id.clone()));
+                } else if label == "Return to inbox (undo Handled)" {
+                    if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == id) {
+                        mail.handled = None;
+                        let saved = mail.clone();
+                        s.pending_commands.push(BackendCommand::SaveMail(saved));
+                    }
+                    close_dialog(s);
+                } else {
+                    execute_mail_action(s, actual_kind, &id);
+                    if !matches!(
+                        s.dialog,
+                        Some(DialogKind::ReaderMoreMenu(_))
+                            | Some(DialogKind::Snooze(_))
+                            | Some(DialogKind::Teach)
+                    ) {
+                        close_dialog(s);
+                    }
+                }
             },
         ));
-    dialog_frame("reader-more-menu", "Email actions", 300.0, theme, kit, body)
+    }
+    rows
 }
 
+fn reader_more_menu(raw_target: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    if let Some(mail_id) = raw_target.strip_suffix("\u{1f}trash-confirm") {
+        return trash_confirmation_dialog(mail_id, state, theme, kit);
+    }
+    let body = col()
+        .key("reader-more-menu-body")
+        .w_full()
+        .gap(1.0)
+        .children(canonical_menu_rows(raw_target, state, theme, kit));
+    menu_frame("reader-more-menu", "Email actions", 360.0, theme, body)
+}
 fn track_as_commitment(s: &mut AppState, mail_id: &str) {
     let Some(mail) = s.messages.iter().find(|mail| mail.id == mail_id).cloned() else {
         return;
@@ -1413,13 +2712,6 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
     overlays
 }
 
-fn format_timestamp(ms: i64) -> String {
-    Utc.timestamp_millis_opt(ms)
-        .single()
-        .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "Unknown time".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,14 +2748,14 @@ mod tests {
         state.dialog = Some(DialogKind::CommandPalette);
         let mut rt = runtime(state);
         assert!(has_key(&rt, "command-palette"));
-        assert!(has_key(&rt, "command-go-inbox"));
+        assert!(has_key(&rt, "command-inbox"));
 
         rt.update(|state, _| state.command_palette_edit.replace_text("today"));
         rt.frame(0.0);
-        assert!(has_key(&rt, "command-go-today"));
-        assert!(!has_key(&rt, "command-go-inbox"));
+        assert!(has_key(&rt, "command-actions"));
+        assert!(!has_key(&rt, "command-inbox"));
 
-        click(&mut rt, "command-go-today");
+        click(&mut rt, "command-actions");
         rt.update(|state, _| {
             assert_eq!(state.route, NavRoute::Work(WorkView::Today));
             assert!(state.dialog.is_none());
@@ -1495,7 +2787,7 @@ mod tests {
         state.dialog = Some(DialogKind::ConnectAccount);
         let rt = runtime(state);
         assert!(has_key(&rt, "connect-dialog"));
-        assert!(has_key(&rt, "connect-submit"));
+        assert!(has_key(&rt, "connect-choice-gmail-oauth"));
     }
 
     #[test]
@@ -1558,6 +2850,15 @@ mod tests {
         let account_count = state.accounts.len();
         let mut rt = runtime(state);
 
+        click(&mut rt, "connect-choice-gmail-oauth");
+        rt.update(|state, _| {
+            state
+                .connect_form
+                .email
+                .replace_text("new.person@example.org");
+            state.connect_form.name.replace_text("New Person");
+        });
+        rt.frame(0.0);
         click(&mut rt, "connect-submit");
         click(&mut rt, "connect-submit");
         rt.update(|state, _| {
@@ -1626,6 +2927,202 @@ mod tests {
         rt.update(|state, _| {
             assert_eq!(state.route, NavRoute::Work(WorkView::Today));
             assert!(state.dialog.is_none());
+        });
+    }
+    #[test]
+    fn trash_confirmation_requires_confirm_and_cancel_preserves_mail() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+            "{mail_id}\u{1f}trash-confirm"
+        )));
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "trash-confirmation-dialog"));
+        click(&mut rt, "trash-cancel");
+        rt.update(|state, _| {
+            assert!(state.dialog.is_none());
+            assert!(state.messages.iter().any(|mail| mail.id == mail_id));
+        });
+        rt.update(|state, _| {
+            state.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+                "{mail_id}\u{1f}trash-confirm"
+            )));
+        });
+        rt.frame(0.0);
+        click(&mut rt, "trash-confirm");
+        rt.update(|state, _| {
+            let mail = state
+                .messages
+                .iter()
+                .find(|mail| mail.id == mail_id)
+                .expect("mail remains visible locally");
+            assert!(mail.archived);
+            assert_eq!(
+                mail.mailbox.as_ref().map(|mailbox| mailbox.path.as_str()),
+                Some("Trash")
+            );
+        });
+    }
+
+    #[test]
+    fn reader_more_menu_contains_canonical_inventory_and_reasons() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.dialog = Some(DialogKind::ReaderMoreMenu(mail_id));
+        let rt = runtime(state);
+        for key in [
+            "menu-open-0",
+            "menu-read-1",
+            "menu-inbox-2",
+            "menu-pin-3",
+            "menu-reply-4",
+            "menu-reply-all-5",
+            "menu-forward-mail-6",
+            "menu-archive-7",
+            "menu-handle-8",
+            "menu-snooze-9",
+            "menu-trash-10",
+            "menu-track-11",
+            "menu-meeting-12",
+            "menu-teach-13",
+        ] {
+            assert!(has_key(&rt, key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn palette_rank_prefers_exact_then_alias_then_substring() {
+        let mut command = PaletteCommand::new(
+            "archive",
+            "Archive",
+            "Selected email",
+            PaletteAction::SyncAll,
+        );
+        command.aliases = vec!["done"];
+        assert_eq!(palette_rank(&command, "archive"), Some(0));
+        assert_eq!(palette_rank(&command, "done"), Some(1));
+        assert_eq!(palette_rank(&command, "chiv"), Some(2));
+        assert_eq!(palette_rank(&command, "missing"), None);
+    }
+
+    #[test]
+    fn connect_google_app_password_validation_is_exact_and_normalizes_spaces() {
+        let mut state = AppState::demo();
+        state.connect_form.provider = Provider::GmailImap;
+        state.connect_form.email.replace_text("person@gmail.com");
+        state.connect_form.password.replace_text("abcd efgh");
+        connect_account(&mut state);
+        assert!(
+            state
+                .connect_form
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("16 lowercase letters"))
+        );
+        assert!(
+            !state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(command, BackendCommand::ConnectAccount { .. }))
+        );
+
+        state
+            .connect_form
+            .password
+            .replace_text("abcd efgh ijkl mnop");
+        connect_account(&mut state);
+        assert!(state.connect_form.error.is_none());
+        assert!(state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::ConnectAccount { provider: Provider::GmailImap, password: Some(password), .. } if password == "abcdefghijklmnop"
+        )));
+    }
+
+    #[test]
+    fn unsubscribe_privacy_requires_reveal_before_mailto_draft() {
+        let mut state = AppState::demo();
+        state.privacy_mode = true;
+        let mail_id = state.messages[0].id.clone();
+        state.messages[0].unsubscribe = Some(Unsubscribe::Mailto {
+            address: "unsubscribe@example.org".into(),
+            subject: "Unsubscribe".into(),
+            body: "Please unsubscribe me".into(),
+        });
+        state.dialog = Some(DialogKind::UnsubscribeReview(mail_id));
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "unsubscribe-reveal-destination"));
+        click(&mut rt, "unsubscribe-confirm");
+        rt.update(|state, _| assert!(state.compose.is_none()));
+        click(&mut rt, "unsubscribe-reveal-destination");
+        rt.frame(0.0);
+        click(&mut rt, "unsubscribe-confirm");
+        rt.update(|state, _| assert!(state.compose.is_some()));
+    }
+
+    #[test]
+    fn teach_requires_fresh_preview_before_saving_rule() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.open_teach_dialog(&mail_id);
+        let rule_count = state.rules.len();
+        let mut rt = runtime(state);
+        click(&mut rt, "teach-save-rule");
+        rt.update(|state, _| assert_eq!(state.rules.len(), rule_count));
+        click(&mut rt, "teach-generate-preview");
+        rt.frame(0.0);
+        assert!(has_key(&rt, "teach-preview-result"));
+        click(&mut rt, "teach-save-rule");
+        rt.update(|state, _| assert_eq!(state.rules.len(), rule_count + 1));
+    }
+
+    #[test]
+    fn custom_snooze_rejects_past_local_time_and_accepts_future_time() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.command_palette_edit.replace_text("2000-01-01T08:00");
+        save_custom_snooze(&mut state, &mail_id);
+        assert!(state.messages[0].snoozed_until.is_none());
+        let future = format_local_datetime_input(state.now_ms() + 2 * 60 * 60 * 1000);
+        state.command_palette_edit.replace_text(future);
+        save_custom_snooze(&mut state, &mail_id);
+        assert!(state.messages[0].snoozed_until.is_some());
+    }
+
+    #[test]
+    fn command_palette_arrow_selects_enabled_command_and_disabled_enter_is_noop() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::CommandPalette);
+        let original_route = state.route;
+        let mut rt = runtime(state);
+        click(&mut rt, "command-palette-search");
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.update(|state, _| {
+            assert_eq!(state.route, NavRoute::Work(WorkView::Today));
+        });
+
+        rt.update(|state, _| {
+            state.dialog = Some(DialogKind::CommandPalette);
+            state.route = original_route;
+            state.command_palette_edit.replace_text("Schedule meeting");
+        });
+        rt.frame(0.0);
+        click(&mut rt, "command-palette-search");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.update(|state, _| {
+            assert_eq!(state.route, original_route);
+            assert_eq!(state.dialog, Some(DialogKind::CommandPalette));
         });
     }
 }

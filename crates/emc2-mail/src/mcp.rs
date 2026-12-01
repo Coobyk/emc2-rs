@@ -31,6 +31,14 @@ pub async fn start_mcp_server(
     service: Arc<MailService>,
     port: u16,
 ) -> crate::error::MailResult<McpServerHandle> {
+    start_mcp_server_shared(Arc::new(store), service, port).await
+}
+
+pub async fn start_mcp_server_shared(
+    store: Arc<MailStore>,
+    service: Arc<MailService>,
+    port: u16,
+) -> crate::error::MailResult<McpServerHandle> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();

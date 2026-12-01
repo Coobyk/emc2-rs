@@ -1,7 +1,11 @@
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use emc2_core::{
-    AgentAction, AgentProposalPayload, AgentProposalStatus, CalendarEvent, CalendarEventSource,
-    Commitment, CommitmentStatus, LOCAL_EVIDENCE_CAVEAT, WorkSession, WorkSessionStatus,
+    AgentAction, AgentApprovalContext, AgentProposalPayload, AgentProposalStatus,
+    CalendarEntryItem, CalendarEvent, CalendarEventSource, CalendarResponse, Commitment,
+    CommitmentPatch, CommitmentStatus, LOCAL_EVIDENCE_CAVEAT, MAX_CONTACT_FILE_BYTES,
+    MAX_SAVED_CONTACTS_PER_ACCOUNT, WorkSession, WorkSessionStatus, apply_commitment_patch,
+    assess_agent_proposal_approval, calendar_entries, transition_work_session,
+    validate_commitment_text,
 };
 use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, TextInput};
@@ -87,6 +91,50 @@ fn warning_badge(value: impl Into<String>, theme: &Emc2Theme) -> El {
 
 fn danger_badge(value: impl Into<String>, theme: &Emc2Theme) -> El {
     badge(value, theme.danger_soft, theme.danger)
+}
+
+fn mutation_lifecycle_notice(theme: &Emc2Theme) -> El {
+    col()
+        .key("workspace-mutation-lifecycle")
+        .w_full()
+        .padding(10.0)
+        .gap(4.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.warning_soft)
+        .child(
+            text("Review-safe local writes")
+                .font(TextStyle::new(11.0, 650.0).lh(14.0))
+                .color(theme.warning),
+        )
+        .child(faint(
+            "This shell validates edits before saving, but the backend does not yet report acknowledgement, stale-revision or unknown-write outcomes to the workspace. Refresh and review saved work before repeating a write.",
+            theme,
+        ))
+}
+
+fn quick_add_commitment_validated(state: &mut AppState) {
+    let text = state.quick_track_edit.text.clone();
+    let validated = match validate_commitment_text(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            state.status_note = Some(error);
+            return;
+        }
+    };
+    if let Some(existing) = state
+        .commitments
+        .iter()
+        .find(|item| is_open(item.status) && item.text.eq_ignore_ascii_case(&validated))
+    {
+        state.selected_commitment_id = Some(existing.id.clone());
+        state.status_note = Some(
+            "This work is already open. The existing commitment was selected instead of creating a duplicate."
+                .into(),
+        );
+        state.quick_track_edit.replace_text("");
+        return;
+    }
+    state.quick_add_commitment();
 }
 
 fn hairline(theme: &Emc2Theme) -> El {
@@ -343,6 +391,45 @@ fn source_button(state: &AppState, theme: &Emc2Theme, kit: &Kit, item: &Commitme
         .key(format!("open-source-{}", item.source_mail_id))
 }
 
+fn save_commitment_patch(state: &mut AppState, id: &str, patch: CommitmentPatch) {
+    let now = state.now_ms();
+    let Some(current) = state.commitments.iter().find(|item| item.id == id).cloned() else {
+        state.status_note = Some("Commitment not found.".into());
+        return;
+    };
+    match apply_commitment_patch(&current, patch, now) {
+        Ok(next) => {
+            if let Some(existing) = state.commitments.iter_mut().find(|item| item.id == id) {
+                *existing = next.clone();
+            }
+            state
+                .pending_commands
+                .push(BackendCommand::SaveCommitment(next));
+            state.status_note = Some(
+                "Commitment change queued. Refresh and review saved work before repeating this write."
+                    .into(),
+            );
+        }
+        Err(error) => state.status_note = Some(error),
+    }
+}
+
+fn patch_button(
+    kit: &Kit,
+    key: String,
+    label: &'static str,
+    id: String,
+    patch: CommitmentPatch,
+    variant: ButtonVariant,
+) -> El {
+    Button::new(label)
+        .variant(variant)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut AppState| save_commitment_patch(s, &id, patch.clone()))
+        .build(kit)
+        .key(key)
+}
+
 fn commitment_context(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let Some(item) = state
         .selected_commitment_id
@@ -394,6 +481,30 @@ fn commitment_context(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .child(neutral_badge(due_label(item), theme)),
         )
         .child(source_button(state, theme, kit, item))
+        .child(hairline(theme))
+        .child(heading("Edit work", theme))
+        .child(
+            row().key("commitment-status-editor").gap(6.0).center_y()
+                .child(patch_button(kit, format!("status-needs-reply-{}", item.id), "Needs reply", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), status: Some(CommitmentStatus::NeedsReply), ..Default::default() }, if item.status == CommitmentStatus::NeedsReply { ButtonVariant::Contrast } else { ButtonVariant::Outline }))
+                .child(patch_button(kit, format!("status-needs-work-{}", item.id), "Needs work", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), status: Some(CommitmentStatus::NeedsWork), ..Default::default() }, if item.status == CommitmentStatus::NeedsWork { ButtonVariant::Contrast } else { ButtonVariant::Outline }))
+                .child(patch_button(kit, format!("status-waiting-{}", item.id), "Waiting", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), status: Some(CommitmentStatus::Waiting), ..Default::default() }, if item.status == CommitmentStatus::Waiting { ButtonVariant::Contrast } else { ButtonVariant::Outline })),
+        )
+        .child(
+            row().key("commitment-deadline-editor").gap(6.0).center_y()
+                .child(patch_button(kit, format!("due-today-{}", item.id), "Due today", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), due_date: Some(Some(day_string(state.now_ms()))), ..Default::default() }, ButtonVariant::Outline))
+                .child(patch_button(kit, format!("clear-deadline-{}", item.id), "Clear deadline", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), due_date: Some(None), ..Default::default() }, ButtonVariant::Ghost)),
+        )
+        .child(
+            row().key("commitment-project-editor").gap(6.0).center_y()
+                .children(state.selected_project_id.clone().map(|project_id| {
+                    patch_button(kit, format!("assign-project-{}", item.id), "Assign selected project", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), project_id: Some(Some(project_id)), ..Default::default() }, ButtonVariant::Outline)
+                }))
+                .child(patch_button(kit, format!("clear-project-{}", item.id), "Remove project", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), project_id: Some(None), ..Default::default() }, ButtonVariant::Ghost)),
+        )
+        .child(faint(
+            "Edits use the revision captured when this pane was drawn. Stale writes are rejected locally; acknowledgement is still a backend integration gap.",
+            theme,
+        ))
         .child(hairline(theme))
         .child(heading("History", theme))
         .child(history)
@@ -466,7 +577,7 @@ fn today_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .label("Quick track commitment")
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.quick_track_edit)
-                .on_submit(|s: &mut AppState, _| s.quick_add_commitment())
+                .on_submit(|s: &mut AppState, _| quick_add_commitment_validated(s))
                 .build(kit)
                 .key("quick-track-input")
                 .grow(1.0)
@@ -476,7 +587,7 @@ fn today_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             Button::new("Track")
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| s.quick_add_commitment())
+                .on_press(|s: &mut AppState| quick_add_commitment_validated(s))
                 .build(kit)
                 .key("quick-track-button"),
         );
@@ -507,6 +618,7 @@ fn today_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     }
     let mut list = scroll("today-list-scroll")
         .child(title("Today", theme))
+        .child(mutation_lifecycle_notice(theme))
         .child(commitment_section(state, theme, kit, "Overdue", &overdue))
         .child(commitment_section(
             state,
@@ -777,6 +889,7 @@ fn projects_view(state: &AppState, theme: &Emc2Theme) -> El {
     }
     let main = scroll("projects-main-scroll")
         .child(title("Projects", theme))
+        .child(mutation_lifecycle_notice(theme))
         .child(project_detail(state, theme))
         .child(list);
     let context = col()
@@ -869,11 +982,16 @@ fn work_session_status(status: WorkSessionStatus) -> &'static str {
 fn calendar_day_cell(state: &AppState, theme: &Emc2Theme, year: i32, month: u32, day: u32) -> El {
     let date = format!("{year:04}-{month:02}-{day:02}");
     let selected = state.selected_calendar_day == date;
-    let events = state
-        .calendar_events
-        .iter()
-        .filter(|event| event.event_days(None).contains(&date))
-        .count();
+    let events = calendar_entries(
+        &state.commitments,
+        &state.messages,
+        state.now_ms(),
+        &state.calendar_events,
+        None,
+    )
+    .iter()
+    .filter(|entry| entry.day == date)
+    .count();
     let mut dots = row().key("event-dots").h(5.0).gap(2.0).center();
     for index in 0..events.min(3) {
         dots = dots.child(
@@ -1008,7 +1126,194 @@ fn month_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .child(grid)
 }
 
-fn agenda_row(state: &AppState, theme: &Emc2Theme, event: &CalendarEvent) -> El {
+fn agenda_commitment_row(state: &AppState, theme: &Emc2Theme, item: &Commitment, kind: &str) -> El {
+    let id = item.id.clone();
+    col()
+        .key(format!("agenda-commitment-{kind}-{}", item.id))
+        .w_full()
+        .padding(10.0)
+        .gap(5.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .hover(theme.hover)
+        .focusable(true)
+        .role("button")
+        .label(format!("Select commitment {}", item.text))
+        .on_press(move |s: &mut AppState| s.selected_commitment_id = Some(id.clone()))
+        .child(
+            row()
+                .center_y()
+                .justify_between()
+                .child(
+                    heading(state.display_text(&item.text, None), theme)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(status_chip(item.status, theme))
+                        .child(accent_badge(kind, theme)),
+                ),
+        )
+        .child(muted(item.reason.clone(), theme))
+}
+
+fn agenda_mail_row(state: &AppState, theme: &Emc2Theme, mail: &emc2_core::Mail, kind: &str) -> El {
+    let id = mail.id.clone();
+    col()
+        .key(format!("agenda-mail-{kind}-{}", mail.id))
+        .w_full()
+        .padding(10.0)
+        .gap(5.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .hover(theme.hover)
+        .focusable(true)
+        .role("button")
+        .label(format!("Open snoozed email {}", mail.subject))
+        .on_press(move |s: &mut AppState| {
+            s.route = NavRoute::Mail(MailView::Snoozed);
+            s.open_mail(&id);
+        })
+        .child(
+            row()
+                .center_y()
+                .justify_between()
+                .child(
+                    heading(state.display_text(&mail.subject, Some(mail)), theme)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(warning_badge(kind, theme)),
+        )
+        .child(muted(
+            format!(
+                "{} · returns {}",
+                state.display_text(&mail.address, Some(mail)),
+                mail.snoozed_until.map(time_label).unwrap_or_default()
+            ),
+            theme,
+        ))
+}
+
+fn transition_session_state(
+    state: &mut AppState,
+    event_id: &str,
+    status: WorkSessionStatus,
+    revision: u32,
+) {
+    let now = state.now_ms();
+    let Some(current) = state
+        .calendar_events
+        .iter()
+        .find(|event| event.id == event_id)
+        .cloned()
+    else {
+        state.status_note = Some("Work session not found.".into());
+        return;
+    };
+    match transition_work_session(&current, status, revision, now) {
+        Ok(next) => {
+            if let Some(existing) = state
+                .calendar_events
+                .iter_mut()
+                .find(|event| event.id == event_id)
+            {
+                *existing = next.clone();
+            }
+            state
+                .pending_commands
+                .push(BackendCommand::SaveCalendarEvent(next));
+            state.status_note = Some(
+                "Work session updated. Refresh and review saved work before repeating this write."
+                    .into(),
+            );
+        }
+        Err(error) => state.status_note = Some(error),
+    }
+}
+
+fn work_session_controls(theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) -> El {
+    let key = format!("work-session-controls-{}", event.id);
+    let Some(session) = &event.work_session else {
+        return el().key(key).h(0.0).a11y_hidden();
+    };
+    let finish_id = event.id.clone();
+    let remove_id = event.id.clone();
+    let revision = event.revision;
+    let planned = session.status == WorkSessionStatus::Planned;
+    row()
+        .key(key)
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Finish session")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!planned)
+                .on_press(move |s: &mut AppState| {
+                    transition_session_state(s, &finish_id, WorkSessionStatus::Finished, revision)
+                })
+                .build(kit)
+                .key(format!("finish-session-{}", event.id)),
+        )
+        .child(
+            Button::new("Remove session")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(session.status == WorkSessionStatus::Removed)
+                .on_press(move |s: &mut AppState| {
+                    transition_session_state(s, &remove_id, WorkSessionStatus::Removed, revision)
+                })
+                .build(kit)
+                .key(format!("remove-session-{}", event.id)),
+        )
+        .child(faint(
+            "Local only; it does not write to a connected calendar.",
+            theme,
+        ))
+}
+
+fn response_label(response: CalendarResponse) -> &'static str {
+    match response {
+        CalendarResponse::Accepted => "Accepted",
+        CalendarResponse::Tentative => "Maybe",
+        CalendarResponse::Declined => "Declined",
+        CalendarResponse::NeedsAction => "RSVP needed",
+    }
+}
+
+fn rsvp_controls(theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) -> El {
+    let key = format!("rsvp-controls-{}", event.id);
+    if event.my_response != Some(CalendarResponse::NeedsAction) {
+        return el().key(key).h(0.0).a11y_hidden();
+    }
+    let mut controls = row().key(key).w_full().gap(6.0).center_y();
+    for (label, response) in [
+        ("Accept", "accepted"),
+        ("Maybe", "tentative"),
+        ("Decline", "declined"),
+    ] {
+        controls = controls.child(
+            Button::new(label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(true)
+                .help("RSVP requires fingerprint-bound draft preparation in the backend")
+                .build(kit)
+                .key(format!("rsvp-{response}-{}", event.id)),
+        );
+    }
+    controls.child(faint(
+        "RSVP is disabled until invitation fingerprint, request id, reconciliation and unknown-outcome review commands exist.",
+        theme,
+    ))
+}
+
+fn agenda_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) -> El {
     let mut badges = row().key("event-badges").gap(6.0).center_y();
     if let Some(session) = &event.work_session {
         badges = badges
@@ -1020,6 +1325,16 @@ fn agenda_row(state: &AppState, theme: &Emc2Theme, event: &CalendarEvent) -> El 
             .child(neutral_badge(work_session_status(session.status), theme));
     } else {
         badges = badges.child(accent_badge("Calendar event", theme));
+    }
+    if event.source == CalendarEventSource::Google {
+        badges = badges.child(neutral_badge("Google read-only", theme));
+    }
+    if let Some(response) = event.my_response {
+        badges = badges.child(if response == CalendarResponse::NeedsAction {
+            warning_badge(response_label(response), theme)
+        } else {
+            neutral_badge(response_label(response), theme)
+        });
     }
     col()
         .key(format!("agenda-event-{}", event.id))
@@ -1062,19 +1377,71 @@ fn agenda_row(state: &AppState, theme: &Emc2Theme, event: &CalendarEvent) -> El 
                 )
                 .child(muted(state.display_text(location, None), theme))
         }))
+        .children((!event.attendees.is_empty()).then(|| {
+            muted(
+                format!(
+                    "{} attendee{}",
+                    event.attendees.len(),
+                    if event.attendees.len() == 1 { "" } else { "s" }
+                ),
+                theme,
+            )
+        }))
+        .children(
+            event
+                .meet_link
+                .as_ref()
+                .map(|link| muted(format!("Meeting link: {link}"), theme)),
+        )
+        .children(
+            event
+                .description
+                .as_ref()
+                .map(|notes| muted(state.display_text(notes, None), theme)),
+        )
+        .child(rsvp_controls(theme, kit, event))
+        .child(work_session_controls(theme, kit, event))
 }
 
 fn make_local_session(state: &AppState) -> Option<CalendarEvent> {
     let day = NaiveDate::parse_from_str(&state.selected_calendar_day, "%Y-%m-%d").ok()?;
-    let start = Utc.from_utc_datetime(&day.and_hms_opt(9, 0, 0)?);
-    let end = start + chrono::Duration::hours(1);
-    let commitment_id = state.selected_commitment_id.clone().or_else(|| {
-        state
-            .commitments
-            .iter()
-            .find(|item| is_open(item.status))
-            .map(|item| item.id.clone())
-    })?;
+    let commitment = state
+        .selected_commitment_id
+        .as_deref()
+        .and_then(|id| state.commitments.iter().find(|item| item.id == id))
+        .filter(|item| is_open(item.status))?;
+    let mut chosen = None;
+    for hour in 8..18 {
+        let Some(naive) = day.and_hms_opt(hour, 0, 0) else {
+            continue;
+        };
+        let start = Utc.from_utc_datetime(&naive);
+        let end = start + chrono::Duration::hours(1);
+        let start_ms = start.timestamp_millis();
+        let end_ms = end.timestamp_millis();
+        let overlaps = state.calendar_events.iter().any(|event| {
+            event
+                .work_session
+                .as_ref()
+                .is_some_and(|session| session.status != WorkSessionStatus::Removed)
+                && match (event_time(&event.start), event_time(&event.end)) {
+                    (Some(existing_start), Some(existing_end)) => {
+                        start_ms < existing_end.timestamp_millis()
+                            && end_ms > existing_start.timestamp_millis()
+                    }
+                    _ => false,
+                }
+        });
+        if !overlaps {
+            chosen = Some((start, end));
+            break;
+        }
+    }
+    let (start, end) = chosen?;
+    let title = format!(
+        "Work session · {}",
+        commitment.text.chars().take(80).collect::<String>()
+    );
     Some(CalendarEvent {
         id: format!(
             "local-session-{}-{}",
@@ -1082,16 +1449,18 @@ fn make_local_session(state: &AppState) -> Option<CalendarEvent> {
             state.calendar_events.len()
         ),
         source: CalendarEventSource::Local,
-        title: "Local work session".into(),
+        title,
         start: start.to_rfc3339(),
         end: end.to_rfc3339(),
         all_day: false,
         account_id: None,
         location: None,
-        description: Some("Created locally in Emc²".into()),
+        description: Some(
+            "Created locally in Emc². This session is not written to a connected calendar.".into(),
+        ),
         meet_link: None,
         attendees: Vec::new(),
-        source_mail_id: None,
+        source_mail_id: Some(commitment.source_mail_id.clone()).filter(|id| !id.trim().is_empty()),
         remote_id: None,
         calendar_id: Some("local".into()),
         calendar_name: Some("Local".into()),
@@ -1105,24 +1474,34 @@ fn make_local_session(state: &AppState) -> Option<CalendarEvent> {
         revision: 1,
         updated_at: state.now_ms(),
         work_session: Some(WorkSession {
-            commitment_id,
+            commitment_id: commitment.id.clone(),
             busy: true,
             status: WorkSessionStatus::Planned,
-            creation_input: "New local session".into(),
+            creation_input: format!(
+                "{} {}–{} local busy",
+                day,
+                start.format("%H:%M"),
+                end.format("%H:%M")
+            ),
         }),
     })
 }
 
 fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let selected = state.selected_calendar_day.clone();
-    let mut events: Vec<&CalendarEvent> = state
-        .calendar_events
+    let entries = calendar_entries(
+        &state.commitments,
+        &state.messages,
+        state.now_ms(),
+        &state.calendar_events,
+        None,
+    );
+    let day_entries: Vec<_> = entries
         .iter()
-        .filter(|event| event.event_days(None).contains(&selected))
+        .filter(|entry| entry.day == selected)
         .collect();
-    events.sort_by(|left, right| left.start.cmp(&right.start));
     let mut agenda = col().key("calendar-agenda-list").w_full().gap(8.0);
-    if events.is_empty() {
+    if day_entries.is_empty() {
         agenda = agenda.child(
             col()
                 .key("calendar-empty-day")
@@ -1130,12 +1509,25 @@ fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .padding(16.0)
                 .center()
                 .gap(4.0)
-                .child(heading("No events or work sessions", theme))
-                .child(muted("This day has no local calendar items.", theme)),
+                .child(heading(
+                    "No deadlines, mail, events or work sessions",
+                    theme,
+                ))
+                .child(muted(
+                    "This day has no projected local calendar work.",
+                    theme,
+                )),
         );
     } else {
-        for event in events {
-            agenda = agenda.child(agenda_row(state, theme, event));
+        for entry in day_entries {
+            let kind = entry.kind.label();
+            agenda = agenda.child(match entry.item {
+                CalendarEntryItem::Commitment(item) => {
+                    agenda_commitment_row(state, theme, item, kind)
+                }
+                CalendarEntryItem::Mail(mail) => agenda_mail_row(state, theme, mail, kind),
+                CalendarEntryItem::Event(event) => agenda_row(state, theme, kit, event),
+            });
         }
     }
     let can_create = make_local_session(state).is_some();
@@ -1154,20 +1546,23 @@ fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .padding(18.0)
                 .gap(12.0)
                 .child(title(format!("Agenda · {selected}"), theme))
+                .child(mutation_lifecycle_notice(theme))
                 .child(
                     row()
                         .key("calendar-actions")
                         .gap(8.0)
+                        .center_y()
                         .child(
                             Button::new("New local session")
                                 .variant(ButtonVariant::Submit)
                                 .icon(&icons::PLUS)
                                 .disabled(!can_create)
+                                .help("Uses the selected open commitment and the first free hour between 08:00 and 18:00")
                                 .on_press(|s: &mut AppState| {
                                     if let Some(event) = make_local_session(s) {
                                         s.calendar_events.push(event.clone());
-                                        s.pending_commands
-                                            .push(BackendCommand::SaveCalendarEvent(event));
+                                        s.pending_commands.push(BackendCommand::SaveCalendarEvent(event));
+                                        s.status_note = Some("Work session queued locally. Refresh and review it before repeating the write.".into());
                                     }
                                 })
                                 .build(kit)
@@ -1175,6 +1570,10 @@ fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                         )
                         .child(neutral_badge("Local only", theme)),
                 )
+                .child(muted(
+                    "Deadlines, follow-ups, undated open work, snoozed mail and events are projected into local days. Select a commitment in Today before creating a work session.",
+                    theme,
+                ))
                 .child(agenda),
         );
     page("workspace-calendar").child(
@@ -1253,6 +1652,67 @@ fn proposal_row(
                 ),
         );
     }
+    let account_exists = state
+        .accounts
+        .iter()
+        .any(|account| account.id == proposal.account_id);
+    let mut source_exists = proposal
+        .source_mail_id
+        .as_ref()
+        .is_none_or(|id| state.messages.iter().any(|mail| mail.id == *id));
+    if proposal.source_mail_id.is_none() {
+        source_exists = true;
+    }
+    let assessment = assess_agent_proposal_approval(
+        proposal,
+        &proposal.digest,
+        AgentApprovalContext {
+            grant: None,
+            account_exists,
+            source_exists,
+            current_source_fingerprint: None,
+            mcp_enabled: state.mcp.enabled,
+            agent_provider_key_exists: false,
+        },
+    );
+    let mut review_notes = col().key("approval-assessment").w_full().gap(3.0);
+    if assessment.blockers.is_empty() {
+        review_notes = review_notes.child(faint(
+            format!(
+                "Exact digest and scoped {:?} permission are ready for review.",
+                assessment.required_tool
+            ),
+            theme,
+        ));
+    } else {
+        for blocker in &assessment.blockers {
+            review_notes = review_notes.child(
+                row()
+                    .key(format!("blocker-{blocker:?}"))
+                    .gap(6.0)
+                    .center_y()
+                    .child(danger_badge("Review required", theme))
+                    .child(faint(blocker.copy(), theme).grow(1.0).min_w(0.0)),
+            );
+        }
+    }
+    if proposal.source_changed == Some(true) {
+        review_notes = review_notes.child(faint(
+            "Source evidence changed after this proposal was prepared.",
+            theme,
+        ));
+    }
+    let receipt = proposal.receipt.as_ref().map(|receipt| {
+        col()
+            .key("receipt")
+            .w_full()
+            .gap(1.0)
+            .child(faint("Execution receipt", theme))
+            .child(muted(
+                format!("{} · {}", time_label(receipt.at), receipt.message),
+                theme,
+            ))
+    });
     let approve_id = proposal.id.clone();
     let reject_id = proposal.id.clone();
     col()
@@ -1292,6 +1752,8 @@ fn proposal_row(
                         .wrap(),
                 ),
         )
+        .child(review_notes)
+        .children(receipt)
         .child(
             row()
                 .key("proposal-actions")
@@ -1300,7 +1762,7 @@ fn proposal_row(
                 .child(
                     Button::new("Approve")
                         .variant(ButtonVariant::Submit)
-                        .disabled(!pending)
+                        .disabled(!pending || !assessment.can_approve())
                         .on_press(move |s: &mut AppState| s.approve_proposal(&approve_id))
                         .build(kit)
                         .key(format!("approve-proposal-{}", proposal.id)),
@@ -1326,7 +1788,7 @@ fn agent_review_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .child(row().key("agent-review-heading").center_y().gap(8.0).child(title("Agent review", theme)).child(neutral_badge(format!("{pending} pending"), theme)))
         .child(col().key("agent-review-guidance").w_full().padding(12.0).gap(5.0).radius(RADIUS_PANE).fill(theme.raised).border(1.0, theme.line)
             .child(heading("About review and permissions", theme))
-            .child(muted("Agent mail changes require review of the exact proposal before they run. Local creation permissions and MCP stay off by default; read and archive tools can still change mailbox state when MCP is enabled.", theme)));
+            .child(muted("Agent mail changes require review of the exact digest, scoped account/tool grant, source fingerprint and receipt before they run. Approval is disabled until grant state is available to this shell. Local creation permissions and MCP stay off by default; read and archive tools can still change mailbox state when MCP is enabled.", theme)));
     if state.proposals.is_empty() {
         list = list.child(
             col()
@@ -1510,11 +1972,23 @@ fn contacts_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .child(row().gap(8.0).center_y()
                 .child(TextInput::new(&state.contacts_search_edit).placeholder("Find contacts…").label("Find contacts").leading_icon(&icons::SEARCH).width(Some(240.0))
                     .on_edit(|s: &mut AppState| &mut s.contacts_search_edit).build(kit).key("contacts-search"))
-                .child(Button::new("Import CSV / vCard").variant(ButtonVariant::Outline).icon(&icons::UPLOAD).build(kit).key("contacts-import-toggle"))))
+                .child(Button::new("Import CSV / vCard").variant(ButtonVariant::Outline).icon(&icons::UPLOAD).disabled(true).help("Disabled until import state and atomic backend execution exist").build(kit).key("contacts-import-toggle"))))
         .child(filters)
+        .child(mutation_lifecycle_notice(theme))
         .child(col().key("contacts-import-preview").w_full().padding(10.0).gap(3.0).radius(RADIUS_CONTROL).fill(theme.raised)
             .child(heading("Import preview", theme))
-            .child(muted("CSV and vCard imports are previewed before writing. New, existing and skipped addresses are counted before confirmation.", theme)));
+            .child(muted(
+                format!(
+                    "CSV and vCard imports require a {} byte file, an exact contacts-revision preview and one atomic transaction ({} contacts per account maximum). The core parser and apply planner are implemented, but this shell has no dedicated import buffer/file-picker state and the backend has no atomic contact-import command, so file selection and apply stay disabled instead of being emulated with independent writes.",
+                    MAX_CONTACT_FILE_BYTES,
+                    MAX_SAVED_CONTACTS_PER_ACCOUNT
+                ),
+                theme,
+            ))
+            .child(row().key("contacts-import-actions").gap(8.0).center_y()
+                .child(Button::new("Choose contact file").variant(ButtonVariant::Outline).control_size(ControlSize::Small).disabled(true).build(kit).key("contacts-import-file-disabled"))
+                .child(Button::new("Apply import").variant(ButtonVariant::Submit).control_size(ControlSize::Small).disabled(true).build(kit).key("contacts-import-apply-disabled"))
+                .child(faint("Blocked on state/backend integration", theme))));
     let mut saved = col().key("saved-contacts-section").w_full().gap(7.0).child(
         row()
             .center_y()
@@ -1651,6 +2125,11 @@ mod tests {
         assert!(rt.find("today-context-selected").is_some());
         assert!(rt.find("local-evidence-caveat").is_some());
         assert!(rt.find("open-source-work-001").is_some());
+        assert!(rt.find("commitment-status-editor").is_some());
+        assert!(rt.find("status-needs-work-com-overdue").is_some());
+        assert!(rt.find("commitment-deadline-editor").is_some());
+        assert!(rt.find("due-today-com-overdue").is_some());
+        assert!(rt.find("commitment-project-editor").is_some());
     }
 
     #[test]
@@ -1694,6 +2173,9 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("agenda-event-cal-5").is_some());
+        assert!(rt.find("work-session-controls-cal-5").is_some());
+        assert!(rt.find("finish-session-cal-5").is_some());
+        assert!(rt.find("remove-session-cal-5").is_some());
     }
 
     #[test]
@@ -1708,6 +2190,8 @@ mod tests {
                 "approve-proposal-prop-1",
                 "reject-proposal-prop-1",
                 "digest",
+                "approval-assessment",
+                "blocker-PermissionMissing",
             ],
         );
     }
@@ -1722,6 +2206,8 @@ mod tests {
                 "contacts-search",
                 "contacts-import-toggle",
                 "contacts-import-preview",
+                "contacts-import-file-disabled",
+                "contacts-import-apply-disabled",
                 "saved-contacts-section",
                 "recent-recipients-section",
                 "compose-contact-ct-1",

@@ -1,6 +1,6 @@
 use regex::Regex;
 
-use crate::types::MailAttachment;
+use crate::types::{Mail, MailAttachment};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -67,6 +67,215 @@ pub fn embedded_attachment<'a>(
         return None;
     }
     Some(attachment)
+}
+
+/// Collect the text the formatted-mail renderer will actually lay out. The
+/// original formatter uses this readable-text test, together with supported
+/// images, to decide whether HTML can replace the plain-text fallback.
+pub fn content_parts(nodes: &[MailContentNode]) -> Vec<String> {
+    let mut parts = Vec::new();
+    fn visit(node: &MailContentNode, parts: &mut Vec<String>) {
+        match node {
+            MailContentNode::Text(text) => parts.push(text.clone()),
+            MailContentNode::Element { tag, children, .. } => {
+                for child in children {
+                    visit(child, parts);
+                }
+                if matches!(
+                    tag.as_str(),
+                    "p" | "div"
+                        | "tr"
+                        | "table"
+                        | "ul"
+                        | "ol"
+                        | "blockquote"
+                        | "pre"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                ) {
+                    parts.push("\n".to_string());
+                }
+            }
+        }
+    }
+    for node in nodes {
+        visit(node, &mut parts);
+    }
+    parts
+}
+
+fn normalized_spaces(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether the sanitized tree has at least one image the reader can present:
+/// an explicit HTTP(S) source or an unambiguous embedded CID image.
+pub fn has_supported_image(nodes: &[MailContentNode], attachments: &[MailAttachment]) -> bool {
+    fn visit(node: &MailContentNode, attachments: &[MailAttachment], found: &mut bool) {
+        if *found {
+            return;
+        }
+        if let MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } = node
+        {
+            if tag == "img"
+                && let Some(source) = attributes.get("src")
+            {
+                let source = source.trim();
+                if source.starts_with("https://")
+                    || source.starts_with("http://")
+                    || embedded_attachment(source, attachments).is_some()
+                {
+                    *found = true;
+                    return;
+                }
+            }
+            for child in children {
+                visit(child, attachments, found);
+            }
+        }
+    }
+    let mut found = false;
+    for node in nodes {
+        visit(node, attachments, &mut found);
+    }
+    found
+}
+
+/// Formatted content is meaningful when it has readable text or a supported
+/// image. Otherwise the reader uses the same plain-text fallback as the
+/// Electron implementation instead of presenting a blank or separator-only
+/// formatted surface.
+pub fn is_formatted_content(nodes: &[MailContentNode], attachments: &[MailAttachment]) -> bool {
+    let text = normalized_spaces(&content_parts(nodes).concat());
+    !text.is_empty() || has_supported_image(nodes, attachments)
+}
+
+pub fn renders_formatted(html: &str, attachments: &[MailAttachment]) -> bool {
+    parse_mail_content(html, false).is_some_and(|nodes| is_formatted_content(&nodes, attachments))
+}
+
+fn reference_keys(mail: &Mail) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(value) = &mail.message_id
+        && !value.is_empty()
+    {
+        keys.push(value.clone());
+    }
+    if let Some(value) = &mail.in_reply_to
+        && !value.is_empty()
+    {
+        keys.push(value.clone());
+    }
+    if let Some(values) = &mail.references {
+        for value in values {
+            if !value.is_empty() {
+                keys.push(value.clone());
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Return local conversation members using the same provider-independent
+/// identity rule as the original service: thread ids and Message-ID
+/// references are distinct token spaces, membership is breadth-first, and
+/// messages never cross account boundaries.
+pub fn conversation_members<'a>(source: &Mail, candidates: &'a [Mail]) -> Vec<&'a Mail> {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    let candidates: Vec<&Mail> = candidates
+        .iter()
+        .filter(|mail| mail.account_id == source.account_id)
+        .collect();
+    let mut threads: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut references: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, mail) in candidates.iter().enumerate() {
+        if let Some(thread) = &mail.thread_id
+            && !thread.is_empty()
+        {
+            threads.entry(thread.clone()).or_default().push(index);
+        }
+        for key in reference_keys(mail) {
+            references.entry(key).or_default().push(index);
+        }
+    }
+
+    let mut selected = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    if let Some(index) = candidates.iter().position(|mail| mail.id == source.id) {
+        selected.insert(index);
+        queue.push_back(index);
+    }
+    while let Some(index) = queue.pop_front() {
+        let mail = candidates[index];
+        if let Some(thread) = &mail.thread_id
+            && !thread.is_empty()
+            && let Some(matches) = threads.remove(thread)
+        {
+            for related in matches {
+                if selected.insert(related) {
+                    queue.push_back(related);
+                }
+            }
+        }
+        for key in reference_keys(mail) {
+            if let Some(matches) = references.remove(&key) {
+                for related in matches {
+                    if selected.insert(related) {
+                        queue.push_back(related);
+                    }
+                }
+            }
+        }
+    }
+    let mut output: Vec<&Mail> = selected
+        .into_iter()
+        .map(|index| candidates[index])
+        .collect();
+    output.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
+    output
+}
+/// Explain local thread evidence gaps without inventing completeness. These
+/// are the same missing-reference facts exposed by the original conversation
+/// endpoint; provider expansion and sent-coverage caveats remain integration
+/// responsibilities outside the reader surface.
+pub fn conversation_gaps(members: &[&Mail]) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let observed: BTreeSet<&str> = members
+        .iter()
+        .filter_map(|mail| mail.message_id.as_deref())
+        .filter(|value| !value.is_empty())
+        .collect();
+    let mut missing = BTreeSet::new();
+    for mail in members {
+        if let Some(value) = &mail.in_reply_to
+            && !value.is_empty()
+            && !observed.contains(value.as_str())
+        {
+            missing.insert(value.clone());
+        }
+        if let Some(values) = &mail.references {
+            for value in values {
+                if !value.is_empty() && !observed.contains(value.as_str()) {
+                    missing.insert(value.clone());
+                }
+            }
+        }
+    }
+    missing
+        .into_iter()
+        .map(|value| format!("Referenced message unavailable: {value}"))
+        .collect()
 }
 
 pub fn bounded_mail_html(value: Option<&str>) -> Option<&str> {
@@ -727,6 +936,14 @@ fn decode_entity(entity: &str) -> Option<String> {
             "there4" => "∴",
             "perp" => "⊥",
             "dot" => "․",
+            "zwnj" => "\u{200c}",
+            "zwj" => "\u{200d}",
+            "lrm" => "\u{200e}",
+            "rlm" => "\u{200f}",
+            "shy" => "\u{ad}",
+            "ensp" => " ",
+            "emsp" => " ",
+            "thinsp" => " ",
             _ => return None,
         }
         .to_string(),
@@ -1306,6 +1523,349 @@ fn camel_case(property: &str) -> String {
     output
 }
 
+/// Internal sanitized-tree attribute carrying stylesheet declarations which
+/// won their cascade for one element. It is produced after sanitization and is
+/// never copied from sender input.
+pub const CASCADE_ATTRIBUTE: &str = "x-emc2-cascade";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyledMailContent {
+    pub nodes: Vec<MailContentNode>,
+    pub root_style: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct SenderRule {
+    selector: String,
+    declarations: BTreeMap<String, String>,
+    order: usize,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
+}
+
+fn stylesheet_source(html: &str) -> Option<String> {
+    bounded_mail_html(Some(html))?;
+    let lower = html.to_ascii_lowercase();
+    let mut source = String::new();
+    let mut at = 0usize;
+    while let Some(open) = lower[at..].find("<style").map(|pos| at + pos) {
+        let Some(tag_end) = lower[open..].find('>').map(|pos| open + pos) else {
+            break;
+        };
+        let Some(close) = lower[tag_end + 1..]
+            .find("</style")
+            .map(|pos| tag_end + 1 + pos)
+        else {
+            break;
+        };
+        source.push_str(&html[tag_end + 1..close]);
+        source.push('\n');
+        at = close + 8;
+        if source.len() > 32_000 {
+            return None;
+        }
+    }
+    static COMMENTS: OnceLock<Regex> = OnceLock::new();
+    let comments = COMMENTS.get_or_init(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
+    Some(comments.replace_all(&source, "").into_owned())
+}
+
+fn stylesheet_declarations(raw: &str) -> BTreeMap<String, String> {
+    mail_style(raw)
+        .into_iter()
+        .filter(|(name, value)| {
+            if matches!(name.as_str(), "height" | "maxHeight") {
+                return false;
+            }
+            if matches!(name.as_str(), "fontSize" | "lineHeight") {
+                if value.ends_with("px") {
+                    return value
+                        .trim_end_matches("px")
+                        .parse::<f32>()
+                        .is_ok_and(|v| v >= 6.0);
+                }
+                return value.parse::<f32>().is_ok_and(|v| v >= 1.0);
+            }
+            true
+        })
+        .collect()
+}
+
+fn valid_selector(raw: &str) -> bool {
+    static VALID: OnceLock<Regex> = OnceLock::new();
+    let valid = VALID.get_or_init(|| {
+        Regex::new(r"^(?:(?:html|body)(?:\s*>\s*|\s+))?((?:[a-zA-Z][\w-]*|\*)?(?:[.#][a-zA-Z_][\w-]*)*)(?:\s+((?:[a-zA-Z][\w-]*|\*)?(?:[.#][a-zA-Z_][\w-]*)*))*$").unwrap()
+    });
+    if raw.len() > 500 || !valid.is_match(raw.trim()) {
+        return false;
+    }
+    raw.split_whitespace().all(|part| {
+        let element = part.split(['.', '#']).next().unwrap_or("");
+        element.is_empty() || element == "*" || allowed_tag(&element.to_ascii_lowercase())
+    })
+}
+
+fn collect_sender_rules(
+    input: &str,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
+    rules: &mut Vec<SenderRule>,
+) {
+    let mut at = 0usize;
+    while at < input.len() && rules.len() < 128 {
+        let Some(open) = input[at..].find('{').map(|pos| at + pos) else {
+            break;
+        };
+        let mut close = open + 1;
+        let mut depth = 1usize;
+        while close < input.len() && depth > 0 {
+            match input.as_bytes()[close] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            close += 1;
+        }
+        if depth > 0 {
+            break;
+        }
+        let head = input[at..open].trim();
+        let body = &input[open + 1..close - 1];
+        at = close;
+        if head.to_ascii_lowercase().starts_with("@media") {
+            static WIDTH: OnceLock<Regex> = OnceLock::new();
+            let width =
+                WIDTH.get_or_init(|| Regex::new(r"\((min|max)-width:\s*(\d{1,4})px\)").unwrap());
+            let mut min = min_width;
+            let mut max = max_width;
+            for capture in width.captures_iter(&head.to_ascii_lowercase()) {
+                let value = capture[2].parse::<f32>().ok();
+                if &capture[1] == "min" {
+                    min = value.or(min)
+                } else {
+                    max = value.or(max)
+                }
+            }
+            collect_sender_rules(body, min, max, rules);
+            continue;
+        }
+        if head.starts_with('@') || body.contains(['{', '}']) {
+            continue;
+        }
+        let declarations = stylesheet_declarations(body);
+        if declarations.is_empty() {
+            continue;
+        }
+        for raw in head.split(',') {
+            let selector = raw.trim();
+            if valid_selector(selector) {
+                let order = rules.len();
+                rules.push(SenderRule {
+                    selector: selector.into(),
+                    declarations: declarations.clone(),
+                    order,
+                    min_width,
+                    max_width,
+                });
+            }
+        }
+    }
+}
+
+fn compound_parts(raw: &str) -> (Option<String>, Vec<String>, Vec<String>) {
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    let token = TOKEN.get_or_init(|| Regex::new(r"^[a-zA-Z_][\w-]*$").unwrap());
+    let mut tag = None;
+    let mut classes = Vec::new();
+    let mut ids = Vec::new();
+    let mut rest = raw;
+    if let Some(first) = raw
+        .split(['.', '#'])
+        .next()
+        .filter(|part| !part.is_empty() && *part != "*")
+    {
+        let lower = first.to_ascii_lowercase();
+        if !allowed_tag(&lower) {
+            return (Some("__never__".into()), classes, ids);
+        }
+        tag = Some(lower);
+        rest = &raw[first.len()..];
+    } else if let Some(stripped) = raw.strip_prefix('*') {
+        rest = stripped;
+    }
+    for capture in Regex::new(r"([.#])([\w-]+)").unwrap().captures_iter(rest) {
+        if !token.is_match(&capture[2]) {
+            continue;
+        }
+        if &capture[1] == "." {
+            classes.push(capture[2].to_string())
+        } else {
+            ids.push(capture[2].to_string())
+        }
+    }
+    (tag, classes, ids)
+}
+
+fn compound_matches(raw: &str, tag: &str, attributes: &BTreeMap<String, String>) -> bool {
+    let (wanted_tag, classes, ids) = compound_parts(raw);
+    if wanted_tag.as_deref().is_some_and(|wanted| wanted != tag) {
+        return false;
+    }
+    let own_classes: Vec<&str> = attributes
+        .get("class")
+        .map(|value| value.split_whitespace().collect())
+        .unwrap_or_default();
+    classes
+        .iter()
+        .all(|class| own_classes.contains(&class.as_str()))
+        && ids.iter().all(|id| attributes.get("id") == Some(id))
+}
+
+fn selector_matches(
+    selector: &str,
+    tag: &str,
+    attributes: &BTreeMap<String, String>,
+    ancestors: &[(String, BTreeMap<String, String>)],
+) -> bool {
+    let selector = selector.trim().replace('>', " ");
+    let mut parts: Vec<&str> = selector.split_whitespace().collect();
+    if parts
+        .first()
+        .is_some_and(|part| part.starts_with("html") || part.starts_with("body"))
+    {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    if parts
+        .iter()
+        .skip(1)
+        .any(|part| part.starts_with("html") || part.starts_with("body"))
+    {
+        return false;
+    }
+    if !compound_matches(parts[parts.len() - 1], tag, attributes) {
+        return false;
+    }
+    if parts.len() == 1 {
+        return true;
+    }
+    // The Rust reader does not expose live DOM sibling/structural queries. For
+    // the bounded tag/class/id subset it does support, require every ancestor
+    // compound to occur in document order. This keeps descendant and direct
+    // child rules useful without pretending sibling selectors can match.
+    let mut index = 0usize;
+    for wanted in &parts[..parts.len() - 1] {
+        let mut found = false;
+        while index < ancestors.len() {
+            let (ancestor_tag, ancestor_attributes) = &ancestors[index];
+            index += 1;
+            if compound_matches(wanted, ancestor_tag, ancestor_attributes) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn specificity(selector: &str) -> (usize, usize, usize) {
+    (
+        selector.matches('#').count(),
+        selector.matches('.').count(),
+        selector
+            .split_whitespace()
+            .filter(|part| {
+                part.chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic())
+            })
+            .count(),
+    )
+}
+
+type DeclarationWinners = BTreeMap<String, ((usize, usize, usize), usize, String)>;
+
+fn camel_to_kebab(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase())
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+fn apply_sender_rules(
+    nodes: &mut [MailContentNode],
+    rules: &[SenderRule],
+    width: f32,
+    ancestors: &mut Vec<(String, BTreeMap<String, String>)>,
+) {
+    for node in nodes {
+        let MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } = node
+        else {
+            continue;
+        };
+        let mut winners: DeclarationWinners = BTreeMap::new();
+        for rule in rules {
+            if rule.min_width.is_some_and(|min| width < min)
+                || rule.max_width.is_some_and(|max| width > max)
+                || !selector_matches(&rule.selector, tag, attributes, ancestors)
+            {
+                continue;
+            }
+            let specificity = specificity(&rule.selector);
+            for (name, value) in &rule.declarations {
+                if winners
+                    .get(name)
+                    .is_none_or(|(old, order, _)| (specificity, rule.order) >= (*old, *order))
+                {
+                    winners.insert(name.clone(), (specificity, rule.order, value.clone()));
+                }
+            }
+        }
+        if !winners.is_empty() {
+            let css = winners
+                .into_iter()
+                .map(|(name, (_, _, value))| format!("{}:{value}", camel_to_kebab(&name)))
+                .collect::<Vec<_>>()
+                .join(";");
+            attributes.insert(CASCADE_ATTRIBUTE.into(), css);
+        }
+        ancestors.push((tag.clone(), attributes.clone()));
+        apply_sender_rules(children, rules, width, ancestors);
+        ancestors.pop();
+    }
+}
+
+/// Parse formatted mail and apply the bounded sanitized sender stylesheet to
+/// the sanitized tree. Width media queries are evaluated against the reader
+/// measure rather than the window; unsupported selector forms are dropped.
+pub fn parse_styled_mail_content(html: &str, width: f32) -> Option<StyledMailContent> {
+    let source = stylesheet_source(html).unwrap_or_default();
+    let mut rules = Vec::new();
+    collect_sender_rules(&source, None, None, &mut rules);
+    let mut nodes = parse_mail_content(html, !rules.is_empty())?;
+    let mut ancestors = Vec::new();
+    apply_sender_rules(&mut nodes, &rules, width, &mut ancestors);
+    Some(StyledMailContent {
+        nodes,
+        root_style: BTreeMap::new(),
+    })
+}
+
 /// CSS values use a small grammar so escapes, fetching functions and custom
 /// properties never pass. Keys use the renderer's camelCase style names.
 pub fn mail_style(value: &str) -> BTreeMap<String, String> {
@@ -1397,11 +1957,16 @@ pub fn mail_style(value: &str) -> BTreeMap<String, String> {
             "width" | "min-width" | "max-width" | "height" | "max-height"
         ) {
             output = length(&input, 1200.0, name.contains("width"));
-            if output
-                .as_deref()
-                .and_then(|value| value.trim_end_matches("px").parse::<f64>().ok())
-                == Some(0.0)
-            {
+            if output.as_deref().is_some_and(|value| {
+                value == "0"
+                    || value.starts_with("0px")
+                    || value.starts_with("0%")
+                    || value.starts_with("0em")
+                    || value.starts_with("0rem")
+                    || value.starts_with("0ex")
+                    || value.starts_with("0ch")
+                    || value.starts_with("0pt")
+            }) {
                 output = None;
             }
         }
@@ -1633,5 +2198,162 @@ mod tests {
         );
         assert!(!style.contains_key("backgroundColor"));
         assert!(!style.contains_key("position"));
+    }
+
+    #[test]
+    fn formatted_content_detection_distinguishes_text_images_and_empty_markup() {
+        assert!(renders_formatted("<p>Hello</p>", &[]));
+        assert!(!renders_formatted("<div><br><hr></div>", &[]));
+        assert!(renders_formatted(
+            r#"<img src="https://images.example.com/x.png">"#,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn entities_include_joiner_controls_and_dimensions_drop_zero_percent() {
+        let parsed = parse_mail_content("<p>a&zwnj;b&zwj;c&shy;</p>", false).unwrap();
+        let MailContentNode::Element { children, .. } = &parsed[0] else {
+            panic!("element")
+        };
+        assert!(
+            matches!(&children[0], MailContentNode::Text(text) if text == "a\u{200c}b\u{200d}c\u{ad}")
+        );
+        let style = mail_style("width:0%;height:0px;max-width:10%");
+        assert!(!style.contains_key("width"));
+        assert!(!style.contains_key("height"));
+        assert_eq!(style.get("maxWidth").map(String::as_str), Some("10%"));
+    }
+
+    #[test]
+    fn mail_link_rejects_active_malformed_and_credential_urls() {
+        for value in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///etc/passwd",
+            "//example.com/x",
+            "mailto:a@example.com",
+            "https://user@example.com/x",
+            "https://example.com/%zz",
+            "https://example.com/a b",
+        ] {
+            assert_eq!(mail_link(value), None, "{value}");
+        }
+        assert_eq!(
+            mail_link("HTTPS://EXAMPLE.COM/x").as_deref(),
+            Some("https://example.com/x")
+        );
+    }
+
+    #[test]
+    fn conversation_members_use_thread_and_references_without_crossing_accounts() {
+        let mut base = Mail::new(
+            "base",
+            "a",
+            "base",
+            "Sender",
+            "s@example.com",
+            "me@example.com",
+            "Subject",
+            "",
+            "",
+            2_000,
+        );
+        base.thread_id = Some("thread".into());
+        base.message_id = Some("base@example.com".into());
+        let mut older = Mail::new(
+            "older",
+            "a",
+            "older",
+            "Sender",
+            "s@example.com",
+            "me@example.com",
+            "Subject",
+            "",
+            "",
+            1_000,
+        );
+        older.thread_id = Some("thread".into());
+        older.message_id = Some("older@example.com".into());
+        let mut foreign = Mail::new(
+            "foreign",
+            "b",
+            "foreign",
+            "Sender",
+            "s@example.com",
+            "me@example.com",
+            "Subject",
+            "",
+            "",
+            500,
+        );
+        foreign.thread_id = Some("thread".into());
+        let unrelated = Mail::new(
+            "unrelated",
+            "a",
+            "unrelated",
+            "Sender",
+            "s@example.com",
+            "me@example.com",
+            "Subject",
+            "",
+            "",
+            100,
+        );
+        let messages = vec![base.clone(), older, foreign, unrelated];
+        let members = conversation_members(&base, &messages);
+        assert_eq!(
+            members
+                .iter()
+                .map(|mail| mail.id.as_str())
+                .collect::<Vec<_>>(),
+            ["older", "base"]
+        );
+        assert!(conversation_gaps(&members).is_empty());
+    }
+
+    #[test]
+    fn conversation_gaps_report_missing_references() {
+        let mut base = Mail::new(
+            "base",
+            "a",
+            "base",
+            "Sender",
+            "s@example.com",
+            "me@example.com",
+            "Subject",
+            "",
+            "",
+            2_000,
+        );
+        base.message_id = Some("base@example.com".into());
+        base.references = Some(vec!["missing@example.com".into()]);
+        let members = conversation_members(&base, std::slice::from_ref(&base));
+        assert_eq!(
+            conversation_gaps(&members),
+            ["Referenced message unavailable: missing@example.com"]
+        );
+    }
+
+    #[test]
+    fn stylesheet_cascade_adds_safe_declarations_and_media_widths() {
+        let html = r#"<style>.note{color:#ff0000;font-size:2px;height:1px}@media screen and (max-width:600px){.note{font-size:12px}}</style><div class="note" style="color:#0000ff">Hi</div>"#;
+        let styled = parse_styled_mail_content(html, 560.0).unwrap();
+        let MailContentNode::Element { attributes, .. } = &styled.nodes[0] else {
+            panic!("element")
+        };
+        let cascade = attributes.get(CASCADE_ATTRIBUTE).expect("cascade");
+        assert!(cascade.contains("color:#ff0000"), "{cascade}");
+        assert!(cascade.contains("font-size:12px"), "{cascade}");
+        assert!(!cascade.contains("height"), "{cascade}");
+        let styled_wide = parse_styled_mail_content(html, 700.0).unwrap();
+        let MailContentNode::Element { attributes, .. } = &styled_wide.nodes[0] else {
+            panic!("element")
+        };
+        assert!(
+            !attributes
+                .get(CASCADE_ATTRIBUTE)
+                .is_some_and(|css| css.contains("font-size:12px"))
+        );
     }
 }

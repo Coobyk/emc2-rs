@@ -100,7 +100,8 @@ async fn sync_classifies_and_preserves_local_flags() {
     store.save_mail(&existing).unwrap();
 
     let transport = Arc::new(MockTransport::with_inbox(vec![mail("a", "1:1")]));
-    let service = MailService::new(store.clone(), transport.clone());
+    let store = Arc::new(store);
+    let service = MailService::new_shared(store.clone(), transport.clone());
     let synced = service.sync_account_with_limit("a", 10).await.unwrap();
     assert_eq!(synced.len(), 1);
     let saved = store.get_mail(&existing.id).unwrap().unwrap();
@@ -119,7 +120,8 @@ async fn archive_uses_provider_and_local_only_states_do_not() {
     let item = mail("a", "1:2");
     store.save_mail(&item).unwrap();
     let transport = Arc::new(MockTransport::new());
-    let service = MailService::new(store.clone(), transport.clone());
+    let store = Arc::new(store);
+    let service = MailService::new_shared(store.clone(), transport.clone());
 
     let archived = service.archive_mail(&item.id).await.unwrap();
     assert!(archived.archived);
@@ -166,7 +168,8 @@ async fn sent_copy_warning_is_success_and_never_retried() {
         message_id: Some("synthetic-message".into()),
         sent_copy_warning: Some("Sent copy failed".into()),
     }));
-    let service = MailService::new(store.clone(), transport.clone());
+    let store = Arc::new(store);
+    let service = MailService::new_shared(store.clone(), transport.clone());
     let state = service.send_outbox_item(&status.id).await.unwrap();
     assert_eq!(state, OutboxState::Sent);
     let entry = store.get_outbox(&status.id).unwrap().unwrap();
@@ -196,7 +199,8 @@ async fn uncertain_transport_outcome_becomes_unknown_not_failed() {
     transport.push_send_result(Err(emc2_mail::MailError::transport(
         "connection dropped after DATA",
     )));
-    let service = MailService::new(store.clone(), transport);
+    let store = Arc::new(store);
+    let service = MailService::new_shared(store.clone(), transport);
     assert_eq!(
         service.send_outbox_item(&status.id).await.unwrap(),
         OutboxState::Unknown

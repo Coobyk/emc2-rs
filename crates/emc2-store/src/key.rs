@@ -5,12 +5,19 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use emc2_core::sha256_hex;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::crypto::{DataKey, generate_key};
 use crate::error::StoreError;
 
 pub const DATABASE_FILE: &str = "mail.sqlite";
 pub const LOCAL_KEY_FILE: &str = "key";
+pub const PROTECTED_KEY_FILE: &str = "key.protected";
+pub const LINUX_LOCAL_KEY_FILE: &str = "key.local";
+pub const CURRENT_KEY_FILE: &str = "key.current.json";
+pub const CURRENT_KEY_NAME: &str = "Emc²";
+pub const MAX_KEY_PAYLOAD: usize = 16 * 1024;
 const KEYRING_SERVICE: &str = "dev.emc2.mail-store";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +25,31 @@ pub enum KeySource {
     Explicit,
     Keyring,
     LocalFile,
+    Protected,
+    LinuxLocalFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopPlatform {
+    Linux,
+    MacOS,
+    Windows,
+    Other,
+}
+
+pub trait SafeStorageAdapter {
+    fn encryption_available(&self) -> bool;
+    fn encrypt_string(&self, plaintext: &str) -> Result<Vec<u8>, StoreError>;
+    fn decrypt_string(&self, ciphertext: &[u8]) -> Result<String, StoreError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentKeyRecord {
+    pub version: u8,
+    pub name: String,
+    pub source_protected_key_sha256: String,
+    pub wrapped_key: String,
 }
 
 fn database_path(data_dir: &Path) -> PathBuf {
@@ -26,6 +58,18 @@ fn database_path(data_dir: &Path) -> PathBuf {
 
 fn local_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(LOCAL_KEY_FILE)
+}
+
+fn protected_key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PROTECTED_KEY_FILE)
+}
+
+fn linux_local_key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(LINUX_LOCAL_KEY_FILE)
+}
+
+fn current_key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(CURRENT_KEY_FILE)
 }
 
 fn keyring_account(data_dir: &Path) -> String {
@@ -108,6 +152,217 @@ fn create_local_key(path: &Path) -> Result<DataKey, StoreError> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_local_key(path),
         Err(error) => Err(StoreError::io(path.to_path_buf())(error)),
     }
+}
+
+pub fn canonical_base64_bytes(value: &str) -> Result<Vec<u8>, StoreError> {
+    if value.is_empty() || value.len() > MAX_KEY_PAYLOAD {
+        return Err(StoreError::InvalidKey);
+    }
+    let bytes = BASE64.decode(value).map_err(|_| StoreError::InvalidKey)?;
+    if bytes.is_empty() || BASE64.encode(&bytes) != value {
+        return Err(StoreError::InvalidKey);
+    }
+    Ok(bytes)
+}
+
+pub fn canonical_data_key(value: &str) -> Result<DataKey, StoreError> {
+    let bytes = canonical_base64_bytes(value)?;
+    let bytes: [u8; 32] = bytes.try_into().map_err(|_| StoreError::InvalidKey)?;
+    Ok(DataKey::from_bytes(bytes))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub fn protected_key_digest(data_dir: &Path) -> Result<String, StoreError> {
+    let bytes = fs::read(protected_key_path(data_dir))
+        .map_err(StoreError::io(protected_key_path(data_dir)))?;
+    Ok(sha256_hex(&bytes))
+}
+
+pub fn parse_current_key_record(value: &str) -> Result<CurrentKeyRecord, StoreError> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(value).map_err(|_| StoreError::InvalidKey)?;
+    let object = parsed.as_object().ok_or(StoreError::InvalidKey)?;
+    let mut fields = object.keys().map(String::as_str).collect::<Vec<_>>();
+    fields.sort_unstable();
+    if fields != ["name", "sourceProtectedKeySha256", "version", "wrappedKey"] {
+        return Err(StoreError::InvalidKey);
+    }
+    let version = object["version"].as_u64().ok_or(StoreError::InvalidKey)?;
+    let name = object["name"].as_str().ok_or(StoreError::InvalidKey)?;
+    let digest = object["sourceProtectedKeySha256"]
+        .as_str()
+        .ok_or(StoreError::InvalidKey)?;
+    let wrapped = object["wrappedKey"]
+        .as_str()
+        .ok_or(StoreError::InvalidKey)?;
+    if version != 1 || name != CURRENT_KEY_NAME || !valid_digest(digest) {
+        return Err(StoreError::InvalidKey);
+    }
+    canonical_base64_bytes(wrapped)?;
+    Ok(CurrentKeyRecord {
+        version: 1,
+        name: name.into(),
+        source_protected_key_sha256: digest.into(),
+        wrapped_key: wrapped.into(),
+    })
+}
+
+pub fn read_current_key_record(data_dir: &Path) -> Result<Option<CurrentKeyRecord>, StoreError> {
+    let path = current_key_path(data_dir);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StoreError::io(path)(error)),
+    };
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_KEY_PAYLOAD as u64 {
+        return Err(StoreError::InvalidKey);
+    }
+    let bytes = fs::read(&path).map_err(StoreError::io(path.clone()))?;
+    if bytes.is_empty() || bytes.len() > MAX_KEY_PAYLOAD {
+        return Err(StoreError::InvalidKey);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| StoreError::InvalidKey)?;
+    let record = parse_current_key_record(&text)?;
+    if record.source_protected_key_sha256 != protected_key_digest(data_dir)? {
+        return Err(StoreError::InvalidKey);
+    }
+    Ok(Some(record))
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8], fail_if_exists: bool) -> Result<(), StoreError> {
+    let temporary = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        Uuid::new_v4().simple()
+    ));
+    let write_result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(StoreError::io(temporary.clone()))?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(StoreError::io(temporary.clone()))?;
+        drop(file);
+        if fail_if_exists && path.exists() {
+            return Err(StoreError::conflict(
+                "The protected-key identity record already exists.",
+            ));
+        }
+        fs::rename(&temporary, path).map_err(StoreError::io(path.to_path_buf()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+pub fn commit_current_key_record(
+    data_dir: &Path,
+    record: &CurrentKeyRecord,
+) -> Result<(), StoreError> {
+    let text = serde_json::to_string(record)?;
+    if text.len() > MAX_KEY_PAYLOAD || parse_current_key_record(&text)? != *record {
+        return Err(StoreError::InvalidKey);
+    }
+    if protected_key_digest(data_dir)? != record.source_protected_key_sha256 {
+        return Err(StoreError::InvalidKey);
+    }
+    let path = current_key_path(data_dir);
+    write_private_atomic(&path, text.as_bytes(), true)?;
+    let saved = fs::read_to_string(&path).map_err(StoreError::io(path.clone()))?;
+    if saved != text || read_current_key_record(data_dir)?.as_ref() != Some(record) {
+        return Err(StoreError::InvalidKey);
+    }
+    Ok(())
+}
+
+fn create_linux_local_key(path: &Path) -> Result<DataKey, StoreError> {
+    let key = generate_key();
+    write_private_atomic(path, key.to_base64().as_bytes(), false)?;
+    Ok(key)
+}
+
+fn read_linux_local_key(path: &Path) -> Result<DataKey, StoreError> {
+    let text = fs::read_to_string(path).map_err(StoreError::io(path.to_path_buf()))?;
+    let key = canonical_data_key(text.trim())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(StoreError::io(path.to_path_buf()))?;
+    }
+    Ok(key)
+}
+
+pub fn resolve_desktop_data_key(
+    data_dir: &Path,
+    platform: DesktopPlatform,
+    storage: &dyn SafeStorageAdapter,
+) -> Result<(DataKey, KeySource), StoreError> {
+    fs::create_dir_all(data_dir).map_err(StoreError::io(data_dir.to_path_buf()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
+            .map_err(StoreError::io(data_dir.to_path_buf()))?;
+    }
+
+    let database_exists = database_path(data_dir).exists();
+    let protected_path = protected_key_path(data_dir);
+    let protected_exists = protected_path.exists();
+    let local_path = linux_local_key_path(data_dir);
+    let local_exists = local_path.exists();
+
+    if local_exists && !protected_exists {
+        return Ok((
+            read_linux_local_key(&local_path)?,
+            KeySource::LinuxLocalFallback,
+        ));
+    }
+
+    if !storage.encryption_available() {
+        if protected_exists || database_exists || platform != DesktopPlatform::Linux {
+            return Err(StoreError::MissingKey);
+        }
+        return Ok((
+            create_linux_local_key(&local_path)?,
+            KeySource::LinuxLocalFallback,
+        ));
+    }
+
+    if protected_exists {
+        let current = read_current_key_record(data_dir)?;
+        let wrapped = if let Some(record) = current {
+            canonical_base64_bytes(&record.wrapped_key)?
+        } else {
+            fs::read(&protected_path).map_err(StoreError::io(protected_path.clone()))?
+        };
+        let plaintext = storage.decrypt_string(&wrapped)?;
+        return Ok((canonical_data_key(&plaintext)?, KeySource::Protected));
+    }
+
+    if database_exists {
+        return Err(StoreError::MissingKey);
+    }
+
+    let key = generate_key();
+    let wrapped = storage.encrypt_string(&key.to_base64())?;
+    write_private_atomic(&protected_path, &wrapped, false)?;
+    Ok((key, KeySource::Protected))
 }
 
 /// Resolve the data key for an isolated mail profile.

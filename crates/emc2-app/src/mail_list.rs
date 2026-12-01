@@ -1,26 +1,110 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 
-use chrono::{Datelike, TimeZone, Utc};
-use emc2_core::{INBOX_TABS, InboxTab, Mail, inbox_tab, reply_preview};
+use chrono::{Datelike, Local, TimeZone};
+use emc2_core::{
+    INBOX_TABS, InboxTab, Mail, MailDirection, MailHandled, MailHandledBy, MailMailbox, inbox_tab,
+    reply_preview,
+};
 use rune::{
-    Color, El, GrowthSpec, ScrollSpec, Span, TextStyle, col, el, hairline, icon, rich, row, text,
+    Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, TextStyle, Tx, col, el, hairline, icon,
+    rich, row, text,
 };
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
 
 use crate::icons;
-use crate::state::{AppState, MailSort, MailView, NavRoute, ReadFilter};
-use crate::theme::{CATEGORY_RAIL_HEIGHT, Emc2Theme, RADIUS_CONTROL, RADIUS_PANE};
+use crate::state::{
+    AppState, BackendCommand, MailSort, MailView, NavRoute, ReadFilter, RelevanceFilter,
+};
+use crate::theme::{CATEGORY_RAIL_HEIGHT, Emc2Theme, MailRowLayout, RADIUS_CONTROL, RADIUS_PANE};
 
 const ROW_INSET: f32 = 16.0;
+const SELECT_ALL_LIMIT: usize = 200;
+const KEY_SEPARATOR: char = '\u{1f}';
 
-pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_side: bool) -> El {
+#[derive(Default)]
+struct ListInteractionState {
+    anchor: Option<String>,
+    trash_confirmation: Vec<String>,
+    snooze_confirmation: Vec<String>,
+}
+
+thread_local! {
+    static LIST_INTERACTION: RefCell<ListInteractionState> =
+        RefCell::new(ListInteractionState::default());
+}
+
+fn interaction_read<T>(f: impl FnOnce(&ListInteractionState) -> T) -> T {
+    LIST_INTERACTION.with(|state| f(&state.borrow()))
+}
+
+fn interaction_update(f: impl FnOnce(&mut ListInteractionState)) {
+    LIST_INTERACTION.with(|state| f(&mut state.borrow_mut()));
+}
+
+fn encode_key_part(value: &str) -> String {
+    value.replace('%', "%25").replace(KEY_SEPARATOR, "%1F")
+}
+
+fn decode_key_part(value: &str) -> String {
+    value
+        .replace("%1F", &KEY_SEPARATOR.to_string())
+        .replace("%25", "%")
+}
+
+/// Collision-proof row identity used by the list. AppState still uses bare ids in its
+/// reader/backend contract; selection, anchors and exact list mutations use this composite key.
+fn mail_key(mail: &Mail) -> String {
+    format!(
+        "{}{}{}",
+        encode_key_part(&mail.account_id),
+        KEY_SEPARATOR,
+        encode_key_part(&mail.id)
+    )
+}
+
+fn split_mail_key(key: &str) -> (Option<String>, String) {
+    if let Some((account, id)) = key.split_once(KEY_SEPARATOR) {
+        (Some(decode_key_part(account)), decode_key_part(id))
+    } else {
+        (None, decode_key_part(key))
+    }
+}
+
+fn key_matches(mail: &Mail, key: &str) -> bool {
+    match split_mail_key(key) {
+        (Some(account), id) => mail.account_id == account && mail.id == id,
+        (None, id) => mail.id == id,
+    }
+}
+
+fn mutate_mail_exact(state: &mut AppState, key: &str, mutate: impl FnOnce(&mut Mail)) -> bool {
+    let (account, id) = split_mail_key(key);
+    if account.is_none() && state.messages.iter().filter(|mail| mail.id == id).count() != 1 {
+        return false;
+    }
+    let Some(index) = state
+        .messages
+        .iter()
+        .position(|mail| key_matches(mail, key))
+    else {
+        return false;
+    };
+    mutate(&mut state.messages[index]);
+    state
+        .pending_commands
+        .push(BackendCommand::SaveMail(state.messages[index].clone()));
+    true
+}
+
+fn canonical_visible_messages(state: &AppState) -> (Vec<&Mail>, bool) {
     let (visible, typo_fallback) = state.visible_messages();
     let searching = !state.search_edit.text.trim().is_empty();
     let view = match state.route {
         NavRoute::Mail(view) => view,
         _ => MailView::Inbox,
     };
-    let visible: Vec<&Mail> = visible
+    let visible = visible
         .into_iter()
         .filter(|mail| {
             view != MailView::Inbox
@@ -28,13 +112,361 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
                 || inbox_tab(*mail, &state.rules) == state.inbox_tab
         })
         .collect();
+    (visible, typo_fallback)
+}
+
+fn canonical_keys(state: &AppState) -> Vec<String> {
+    canonical_visible_messages(state)
+        .0
+        .iter()
+        .map(|mail| mail_key(mail))
+        .collect()
+}
+
+fn row_element_key(key: &str) -> String {
+    let encoded: String = key.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("mail-row-{encoded}")
+}
+
+fn selected_in_scope(state: &AppState) -> Vec<String> {
+    canonical_keys(state)
+        .into_iter()
+        .filter(|key| {
+            state.selected_mail_ids.contains(key)
+                || (split_mail_key(key).0.is_some()
+                    && state.selected_mail_ids.contains(&split_mail_key(key).1)
+                    && state
+                        .messages
+                        .iter()
+                        .filter(|mail| mail.id == split_mail_key(key).1)
+                        .count()
+                        == 1)
+        })
+        .collect()
+}
+
+fn set_selected(state: &mut AppState, key: &str, selected: bool) {
+    if selected {
+        state.selected_mail_ids.insert(key.to_string());
+    } else {
+        state.selected_mail_ids.remove(key);
+        state.selected_mail_ids.remove(&split_mail_key(key).1);
+    }
+}
+
+fn clear_list_selection(state: &mut AppState) {
+    state.selected_mail_ids.clear();
+    interaction_update(|interaction| {
+        interaction.anchor = None;
+        interaction.trash_confirmation.clear();
+        interaction.snooze_confirmation.clear();
+    });
+}
+
+fn selection_range(keys: &[String], anchor: Option<&str>, target: &str) -> Vec<String> {
+    let Some(end) = keys.iter().position(|key| key == target) else {
+        return Vec::new();
+    };
+    let start = anchor
+        .and_then(|anchor| keys.iter().position(|key| key == anchor))
+        .unwrap_or(end);
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    keys[start..=end].to_vec()
+}
+
+fn apply_range_selection(state: &mut AppState, target: &str, additive: bool) {
+    let keys = canonical_keys(state);
+    let anchor = interaction_read(|interaction| interaction.anchor.clone())
+        .or_else(|| state.cursor_mail_id.clone());
+    let range = selection_range(&keys, anchor.as_deref(), target);
+    if !additive {
+        state.selected_mail_ids.clear();
+    }
+    for key in range.iter().take(SELECT_ALL_LIMIT) {
+        set_selected(state, key, true);
+    }
+    state.cursor_mail_id = Some(target.to_string());
+}
+
+fn archive_exact(state: &mut AppState, key: &str) -> bool {
+    mutate_mail_exact(state, key, |mail| {
+        mail.archived = true;
+        mail.snoozed_until = None;
+    })
+}
+
+fn mark_handled_exact(state: &mut AppState, key: &str) -> bool {
+    let now = state.now_ms();
+    mutate_mail_exact(state, key, |mail| {
+        if mail.handled.is_none() {
+            mail.handled = Some(MailHandled {
+                at: now,
+                by: MailHandledBy::You,
+                agent_id: None,
+                agent_name: None,
+                reason: Some("Marked handled locally".into()),
+            });
+        }
+    })
+}
+
+fn set_exact_read(state: &mut AppState, key: &str, unread: bool) -> bool {
+    mutate_mail_exact(state, key, |mail| mail.unread = unread)
+}
+
+fn toggle_exact_pin(state: &mut AppState, key: &str) -> bool {
+    mutate_mail_exact(state, key, |mail| {
+        mail.pinned = Some(!mail.pinned.unwrap_or(false));
+    })
+}
+
+fn move_inbox_exact(state: &mut AppState, key: &str) -> bool {
+    mutate_mail_exact(state, key, |mail| {
+        mail.archived = false;
+        mail.handled = None;
+        mail.snoozed_until = None;
+        if let Some(mailbox) = &mut mail.mailbox {
+            mailbox.path = "INBOX".into();
+        }
+    })
+}
+
+fn trash_exact(state: &mut AppState, key: &str) -> bool {
+    mutate_mail_exact(state, key, |mail| {
+        match &mut mail.mailbox {
+            Some(mailbox) => mailbox.path = "Trash".into(),
+            None => {
+                mail.mailbox = Some(MailMailbox {
+                    path: "Trash".into(),
+                    uid_validity: String::new(),
+                    uid: 0,
+                });
+            }
+        }
+        mail.archived = true;
+    })
+}
+
+fn snooze_exact(state: &mut AppState, key: &str, until_ms: i64) -> bool {
+    let now = state.now_ms();
+    // Same contract as the original list: strictly future, no more than one year out.
+    if until_ms <= now || until_ms > now + 366 * 86_400_000 {
+        return false;
+    }
+    mutate_mail_exact(state, key, |mail| mail.snoozed_until = Some(until_ms))
+}
+
+fn local_conversation_key(mail: &Mail) -> String {
+    if let Some(thread_id) = mail.thread_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        return format!("thread:{}", thread_id.trim());
+    }
+    let mut value = mail
+        .subject
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    loop {
+        let stripped = ["re:", "fwd:", "fw:"]
+            .iter()
+            .find_map(|prefix| value.strip_prefix(prefix));
+        let Some(rest) = stripped else { break };
+        value = rest.trim_start().to_string();
+    }
+    format!("subject:{value}")
+}
+
+/// Open the exact account/message pair. The reader still receives the current bare-id
+/// contract, but read persistence and cursor state are anchored to the composite row key.
+fn open_mail_exact(state: &mut AppState, key: &str) {
+    let Some(target) = state
+        .messages
+        .iter()
+        .find(|mail| key_matches(mail, key))
+        .cloned()
+    else {
+        return;
+    };
+    let conversation_key = local_conversation_key(&target);
+    let mut conversation: Vec<&Mail> = state
+        .messages
+        .iter()
+        .filter(|mail| {
+            mail.account_id == target.account_id && local_conversation_key(mail) == conversation_key
+        })
+        .collect();
+    conversation.sort_by(|left, right| {
+        left.date
+            .cmp(&right.date)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let conversation_ids: std::collections::BTreeSet<String> =
+        conversation.iter().map(|mail| mail.id.clone()).collect();
+    let latest_id = conversation
+        .last()
+        .map(|mail| mail.id.clone())
+        .unwrap_or_else(|| target.id.clone());
+    if target.direction == Some(MailDirection::Received) && target.unread {
+        mutate_mail_exact(state, key, |mail| mail.unread = false);
+    }
+    state.open_mail_id = Some(target.id.clone());
+    state.cursor_mail_id = Some(key.to_string());
+    state
+        .expanded_thread_ids
+        .retain(|expanded| !conversation_ids.contains(expanded));
+    state.expanded_thread_ids.insert(latest_id);
+    state.request_open_remote_images();
+}
+
+fn mail_is_sent(mail: &Mail) -> bool {
+    mail.direction == Some(MailDirection::Sent)
+}
+
+fn batch_message(count: usize, verb: &str) -> String {
+    if count == 1 {
+        format!("1 message {verb}")
+    } else {
+        format!("{count} messages {verb}")
+    }
+}
+
+fn handle_list_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let keys = canonical_keys(state);
+    if ev.key == Key::Escape {
+        if !state.selected_mail_ids.is_empty() {
+            clear_list_selection(state);
+            return true;
+        }
+        if state.open_mail_id.is_some() {
+            state.close_reader();
+            return true;
+        }
+        return false;
+    }
+
+    let command = if cfg!(target_os = "macos") {
+        ev.mods.cmd
+    } else {
+        ev.mods.ctrl
+    };
+    let select_all_text = matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("a"));
+    if command && !ev.mods.alt && !ev.mods.shift && select_all_text {
+        let capped: Vec<String> = keys.iter().take(SELECT_ALL_LIMIT).cloned().collect();
+        let selected = selected_in_scope(state);
+        if !capped.is_empty() && capped.iter().all(|key| selected.contains(key)) {
+            clear_list_selection(state);
+        } else {
+            for key in &capped {
+                set_selected(state, key, true);
+            }
+            if keys.len() > SELECT_ALL_LIMIT {
+                state.status_note = Some(format!(
+                    "Selected first {SELECT_ALL_LIMIT} visible messages"
+                ));
+            }
+        }
+        return true;
+    }
+
+    let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo;
+    let x_key = matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("x"));
+    if plain && !ev.mods.shift && x_key {
+        let key = state
+            .cursor_mail_id
+            .clone()
+            .filter(|cursor| keys.iter().any(|key| key == cursor))
+            .or_else(|| keys.first().cloned());
+        if let Some(key) = key {
+            let selected = state.selected_mail_ids.contains(&key);
+            set_selected(state, &key, !selected);
+            interaction_update(|interaction| interaction.anchor = Some(key));
+        }
+        return true;
+    }
+
+    let vertical = if ev.key == Key::Up {
+        Some(true)
+    } else if ev.key == Key::Down {
+        Some(false)
+    } else {
+        None
+    };
+    if let Some(previous) = vertical.filter(|_| plain) {
+        if keys.is_empty() {
+            return true;
+        }
+        let cursor_matches = |key: &String| {
+            state.cursor_mail_id.as_deref() == Some(key.as_str())
+                || state
+                    .cursor_mail_id
+                    .as_deref()
+                    .is_some_and(|cursor| split_mail_key(key).1 == cursor)
+                || state
+                    .open_mail_id
+                    .as_deref()
+                    .is_some_and(|open| split_mail_key(key).1 == open)
+        };
+        let current = keys.iter().position(cursor_matches);
+        let next = match current {
+            Some(0) if previous => 0,
+            Some(index) if previous => index - 1,
+            Some(index) => (index + 1).min(keys.len() - 1),
+            None if previous => keys.len() - 1,
+            None => 0,
+        };
+        let key = keys[next].clone();
+        if ev.mods.shift {
+            apply_range_selection(state, &key, true);
+        } else if state.open_mail_id.is_some() {
+            open_mail_exact(state, &key);
+        } else {
+            state.cursor_mail_id = Some(key.clone());
+            interaction_update(|interaction| interaction.anchor = Some(key.clone()));
+        }
+        let element_key = row_element_key(&key);
+        tx.focus(element_key.clone(), true);
+        tx.scroll_into_view_in("mail-list-scroll", element_key);
+        return true;
+    }
+
+    if ev.key == Key::Enter && plain && !ev.mods.shift {
+        if let Some(key) = keys
+            .iter()
+            .find(|key| {
+                state.cursor_mail_id.as_deref() == Some(key.as_str())
+                    || state.cursor_mail_id.as_deref() == Some(split_mail_key(key).1.as_str())
+            })
+            .cloned()
+            .or_else(|| keys.first().cloned())
+        {
+            open_mail_exact(state, &key);
+        }
+        return true;
+    }
+
+    false
+}
+
+pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_side: bool) -> El {
+    let (visible, typo_fallback) = canonical_visible_messages(state);
+    let searching = !state.search_edit.text.trim().is_empty();
+    let view = match state.route {
+        NavRoute::Mail(view) => view,
+        _ => MailView::Inbox,
+    };
 
     let mut root = col()
         .key("mail-list")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(theme.surface);
+        .fill(theme.surface)
+        .focusable(true)
+        .on_key(|state: &mut AppState, ev: &KeyEvent, tx: &mut Tx| handle_list_key(state, ev, tx));
     root = root.child(category_rail(
         state,
         theme,
@@ -47,7 +479,142 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
     if typo_fallback {
         root = root.child(typo_banner(theme));
     }
-    root.child(mail_scroll(state, theme, kit, side_by_side, view, visible))
+    root = root.child(mail_scroll(state, theme, kit, side_by_side, view, visible));
+    let trash_confirmation = interaction_read(|interaction| interaction.trash_confirmation.clone());
+    let snooze_confirmation =
+        interaction_read(|interaction| interaction.snooze_confirmation.clone());
+    if !trash_confirmation.is_empty() {
+        root = root.child(trash_confirmation_panel(&trash_confirmation, theme, kit));
+    } else if !snooze_confirmation.is_empty() {
+        root = root.child(snooze_confirmation_panel(
+            &snooze_confirmation,
+            theme,
+            kit,
+            state.now_ms(),
+        ));
+    }
+    root
+}
+
+fn trash_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit) -> El {
+    let count = keys.len();
+    let confirm_keys = keys.to_vec();
+    el().key("mail-trash-confirmation")
+        .role("alertdialog")
+        .label(format!("Move {count} messages to Trash?"))
+        .absolute(ROW_INSET, CATEGORY_RAIL_HEIGHT + 8.0)
+        .padding(10.0)
+        .fill(theme.raised)
+        .border(1.0, theme.line)
+        .radius(RADIUS_CONTROL)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(if count == 1 {
+                        "Move this message to Trash?".to_string()
+                    } else {
+                        format!("Move {count} messages to Trash?")
+                    })
+                    .font(TextStyle::new(12.5, 550.0))
+                    .color(theme.text),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|_: &mut AppState| {
+                            interaction_update(|interaction| interaction.trash_confirmation.clear())
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Trash")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |state: &mut AppState| {
+                            let mut changed = 0;
+                            for key in &confirm_keys {
+                                changed += usize::from(trash_exact(state, key));
+                            }
+                            clear_list_selection(state);
+                            interaction_update(|interaction| {
+                                interaction.trash_confirmation.clear()
+                            });
+                            state.status_note = Some(batch_message(changed, "moved to Trash"));
+                        })
+                        .build(kit),
+                ),
+        )
+}
+
+fn snooze_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit, now: i64) -> El {
+    let count = keys.len();
+    let presets = [
+        ("Later today", now + 3 * 60 * 60 * 1000),
+        ("Tomorrow morning", now + 24 * 60 * 60 * 1000),
+        ("Next week", now + 7 * 24 * 60 * 60 * 1000),
+    ];
+    let mut choices = row().gap(6.0).center_y();
+    for (label, timestamp) in presets {
+        let apply_keys = keys.to_vec();
+        choices = choices.child(
+            Button::new(label)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |state: &mut AppState| {
+                    let mut changed = 0;
+                    let mut rejected = 0;
+                    for key in &apply_keys {
+                        if snooze_exact(state, key, timestamp) {
+                            changed += 1;
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                    clear_list_selection(state);
+                    interaction_update(|interaction| interaction.snooze_confirmation.clear());
+                    state.status_note = Some(if rejected == 0 {
+                        batch_message(changed, "snoozed")
+                    } else {
+                        format!(
+                            "{} snoozed; {rejected} rejected by date validation",
+                            changed
+                        )
+                    });
+                })
+                .build(kit),
+        );
+    }
+    choices = choices.child(
+        Button::new("Cancel")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(|_: &mut AppState| {
+                interaction_update(|interaction| interaction.snooze_confirmation.clear())
+            })
+            .build(kit),
+    );
+
+    el().key("mail-snooze-confirmation")
+        .role("dialog")
+        .label(format!("Snooze {count} messages"))
+        .absolute(ROW_INSET, CATEGORY_RAIL_HEIGHT + 8.0)
+        .padding(10.0)
+        .fill(theme.raised)
+        .border(1.0, theme.line)
+        .radius(RADIUS_CONTROL)
+        .child(
+            col()
+                .gap(8.0)
+                .child(
+                    text(format!("Snooze {count} selected until"))
+                        .font(TextStyle::new(12.5, 550.0))
+                        .color(theme.text),
+                )
+                .child(choices),
+        )
 }
 
 fn category_rail(
@@ -59,7 +626,7 @@ fn category_rail(
     visible_count: usize,
     compact_tabs: bool,
 ) -> El {
-    let selection_count = state.selected_mail_ids.len();
+    let selection_count = selected_in_scope(state).len();
     let mut rail = row()
         .key("category-rail")
         .w_full()
@@ -83,32 +650,56 @@ fn category_rail(
 }
 
 fn select_all_checkbox(state: &AppState, kit: &Kit) -> El {
-    let ids: Vec<String> = state
-        .visible_messages()
-        .0
-        .into_iter()
-        .take(200)
-        .map(|mail| mail.id.clone())
-        .collect();
-    let selected = !ids.is_empty() && ids.iter().all(|id| state.selected_mail_ids.contains(id));
-    let some_selected = ids.iter().any(|id| state.selected_mail_ids.contains(id));
+    let ids = canonical_keys(state);
+    let capped: Vec<String> = ids.iter().take(SELECT_ALL_LIMIT).cloned().collect();
+    let selected_keys = selected_in_scope(state);
+    let selected = !capped.is_empty()
+        && capped
+            .iter()
+            .all(|id| selected_keys.contains(id) || state.selected_mail_ids.contains(id));
+    let some_selected = capped
+        .iter()
+        .any(|id| selected_keys.contains(id) || state.selected_mail_ids.contains(id));
     Checkbox::new(selected)
         .label("Select all visible messages")
         .hide_label()
         .indeterminate(some_selected && !selected)
-        .on_toggle(|state: &mut AppState| state.toggle_select_all())
+        .on_toggle(move |state: &mut AppState| {
+            if selected {
+                for id in &capped {
+                    set_selected(state, id, false);
+                }
+            } else {
+                for id in &capped {
+                    set_selected(state, id, true);
+                }
+                if ids.len() > SELECT_ALL_LIMIT {
+                    state.status_note = Some(format!(
+                        "Selected first {SELECT_ALL_LIMIT} visible messages"
+                    ));
+                }
+            }
+        })
         .build(kit)
         .key("select-all-checkbox")
 }
 
 fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
-    let selected: Vec<&Mail> = state
-        .messages
+    let keys = selected_in_scope(state);
+    let selected: Vec<&Mail> = keys
         .iter()
-        .filter(|mail| state.selected_mail_ids.contains(&mail.id))
+        .filter_map(|key| state.messages.iter().find(|mail| key_matches(mail, key)))
         .collect();
-    let count = state.selected_mail_ids.len();
+    let count = keys.len();
+    let view = match state.route {
+        NavRoute::Mail(view) => view,
+        _ => MailView::Inbox,
+    };
+    let any_sent = view == MailView::Sent || selected.iter().any(|mail| mail_is_sent(mail));
     let any_unarchived = selected.iter().any(|mail| !mail.archived);
+    let any_archived_or_handled = selected
+        .iter()
+        .any(|mail| mail.archived || mail.handled.is_some() || mail.snoozed_until.is_some());
     let any_unhandled = selected.iter().any(|mail| mail.handled.is_none());
     let any_unread = selected.iter().any(|mail| mail.unread);
     let any_read = selected.iter().any(|mail| !mail.unread);
@@ -121,53 +712,133 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .center_y()
         .gap(6.0)
         .child(
-            text(format!("{count} selected"))
-                .font(TextStyle::new(13.0, 600.0))
-                .color(theme.text),
+            text(if count >= SELECT_ALL_LIMIT {
+                format!("{count} selected (first {SELECT_ALL_LIMIT})")
+            } else {
+                format!("{count} selected")
+            })
+            .font(TextStyle::new(13.0, 600.0))
+            .color(theme.text),
         );
-    if any_unarchived {
-        bar = bar.child(bulk_button(
-            kit,
-            "bulk-archive",
-            "Archive",
-            |state: &mut AppState| state.bulk_archive(),
-        ));
-    }
-    if any_unhandled {
-        bar = bar.child(bulk_button(
-            kit,
-            "bulk-handled",
-            "Handled",
-            |state: &mut AppState| state.bulk_mark_handled(),
-        ));
-    }
+
     if any_unread {
+        let keys = keys.clone();
         bar = bar.child(bulk_button(
             kit,
             "bulk-mark-read",
             "Mark read",
-            |state: &mut AppState| state.bulk_mark_read(false),
+            move |state| {
+                let mut changed = 0;
+                for key in &keys {
+                    changed += usize::from(set_exact_read(state, key, false));
+                }
+                state.status_note = Some(batch_message(changed, "marked read"));
+            },
         ));
     }
     if any_read {
+        let keys = keys.clone();
         bar = bar.child(bulk_button(
             kit,
             "bulk-mark-unread",
             "Mark unread",
-            |state: &mut AppState| state.bulk_mark_read(true),
+            move |state| {
+                let mut changed = 0;
+                for key in &keys {
+                    changed += usize::from(set_exact_read(state, key, true));
+                }
+                state.status_note = Some(batch_message(changed, "marked unread"));
+            },
         ));
     }
+    if !any_sent && any_unarchived {
+        let keys = keys.clone();
+        bar = bar.child(bulk_button(
+            kit,
+            "bulk-archive",
+            if view == MailView::Inbox {
+                "Done"
+            } else {
+                "Archive"
+            },
+            move |state| {
+                let mut changed = 0;
+                for key in &keys {
+                    changed += usize::from(archive_exact(state, key));
+                }
+                clear_list_selection(state);
+                state.status_note = Some(batch_message(changed, "archived"));
+            },
+        ));
+    }
+    if !any_sent && any_unhandled {
+        let keys = keys.clone();
+        bar = bar.child(bulk_button(kit, "bulk-handled", "Handled", move |state| {
+            let mut changed = 0;
+            for key in &keys {
+                changed += usize::from(mark_handled_exact(state, key));
+            }
+            clear_list_selection(state);
+            state.status_note = Some(batch_message(changed, "marked handled"));
+        }));
+    }
+    if !any_sent && any_archived_or_handled {
+        let keys = keys.clone();
+        bar = bar.child(bulk_button(
+            kit,
+            "bulk-move-inbox",
+            "Move to Inbox",
+            move |state| {
+                let mut changed = 0;
+                for key in &keys {
+                    changed += usize::from(move_inbox_exact(state, key));
+                }
+                clear_list_selection(state);
+                state.status_note = Some(batch_message(changed, "moved to Inbox"));
+            },
+        ));
+    }
+    if !any_sent {
+        let keys = keys.clone();
+        bar = bar.child(bulk_button(kit, "bulk-snooze", "Snooze", move |_state| {
+            interaction_update(|interaction| {
+                interaction.snooze_confirmation = keys.clone();
+                interaction.trash_confirmation.clear();
+            });
+        }));
+    }
+
+    let pin_keys = keys.clone();
     bar = bar.child(bulk_button(
         kit,
         "bulk-pin",
         if all_pinned { "Unpin" } else { "Pin" },
-        |state: &mut AppState| state.bulk_toggle_pin(),
+        move |state| {
+            let mut changed = 0;
+            for key in &pin_keys {
+                changed += usize::from(mutate_mail_exact(state, key, |mail| {
+                    mail.pinned = Some(!all_pinned);
+                }));
+            }
+            state.status_note = Some(batch_message(
+                changed,
+                if all_pinned { "unpinned" } else { "pinned" },
+            ));
+        },
     ));
+
+    let trash_keys = keys.clone();
+    bar = bar.child(bulk_button(kit, "bulk-trash", "Trash", move |_state| {
+        interaction_update(|interaction| {
+            interaction.trash_confirmation = trash_keys.clone();
+            interaction.snooze_confirmation.clear();
+        });
+    }));
     bar.child(
         Button::new("Clear selection")
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .on_press(|state: &mut AppState| state.selected_mail_ids.clear())
+            .on_press(|state: &mut AppState| clear_list_selection(state))
             .build(kit)
             .key("bulk-clear-selection"),
     )
@@ -383,7 +1054,13 @@ fn mail_scroll(
     visible: Vec<&Mail>,
 ) -> El {
     let content = if visible.is_empty() {
-        empty_state(theme, view, state)
+        if state.syncing && state.messages.is_empty() {
+            loading_skeleton(theme)
+        } else if let Some(error) = list_load_error(state) {
+            load_error_state(theme, kit, &error)
+        } else {
+            empty_state(theme, view, state, kit)
+        }
     } else {
         populated_list(state, theme, kit, side_by_side, visible)
     };
@@ -425,17 +1102,22 @@ fn populated_list(
                 last_bucket = Some(bucket);
             }
         }
-        items.push(MailListItem::Mail(mail.id.clone()));
-        keys.push(format!("mail-row-{}", mail.id));
+        let key = mail_key(mail);
+        items.push(MailListItem::Mail(key.clone()));
+        keys.push(row_element_key(&key));
     }
 
     let theme = *theme;
     let kit = kit.clone();
-    let row_height = if side_by_side || theme.density == crate::theme::Density::Comfortable {
-        theme.density.card_height()
-    } else {
-        theme.density.full_width_row_height()
-    };
+    let geometry = theme.mail_row_geometry(
+        if side_by_side {
+            MailRowLayout::Card
+        } else {
+            MailRowLayout::FullWidth
+        },
+        side_by_side,
+    );
+    let row_height = geometry.height;
     let build_items = items.clone();
     col()
         .key("mail-rows")
@@ -447,11 +1129,20 @@ fn populated_list(
             move |_: &AppState, index| Cow::Owned(keys[index].clone()),
             move |state: &AppState, index| match &build_items[index] {
                 MailListItem::Heading(bucket) => date_heading(&theme, bucket),
-                MailListItem::Mail(id) => {
-                    let Some(mail) = state.messages.iter().find(|mail| mail.id == *id) else {
-                        return el().key(format!("missing-mail-row-{id}"));
+                MailListItem::Mail(key) => {
+                    let Some(mail) = state.messages.iter().find(|mail| key_matches(mail, key))
+                    else {
+                        return el().key(format!("missing-mail-row-{}", row_element_key(key)));
                     };
-                    mail_row(state, &theme, &kit, mail, side_by_side)
+                    let position = build_items[..=index]
+                        .iter()
+                        .filter(|item| matches!(item, MailListItem::Mail(_)))
+                        .count();
+                    let count = build_items
+                        .iter()
+                        .filter(|item| matches!(item, MailListItem::Mail(_)))
+                        .count();
+                    mail_row(state, &theme, &kit, mail, side_by_side, position, count)
                 }
             },
         )
@@ -465,7 +1156,11 @@ fn date_heading(theme: &Emc2Theme, label: &'static str) -> El {
             label.to_ascii_lowercase().replace(' ', "-")
         ))
         .w_full()
-        .h(27.0)
+        .h(if theme.density == crate::theme::Density::Compact {
+            27.0
+        } else {
+            30.0
+        })
         .px(12.0)
         .gap(10.0)
         .center_y()
@@ -481,30 +1176,55 @@ fn date_heading(theme: &Emc2Theme, label: &'static str) -> El {
         .label(label)
 }
 
+fn local_day_number(timestamp_ms: i64) -> i32 {
+    Local
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .unwrap_or_else(Local::now)
+        .date_naive()
+        .num_days_from_ce()
+}
+
 fn date_bucket(date_ms: i64, now_ms: i64) -> &'static str {
-    let day = 86_400_000_i64;
-    let today = now_ms.div_euclid(day);
-    let date = date_ms.div_euclid(day);
-    match today - date {
+    match local_day_number(now_ms) - local_day_number(date_ms) {
         0 => "Today",
         1 => "Yesterday",
-        2..=6 => "This week",
+        diff if diff < 7 => "This week",
+        diff if diff < 30 => "This month",
         _ => "Earlier",
     }
 }
 
-fn mail_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail, side_by_side: bool) -> El {
-    if side_by_side || theme.density == crate::theme::Density::Comfortable {
-        card_mail_row(state, theme, kit, mail)
+fn mail_row(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    mail: &Mail,
+    side_by_side: bool,
+    position: usize,
+    count: usize,
+) -> El {
+    if side_by_side {
+        card_mail_row(state, theme, kit, mail, position, count)
     } else {
-        full_width_mail_row(state, theme, kit, mail)
+        full_width_mail_row(state, theme, kit, mail, position, count)
     }
 }
 
 fn row_surface(state: &AppState, theme: &Emc2Theme, mail: &Mail, element: El) -> El {
     let open = state.open_mail_id.as_deref() == Some(mail.id.as_str());
-    let selected = state.selected_mail_ids.contains(&mail.id);
-    let cursor = state.cursor_mail_id.as_deref() == Some(mail.id.as_str());
+    let key = mail_key(mail);
+    let (_, bare_id) = split_mail_key(&key);
+    let legacy_unique = state
+        .messages
+        .iter()
+        .filter(|candidate| candidate.id == bare_id)
+        .count()
+        == 1;
+    let selected = state.selected_mail_ids.contains(&key)
+        || (legacy_unique && state.selected_mail_ids.contains(&bare_id));
+    let cursor = state.cursor_mail_id.as_deref() == Some(key.as_str())
+        || (legacy_unique && state.cursor_mail_id.as_deref() == Some(mail.id.as_str()));
     let mut element = element.hover(theme.hover);
     if open {
         element = element.fill(theme.selected_soft);
@@ -517,20 +1237,26 @@ fn row_surface(state: &AppState, theme: &Emc2Theme, mail: &Mail, element: El) ->
     element
 }
 
-fn full_width_mail_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> El {
+fn full_width_mail_row(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    mail: &Mail,
+    position: usize,
+    count: usize,
+) -> El {
     let id = mail.id.clone();
-    let open_id = mail.id.clone();
-    let height = theme.density.full_width_row_height();
-    let compact = theme.density == crate::theme::Density::Compact;
-    let font_size = if compact { 13.0 } else { 14.0 };
+    let key = mail_key(mail);
+    let key_for_press = key.clone();
+    let key_for_double = key.clone();
+    let narrow = false;
+    let geometry = theme.mail_row_geometry(MailRowLayout::FullWidth, narrow);
+    let height = geometry.height;
+    let font_size = geometry.font_size;
     let mut content = row()
-        .key(format!("mail-row-{id}"))
+        .key(row_element_key(&key))
         .role("row")
-        .label(format!(
-            "{}: {}",
-            state.display_text(&mail.sender, Some(mail)),
-            state.display_text(&mail.subject, Some(mail))
-        ))
+        .label(accessible_row_label(state, mail, position, count))
         .w_full()
         .h(height)
         .px(ROW_INSET)
@@ -538,8 +1264,25 @@ fn full_width_mail_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Ma
         .center_y()
         .hover_group()
         .focusable(true)
-        .on_press(move |state: &mut AppState| state.open_mail(&open_id))
-        .child(sender_avatar(state, theme, mail, 24.0))
+        .on_press_tx(move |state: &mut AppState, tx: &mut Tx| {
+            if tx.mods().shift {
+                apply_range_selection(state, &key_for_press, true);
+            } else {
+                state.cursor_mail_id = Some(key_for_press.clone());
+                interaction_update(|interaction| interaction.anchor = Some(key_for_press.clone()));
+                if state.single_click_open {
+                    open_mail_exact(state, &key_for_press);
+                }
+            }
+            tx.focus(row_element_key(&key_for_press), false);
+        })
+        .on_double_press(move |state: &mut AppState| {
+            if !state.single_click_open {
+                open_mail_exact(state, &key_for_double);
+            }
+        })
+        .child(selection_checkbox(state, kit, mail))
+        .child(sender_avatar(state, theme, mail, geometry.avatar_size))
         .child(sender_column(state, theme, mail, font_size));
 
     if let Some(chip) = reason_chip(state, theme, mail, false) {
@@ -563,6 +1306,46 @@ fn full_width_mail_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Ma
         .child(full_width_trailing(state, theme, kit, mail));
 
     row_surface(state, theme, mail, content)
+}
+
+fn accessible_row_label(state: &AppState, mail: &Mail, position: usize, count: usize) -> String {
+    let mut parts = Vec::new();
+    if mail.pinned.unwrap_or(false) {
+        parts.push("Pinned".to_string());
+    }
+    if mail.relevance >= 3 {
+        parts.push("Important".to_string());
+    }
+    parts.push(if mail.unread {
+        "Unread".into()
+    } else {
+        "Read".into()
+    });
+    parts.push(format!(
+        "message from {}",
+        state.display_text(&mail.sender, Some(mail))
+    ));
+    parts.push(format!(
+        "subject {}",
+        state.display_text(&mail.subject, Some(mail))
+    ));
+    if state.account_filter.is_none()
+        && let Some(account) = state
+            .accounts
+            .iter()
+            .find(|account| account.id == mail.account_id)
+    {
+        parts.push(format!(
+            "account {}",
+            account.name.as_deref().unwrap_or(&account.email)
+        ));
+    }
+    parts.push(format_mail_date(mail.date, state.now_ms()));
+    if state.open_mail_id.as_deref() == Some(mail.id.as_str()) {
+        parts.push("current".into());
+    }
+    parts.push(format!("{position} of {count}"));
+    parts.join(", ")
 }
 
 fn sender_column(state: &AppState, theme: &Emc2Theme, mail: &Mail, font_size: f32) -> El {
@@ -607,7 +1390,7 @@ fn sender_column(state: &AppState, theme: &Emc2Theme, mail: &Mail, font_size: f3
     sender
 }
 
-fn full_width_trailing(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> El {
+fn full_width_trailing(state: &AppState, theme: &Emc2Theme, _kit: &Kit, mail: &Mail) -> El {
     row()
         .center_y()
         .gap(6.0)
@@ -618,38 +1401,137 @@ fn full_width_trailing(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Ma
                 .align(rune::Align::End),
         )
         .child(row_quick_actions(theme, mail).group_opacity(0.0, 1.0))
-        .child(selection_checkbox(state, kit, mail))
 }
 
 fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
-    let archive_id = mail.id.clone();
-    let handled_id = mail.id.clone();
-    let pin_id = mail.id.clone();
-    row()
-        .key(format!("mail-actions-{}", mail.id))
+    let key = mail_key(mail);
+    let archive_key = key.clone();
+    let snooze_key = key.clone();
+    let trash_key = key.clone();
+    let read_key = key.clone();
+    let pin_key = key.clone();
+    let reply_key = key.clone();
+    let more_key = key.clone();
+    let sent = mail_is_sent(mail);
+    let archived = mail.archived;
+    let snoozed = mail.snoozed_until.is_some();
+    let unread = mail.unread;
+
+    let mut actions = row()
+        .key(format!("mail-actions-{}", row_element_key(&key)))
         .center_y()
-        .gap(2.0)
+        .gap(2.0);
+
+    if !sent {
+        actions = actions.child(quick_icon_button(
+            theme,
+            if archived {
+                &icons::INBOX
+            } else {
+                &icons::ARCHIVE
+            },
+            format!("mail-archive-{}", row_element_key(&key)),
+            if archived { "Move to Inbox" } else { "Archive" },
+            move |state: &mut AppState| {
+                if archived {
+                    move_inbox_exact(state, &archive_key);
+                } else {
+                    archive_exact(state, &archive_key);
+                }
+            },
+        ));
+        actions = actions.child(quick_icon_button(
+            theme,
+            if snoozed {
+                &icons::CLOCK
+            } else {
+                &icons::SNOOZED
+            },
+            format!("mail-snooze-{}", row_element_key(&key)),
+            if snoozed { "Return to Inbox" } else { "Snooze" },
+            move |state: &mut AppState| {
+                if snoozed {
+                    mutate_mail_exact(state, &snooze_key, |mail| mail.snoozed_until = None);
+                } else {
+                    // DialogKind currently carries only a bare id; this is the remaining exactness
+                    // integration seam. Collision-free composite keys are used once the result returns.
+                    state.dialog = Some(crate::state::DialogKind::Snooze(
+                        split_mail_key(&snooze_key).1,
+                    ));
+                }
+            },
+        ));
+    }
+
+    actions = actions.child(quick_icon_button(
+        theme,
+        &icons::TRASH,
+        format!("mail-trash-{}", row_element_key(&key)),
+        "Trash",
+        move |state: &mut AppState| {
+            let _ = state;
+            interaction_update(|interaction| {
+                interaction.trash_confirmation = vec![trash_key.clone()];
+                interaction.snooze_confirmation.clear();
+            });
+        },
+    ));
+
+    if !sent {
+        actions = actions.child(quick_icon_button(
+            theme,
+            &icons::REPLY,
+            format!("mail-reply-{}", row_element_key(&key)),
+            "Reply",
+            move |state: &mut AppState| {
+                state.open_reply(&split_mail_key(&reply_key).1, false, true);
+            },
+        ));
+    }
+
+    actions = actions
         .child(quick_icon_button(
             theme,
-            &icons::ARCHIVE,
-            format!("mail-archive-{archive_id}"),
-            "Archive",
-            move |state: &mut AppState| state.archive_mail(&archive_id),
-        ))
-        .child(quick_icon_button(
-            theme,
-            &icons::HANDLED,
-            format!("mail-handled-{handled_id}"),
-            "Handled",
-            move |state: &mut AppState| state.mark_handled(&handled_id),
+            if mail.unread {
+                &icons::CHECK
+            } else {
+                &icons::UNREAD
+            },
+            format!("mail-read-{}", row_element_key(&key)),
+            if mail.unread {
+                "Mark read"
+            } else {
+                "Mark unread"
+            },
+            move |state: &mut AppState| {
+                set_exact_read(state, &read_key, !unread);
+            },
         ))
         .child(quick_icon_button(
             theme,
             &icons::PIN,
-            format!("mail-pin-action-{pin_id}"),
-            "Pin",
-            move |state: &mut AppState| state.toggle_pin(&pin_id),
+            format!("mail-pin-action-{}", row_element_key(&key)),
+            if mail.pinned.unwrap_or(false) {
+                "Unpin"
+            } else {
+                "Pin"
+            },
+            move |state: &mut AppState| {
+                toggle_exact_pin(state, &pin_key);
+            },
         ))
+        .child(quick_icon_button(
+            theme,
+            &icons::MORE,
+            format!("mail-more-{}", row_element_key(&key)),
+            "More actions",
+            move |state: &mut AppState| {
+                state.dialog = Some(crate::state::DialogKind::ReaderMoreMenu(
+                    split_mail_key(&more_key).1,
+                ));
+            },
+        ));
+    actions
 }
 
 fn quick_icon_button(
@@ -673,30 +1555,52 @@ fn quick_icon_button(
 }
 
 fn selection_checkbox(state: &AppState, kit: &Kit, mail: &Mail) -> El {
-    let id = mail.id.clone();
-    let checked = state.selected_mail_ids.contains(&mail.id);
+    let key = mail_key(mail);
+    let id = key.clone();
+    let (_, bare_id) = split_mail_key(&key);
+    let legacy_unique = state
+        .messages
+        .iter()
+        .filter(|candidate| candidate.id == bare_id)
+        .count()
+        == 1;
+    let checked = state.selected_mail_ids.contains(&key)
+        || (legacy_unique && state.selected_mail_ids.contains(&bare_id));
     Checkbox::new(checked)
         .label(format!(
             "Select message from {}",
             state.display_text(&mail.sender, Some(mail))
         ))
         .hide_label()
-        .on_toggle(move |state: &mut AppState| {
-            if state.selected_mail_ids.contains(&id) {
-                state.selected_mail_ids.remove(&id);
+        .on_toggle_tx(move |state: &mut AppState, tx: &mut Tx| {
+            if tx.mods().shift {
+                apply_range_selection(state, &id, true);
             } else {
-                state.selected_mail_ids.insert(id.clone());
+                let checked = state.selected_mail_ids.contains(&id);
+                set_selected(state, &id, !checked);
+                state.cursor_mail_id = Some(id.clone());
+                if !checked {
+                    interaction_update(|interaction| interaction.anchor = Some(id.clone()));
+                }
             }
         })
         .build(kit)
         .key(format!("mail-check-{}", mail.id))
 }
 
-fn card_mail_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> El {
-    let id = mail.id.clone();
-    let open_id = mail.id.clone();
-    let compact = theme.density == crate::theme::Density::Compact;
-    let font_size = if compact { 13.0 } else { 14.0 };
+fn card_mail_row(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    mail: &Mail,
+    position: usize,
+    count: usize,
+) -> El {
+    let key = mail_key(mail);
+    let key_for_press = key.clone();
+    let key_for_double = key.clone();
+    let geometry = theme.mail_row_geometry(MailRowLayout::Card, true);
+    let font_size = geometry.font_size;
     let mut first_line = row().w_full().h(21.0).center_y().gap(6.0).child(
         text(state.display_text(&mail.sender, Some(mail)))
             .font(TextStyle::new(
@@ -734,27 +1638,46 @@ fn card_mail_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) ->
             .align(rune::Align::End),
     );
 
-    let second_line = subject_preview(state, theme, mail, font_size, !compact)
-        .w_full()
-        .min_w(0.0);
+    let second_line = subject_preview(
+        state,
+        theme,
+        mail,
+        font_size,
+        theme.density != crate::theme::Density::Compact,
+    )
+    .w_full()
+    .min_w(0.0);
 
     let content = row()
-        .key(format!("mail-row-{id}"))
+        .key(row_element_key(&key))
         .role("row")
-        .label(format!(
-            "{}: {}",
-            state.display_text(&mail.sender, Some(mail)),
-            state.display_text(&mail.subject, Some(mail))
-        ))
+        .label(accessible_row_label(state, mail, position, count))
         .w_full()
-        .h(theme.density.card_height())
+        .h(geometry.height)
         .px(12.0)
         .gap(10.0)
         .center_y()
         .hover_group()
         .focusable(true)
-        .on_press(move |state: &mut AppState| state.open_mail(&open_id))
-        .child(sender_avatar(state, theme, mail, 30.0))
+        .on_press_tx(move |state: &mut AppState, tx: &mut Tx| {
+            if tx.mods().shift {
+                apply_range_selection(state, &key_for_press, true);
+            } else {
+                state.cursor_mail_id = Some(key_for_press.clone());
+                interaction_update(|interaction| interaction.anchor = Some(key_for_press.clone()));
+                if state.single_click_open {
+                    open_mail_exact(state, &key_for_press);
+                }
+            }
+            tx.focus(row_element_key(&key_for_press), false);
+        })
+        .on_double_press(move |state: &mut AppState| {
+            if !state.single_click_open {
+                open_mail_exact(state, &key_for_double);
+            }
+        })
+        .child(selection_checkbox(state, kit, mail))
+        .child(sender_avatar(state, theme, mail, geometry.avatar_size))
         .child(
             col()
                 .grow(1.0)
@@ -764,7 +1687,7 @@ fn card_mail_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) ->
                 .child(first_line)
                 .child(second_line),
         )
-        .child(selection_checkbox(state, kit, mail));
+        .child(row_quick_actions(theme, mail).group_opacity(0.0, 1.0));
 
     row_surface(state, theme, mail, content)
 }
@@ -835,6 +1758,24 @@ fn reason_chip(state: &AppState, theme: &Emc2Theme, mail: &Mail, compact: bool) 
     )
 }
 
+fn stored_or_legacy_preview(mail: &Mail) -> String {
+    let raw = if mail.preview.trim().is_empty() {
+        // Compatibility for rows synchronized before persisted sanitized previews existed.
+        reply_preview(&mail.body, &mail.preview)
+    } else {
+        mail.preview.clone()
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect()
+}
+
 fn subject_preview(
     state: &AppState,
     theme: &Emc2Theme,
@@ -844,7 +1785,7 @@ fn subject_preview(
 ) -> El {
     let subject = state.display_text(&mail.subject, Some(mail));
     let preview = if include_preview {
-        state.display_text(&reply_preview(&mail.body, &mail.preview), Some(mail))
+        state.display_text(&stored_or_legacy_preview(mail), Some(mail))
     } else {
         String::new()
     };
@@ -875,23 +1816,98 @@ fn account_index(state: &AppState, mail: &Mail) -> Option<usize> {
 }
 
 fn format_mail_date(date_ms: i64, now_ms: i64) -> String {
-    let Some(date) = Utc.timestamp_millis_opt(date_ms).single() else {
-        return String::new();
-    };
-    let Some(now) = Utc.timestamp_millis_opt(now_ms).single() else {
-        return date.format("%Y-%m-%d").to_string();
-    };
-    let day = 86_400_000_i64;
-    if date_ms.div_euclid(day) == now_ms.div_euclid(day) {
-        return date.format("%H:%M").to_string();
+    let elapsed = (now_ms - date_ms).max(0);
+    let minutes = elapsed / 60_000;
+    if minutes < 1 {
+        "now".into()
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else if minutes < 24 * 60 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{}d", minutes / (24 * 60))
     }
-    if date.year() == now.year() {
-        return date.format("%b %d, %H:%M").to_string();
-    }
-    date.format("%b %d, %Y").to_string()
 }
 
-fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState) -> El {
+fn list_load_error(state: &AppState) -> Option<String> {
+    if let Some(note) = state.status_note.as_deref().filter(|note| {
+        let lower = note.to_lowercase();
+        lower.contains("error") || lower.contains("failed") || lower.contains("unable")
+    }) {
+        return Some(note.to_string());
+    }
+    state.accounts.iter().find_map(|account| {
+        account.error.clone().or_else(|| {
+            account
+                .sync_failure
+                .as_ref()
+                .map(|failure| failure.code.clone())
+        })
+    })
+}
+
+fn loading_skeleton(theme: &Emc2Theme) -> El {
+    col()
+        .key("mail-loading-skeleton")
+        .role("status")
+        .label("Loading mail")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .children((0..8).map(|index| {
+            row()
+                .key(format!("mail-skeleton-{index}"))
+                .h(58.0)
+                .w_full()
+                .px(ROW_INSET)
+                .center_y()
+                .gap(10.0)
+                .child(el().size(32.0, 32.0).radius(15.0).fill(theme.hover))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .child(el().h(10.0).w_full().radius(3.0).fill(theme.hover))
+                        .child(el().h(9.0).w_full().radius(3.0).fill(theme.hover)),
+                )
+        }))
+}
+
+fn load_error_state(theme: &Emc2Theme, kit: &Kit, error: &str) -> El {
+    col()
+        .key("mail-load-error")
+        .role("alert")
+        .w_full()
+        .min_h(280.0)
+        .center()
+        .gap(10.0)
+        .padding(28.0)
+        .child(
+            text("Mail could not be loaded")
+                .font(TextStyle::new(16.0, 650.0))
+                .color(theme.text),
+        )
+        .child(
+            text(error.to_string())
+                .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                .color(theme.text_secondary)
+                .align(rune::Align::Center)
+                .max_w(440.0)
+                .wrap(),
+        )
+        .child(
+            Button::new("Retry")
+                .variant(ButtonVariant::Submit)
+                .on_press(|state: &mut AppState| {
+                    state.pending_commands.push(BackendCommand::SyncAll);
+                })
+                .build(kit)
+                .key("mail-load-retry"),
+        )
+}
+
+fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState, kit: &Kit) -> El {
     let searching = !state.search_edit.text.trim().is_empty();
     let (glyph, heading, explanation) = match view {
         MailView::Handled => (
@@ -946,6 +1962,69 @@ fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState) -> El {
         ),
     };
 
+    let filters_active = state.account_filter.is_some()
+        || state.label_filter.is_some()
+        || state.read_filter != ReadFilter::All
+        || state.relevance_filter != RelevanceFilter::All
+        || state.mail_sort != MailSort::Newest;
+    let mut actions = row().gap(8.0).center_y();
+    let mut has_action = false;
+    if state.accounts.is_empty() {
+        actions = actions.child(
+            Button::new("Connect account")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut AppState| {
+                    state.dialog = Some(crate::state::DialogKind::ConnectAccount);
+                })
+                .build(kit),
+        );
+        has_action = true;
+    }
+    if searching {
+        actions = actions.child(
+            Button::new("Clear search")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut AppState| state.clear_search())
+                .build(kit),
+        );
+        has_action = true;
+    }
+    if filters_active {
+        actions = actions.child(
+            Button::new("Reset filters")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut AppState| {
+                    state.account_filter = None;
+                    state.label_filter = None;
+                    state.read_filter = ReadFilter::All;
+                    state.relevance_filter = RelevanceFilter::All;
+                    state.mail_sort = MailSort::Newest;
+                })
+                .build(kit),
+        );
+        has_action = true;
+    }
+    if !state.accounts.is_empty()
+        && matches!(
+            view,
+            MailView::AllCached | MailView::Archive | MailView::Inbox
+        )
+    {
+        actions = actions.child(
+            Button::new("Sync now")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut AppState| {
+                    state.pending_commands.push(BackendCommand::SyncAll);
+                })
+                .build(kit),
+        );
+        has_action = true;
+    }
+
     col()
         .key("mail-empty-state")
         .w_full()
@@ -975,12 +2054,13 @@ fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState) -> El {
                 .max_w(440.0)
                 .wrap(),
         )
+        .child(if has_action { actions } else { el().h(0.0) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Cx, Env, Runtime};
+    use rune::{Cx, Env, Mods, Runtime};
 
     fn list_view(state: &AppState, _: &mut Cx<AppState>) -> El {
         let theme = Emc2Theme::resolve(&state.theme, true);
@@ -1036,11 +2116,154 @@ mod tests {
                 .id
                 .clone()
         };
-        let key = format!("mail-row-{id}");
+        runtime.state.single_click_open = true;
+        runtime.frame(1.0 / 60.0);
+        let key = {
+            let state = &runtime.state;
+            let mail = state
+                .messages
+                .iter()
+                .find(|mail| mail.id == id)
+                .expect("mail exists");
+            row_element_key(&mail_key(mail))
+        };
         let (x, y) = runtime.find(&key).expect("mail row is mounted");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.open_mail_id.as_deref(), Some(id.as_str()));
+    }
+    fn test_mail(id: &str, account: &str, date: i64) -> Mail {
+        let mut mail = Mail::new(
+            id,
+            account,
+            format!("remote-{id}"),
+            "Example Sender",
+            "sender@example.com",
+            "me@example.com",
+            "Subject",
+            "Stored preview",
+            "Body",
+            date,
+        );
+        mail.unread = true;
+        mail
+    }
+
+    fn collision_state() -> AppState {
+        let mut state = AppState::default();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.inbox_tab = InboxTab::Primary;
+        let now = state.now_ms();
+        state.messages = vec![
+            test_mail("same", "account-a", now),
+            test_mail("same", "account-b", now - 1),
+        ];
+        state
+    }
+
+    #[test]
+    fn composite_keys_disambiguate_colliding_ids() {
+        let mut state = collision_state();
+        let first = mail_key(&state.messages[0]);
+        let second = mail_key(&state.messages[1]);
+        assert_ne!(first, second);
+        assert!(set_exact_read(&mut state, &first, false));
+        assert!(!state.messages[0].unread);
+        assert!(state.messages[1].unread);
+        assert!(state.pending_commands.iter().any(|command| {
+            matches!(command, BackendCommand::SaveMail(mail) if mail.account_id == "account-a")
+        }));
+        assert!(!set_exact_read(&mut state, "same", false));
+    }
+
+    #[test]
+    fn canonical_list_applies_tab_only_outside_search() {
+        let mut state = collision_state();
+        state.messages[1].label_ids = Some(vec!["CATEGORY_SOCIAL".into()]);
+        assert_eq!(canonical_keys(&state).len(), 1);
+        state.inbox_tab = InboxTab::Social;
+        assert_eq!(canonical_keys(&state).len(), 1);
+        state.search_edit.text = "Subject".to_string();
+        assert_eq!(canonical_keys(&state).len(), 2);
+    }
+
+    #[test]
+    fn ctrl_a_selects_capped_canonical_composite_keys() {
+        let mut state = collision_state();
+        let now = state.now_ms();
+        for index in 0..205 {
+            state.messages.push(test_mail(
+                &format!("extra-{index}"),
+                "account-a",
+                now - index as i64 - 10,
+            ));
+        }
+        let mut tx = Tx::default();
+        let handled = handle_list_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("a".into()),
+                mods: Mods {
+                    ctrl: !cfg!(target_os = "macos"),
+                    cmd: cfg!(target_os = "macos"),
+                    ..Mods::default()
+                },
+            },
+            &mut tx,
+        );
+        assert!(handled);
+        assert_eq!(selected_in_scope(&state).len(), SELECT_ALL_LIMIT);
+        assert!(
+            state
+                .selected_mail_ids
+                .iter()
+                .all(|key| key.contains(KEY_SEPARATOR))
+        );
+    }
+
+    #[test]
+    fn x_and_escape_follow_selection_contract() {
+        let mut state = collision_state();
+        let key = canonical_keys(&state)[0].clone();
+        state.cursor_mail_id = Some(key.clone());
+        let mut tx = Tx::default();
+        let x = KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Mods::default(),
+        };
+        assert!(handle_list_key(&mut state, &x, &mut tx));
+        assert!(state.selected_mail_ids.contains(&key));
+        state.open_mail_id = Some("same".into());
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(handle_list_key(&mut state, &escape, &mut tx));
+        assert!(state.selected_mail_ids.is_empty());
+        assert_eq!(state.open_mail_id.as_deref(), Some("same"));
+        assert!(handle_list_key(&mut state, &escape, &mut tx));
+        assert!(state.open_mail_id.is_none());
+    }
+
+    #[test]
+    fn exact_open_marks_only_target_account_read() {
+        let mut state = collision_state();
+        let key = mail_key(&state.messages[1]);
+        open_mail_exact(&mut state, &key);
+        assert!(state.messages[0].unread);
+        assert!(!state.messages[1].unread);
+        assert_eq!(state.open_mail_id.as_deref(), Some("same"));
+        assert_eq!(state.cursor_mail_id.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn snooze_validation_rejects_past_and_far_future() {
+        let mut state = collision_state();
+        let key = mail_key(&state.messages[0]);
+        let now = state.now_ms();
+        assert!(!snooze_exact(&mut state, &key, now - 1));
+        assert!(!snooze_exact(&mut state, &key, now + 367 * 86_400_000));
+        assert!(snooze_exact(&mut state, &key, now + 60_000));
     }
 }

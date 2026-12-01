@@ -1,3 +1,4 @@
+use base64::Engine;
 use emc2_core::{
     HeaderLine, Mail, MailAttachment, MailDirection, MailImage, bounded_mail_html, image_source,
     parse_unsubscribe, preview_text,
@@ -7,10 +8,92 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{MailError, MailResult};
 
-pub const RAW_MAIL_LIMIT: usize = 32 * 1024 * 1024;
+/// RFC 5322 source admitted from IMAP or decoded from Gmail. The encoded Gmail
+/// transport response may be larger (12 MiB) because base64 inflates the same
+/// 8 MiB decoded source.
+pub const RAW_MAIL_LIMIT: usize = 8 * 1024 * 1024;
+pub const GMAIL_RESPONSE_LIMIT: usize = 12 * 1024 * 1024;
 pub const DECODED_MAIL_LIMIT: usize = 16 * 1024 * 1024;
 pub const ATTACHMENT_COUNT_LIMIT: usize = 128;
 pub const HEADER_COUNT_LIMIT: usize = 512;
+
+/// Decoded byte length of canonical padded base64, or None for non-canonical
+/// input. This mirrors the TypeScript transport guard exactly, including the
+/// unused low-bit checks in the final quantum.
+pub fn canonical_base64_size(value: &str) -> Option<usize> {
+    if !value.len().is_multiple_of(4)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    let padding = if value.ends_with("==") {
+        2
+    } else if value.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    let end = value.len().checked_sub(padding)?;
+    if value[..end].contains('=') || (padding != 0 && end < 2) {
+        return None;
+    }
+    if padding != 0 {
+        let bytes = value.as_bytes();
+        let final_byte = bytes[end - 1];
+        let alphabet_index = |byte: u8| -> Option<u8> {
+            match byte {
+                b'A'..=b'Z' => Some(byte - b'A'),
+                b'a'..=b'z' => Some(byte - b'a' + 26),
+                b'0'..=b'9' => Some(byte - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        };
+        let index = alphabet_index(final_byte)?;
+        if (index & if padding == 2 { 15 } else { 3 }) != 0 {
+            return None;
+        }
+    }
+    Some(value.len() / 4 * 3 - padding)
+}
+
+/// Strictly decode Gmail's base64url raw message field. Gmail responses are
+/// capped before decoding so a hostile or malformed response cannot expand
+/// past the parser's 8 MiB source bound.
+pub fn decode_gmail_source(raw: &str) -> MailResult<Vec<u8>> {
+    if raw.is_empty() {
+        return Err(MailError::Parse);
+    }
+    if raw.len() > RAW_MAIL_LIMIT.div_ceil(3) * 4 || raw.len() > GMAIL_RESPONSE_LIMIT {
+        return Err(MailError::ParseLimit);
+    }
+    if !raw
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
+        || raw.len() % 4 == 1
+    {
+        return Err(MailError::Parse);
+    }
+    let normalized: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '-' => '+',
+            '_' => '/',
+            _ => ch,
+        })
+        .collect();
+    let padding = (4 - normalized.len() % 4) % 4;
+    let padded = format!("{normalized}{}", "=".repeat(padding));
+    if canonical_base64_size(&padded).is_none_or(|size| size > RAW_MAIL_LIMIT) {
+        return Err(MailError::ParseLimit);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(padded)
+        .map_err(|_| MailError::Parse)
+}
 
 fn first_addr(address: Option<&Address<'_>>) -> Option<(String, Option<String>)> {
     let first = address?.first()?;
@@ -305,5 +388,26 @@ mod tests {
         let raw = b"From: S <s@example.com>\r\nTo: me@example.com\r\nList-Unsubscribe: <mailto:leave@example.com?subject=Goodbye&body=Please%20remove%20me>\r\n\r\nbody";
         let mail = parse_raw_message(raw, "a", "r", None).unwrap();
         assert!(matches!(mail.unsubscribe, Some(Unsubscribe::Mailto { .. })));
+    }
+}
+
+#[cfg(test)]
+mod strict_transport_tests {
+    use super::*;
+
+    #[test]
+    fn gmail_raw_requires_strict_bounded_base64url() {
+        assert!(decode_gmail_source("aGVsbG8").is_ok());
+        assert!(decode_gmail_source("aGVsbG8!").is_err());
+        assert!(decode_gmail_source("").is_err());
+        assert!(decode_gmail_source("A").is_err());
+    }
+
+    #[test]
+    fn canonical_base64_rejects_nonzero_padding_bits() {
+        assert_eq!(canonical_base64_size("QQ=="), Some(1));
+        assert_eq!(canonical_base64_size("QR=="), None);
+        assert_eq!(canonical_base64_size("QWE="), Some(2));
+        assert_eq!(canonical_base64_size("QWF="), None);
     }
 }

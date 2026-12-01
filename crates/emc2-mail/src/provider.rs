@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use emc2_core::{DraftAttachment, DraftContent, Mail, Provider, StoredAccount};
+use lettre::address::{Address, Envelope};
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -14,7 +15,7 @@ use native_tls::TlsConnector;
 use serde::Deserialize;
 
 use crate::error::{MailError, MailResult};
-use crate::mime::parse_raw_message;
+use crate::mime::{decode_gmail_source, parse_raw_message};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -306,7 +307,60 @@ fn select_mailbox(
     session.select(mailbox).map_err(MailError::transport)
 }
 
-fn build_message(account: &StoredAccount, draft: &DraftContent) -> MailResult<(Message, Vec<u8>)> {
+fn envelope_address(value: &str, field: &str) -> MailResult<Address> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 320 {
+        return Err(MailError::InvalidInput(format!("invalid {field} address")));
+    }
+    trimmed
+        .parse()
+        .map_err(|_| MailError::InvalidInput(format!("invalid {field} address")))
+}
+
+fn compose_body(draft: &DraftContent) -> MailResult<MultiPart> {
+    let body = match draft.html.as_deref().filter(|html| !html.trim().is_empty()) {
+        Some(html) => MultiPart::alternative_plain_html(draft.body.clone(), html.to_string()),
+        None => MultiPart::alternative().singlepart(SinglePart::plain(draft.body.clone())),
+    };
+    let attachments = draft.attachments.as_deref().unwrap_or(&[]);
+    if attachments.is_empty() {
+        return Ok(body);
+    }
+    let mut mixed = MultiPart::mixed().multipart(body);
+    for attachment in attachments {
+        match attachment {
+            DraftAttachment::Inline {
+                filename,
+                content,
+                content_type,
+            } => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(content)
+                    .map_err(|_| {
+                        MailError::InvalidInput("attachment is not valid base64".into())
+                    })?;
+                mixed = mixed.singlepart(Attachment::new(filename.clone()).body(
+                    bytes,
+                    content_type.parse().map_err(|_| {
+                        MailError::InvalidInput("invalid attachment content type".into())
+                    })?,
+                ));
+            }
+            DraftAttachment::Stored { .. } => {
+                return Err(MailError::InvalidInput(
+                    "stored attachments are unavailable in emc2-mail".into(),
+                ));
+            }
+        }
+    }
+    Ok(mixed)
+}
+
+fn build_mime_message(
+    account: &StoredAccount,
+    draft: &DraftContent,
+    include_bcc_header: bool,
+) -> MailResult<Message> {
     if draft.to.is_empty() {
         return Err(MailError::InvalidInput("draft has no recipient".into()));
     }
@@ -336,11 +390,16 @@ fn build_message(account: &StoredAccount, draft: &DraftContent) -> MailResult<(M
             .parse()
             .map_err(|_| MailError::InvalidInput("invalid Cc address".into()))?);
     }
-    for item in draft.bcc.iter().flatten() {
-        builder = builder.bcc(
-            item.parse()
-                .map_err(|_| MailError::InvalidInput("invalid Bcc address".into()))?,
-        );
+    if include_bcc_header {
+        for item in draft.bcc.iter().flatten() {
+            builder = builder.bcc(
+                item.parse()
+                    .map_err(|_| MailError::InvalidInput("invalid Bcc address".into()))?,
+            );
+        }
+    }
+    if include_bcc_header {
+        builder = builder.keep_bcc();
     }
     if let Some(value) = &draft.in_reply_to {
         builder = builder.in_reply_to(value.clone());
@@ -352,42 +411,44 @@ fn build_message(account: &StoredAccount, draft: &DraftContent) -> MailResult<(M
     {
         builder = builder.references(values.join(" "));
     }
-    let body = match draft.html.as_deref().filter(|html| !html.trim().is_empty()) {
-        Some(html) => MultiPart::alternative_plain_html(draft.body.clone(), html.to_string()),
-        None => MultiPart::alternative().singlepart(SinglePart::plain(draft.body.clone())),
-    };
-    let attachments = draft.attachments.as_deref().unwrap_or(&[]);
-    let mut mixed = MultiPart::mixed().multipart(body.clone());
-    for attachment in attachments {
-        match attachment {
-            DraftAttachment::Inline {
-                filename,
-                content,
-                content_type,
-            } => {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(content)
-                    .map_err(|_| {
-                        MailError::InvalidInput("attachment is not valid base64".into())
-                    })?;
-                mixed = mixed.singlepart(Attachment::new(filename.clone()).body(
-                    bytes,
-                    content_type.parse().map_err(|_| {
-                        MailError::InvalidInput("invalid attachment content type".into())
-                    })?,
-                ));
-            }
-            DraftAttachment::Stored { .. } => {
-                return Err(MailError::InvalidInput(
-                    "stored attachments are unavailable in emc2-mail".into(),
-                ));
-            }
-        }
+    builder
+        .multipart(compose_body(draft)?)
+        .map_err(MailError::transport)
+}
+
+pub(crate) struct PreparedMessage {
+    pub message: Message,
+    pub smtp_raw: Vec<u8>,
+    pub gmail_raw: Vec<u8>,
+    pub envelope: Envelope,
+}
+
+/// Build distinct SMTP and Gmail wire forms. SMTP and local Sent copies never
+/// contain a Bcc header; Bcc exists only in the SMTP envelope. Gmail's API has
+/// no separate envelope, so its provider-specific raw form retains Bcc exactly
+/// as the original Gmail path did and Gmail strips it for recipients.
+fn build_message(account: &StoredAccount, draft: &DraftContent) -> MailResult<PreparedMessage> {
+    let message = build_mime_message(account, draft, false)?;
+    let gmail_message = build_mime_message(account, draft, true)?;
+    let mut recipients = Vec::new();
+    for item in &draft.to {
+        recipients.push(envelope_address(item, "To")?);
     }
-    let message = builder
-        .multipart(if attachments.is_empty() { body } else { mixed })
-        .map_err(MailError::transport)?;
-    Ok((message.clone(), message.formatted()))
+    for item in draft.cc.iter().flatten() {
+        recipients.push(envelope_address(item, "Cc")?);
+    }
+    for item in draft.bcc.iter().flatten() {
+        recipients.push(envelope_address(item, "Bcc")?);
+    }
+    let from = envelope_address(&account.account.email, "account")?;
+    let envelope = Envelope::new(Some(from), recipients)
+        .map_err(|_| MailError::InvalidInput("draft has no envelope recipient".into()))?;
+    Ok(PreparedMessage {
+        smtp_raw: message.formatted(),
+        gmail_raw: gmail_message.formatted(),
+        message,
+        envelope,
+    })
 }
 
 fn append_sent_copy(account: &StoredAccount, raw: &[u8]) -> MailResult<()> {
@@ -438,24 +499,21 @@ fn smtp_transport(account: &StoredAccount) -> MailResult<AsyncSmtpTransport<Toki
 
 type TlsSession = imap::Session<native_tls::TlsStream<std::net::TcpStream>>;
 fn imap_move(session: &mut TlsSession, uid: u32, target: &str) -> MailResult<()> {
-    if session
+    // COPY + \Deleted + EXPUNGE is never a safe fallback: EXPUNGE can remove
+    // unrelated messages in the selected mailbox.
+    if !session
         .capabilities()
         .map(|caps| caps.has_str("MOVE"))
         .unwrap_or(false)
     {
-        session
-            .uid_mv(uid.to_string(), target)
-            .map_err(MailError::transport)
-    } else {
-        session
-            .uid_copy(uid.to_string(), target)
-            .map_err(MailError::transport)?;
-        session
-            .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
-            .map_err(MailError::transport)?;
-        session.expunge().map_err(MailError::transport)?;
-        Ok(())
+        return Err(MailError::Unavailable(
+            "This server does not support safe atomic MOVE. Change this email in your provider."
+                .into(),
+        ));
     }
+    session
+        .uid_mv(uid.to_string(), target)
+        .map_err(MailError::transport)
 }
 
 pub struct ImapSmtpTransport;
@@ -655,16 +713,18 @@ impl MailTransport for ImapSmtpTransport {
         draft: &'a DraftContent,
     ) -> BoxFuture<'a, MailResult<SendResult>> {
         Box::pin(async move {
-            let (message, raw) = build_message(account, draft)?;
-            let message_id = message
+            let prepared = build_message(account, draft)?;
+            let message_id = prepared
+                .message
                 .headers()
                 .get_raw("Message-ID")
                 .map(|v| v.to_string());
             smtp_transport(account)?
-                .send(message)
+                .send_raw(&prepared.envelope, &prepared.smtp_raw)
                 .await
                 .map_err(smtp_error)?;
             let account_copy = account.clone();
+            let raw = prepared.smtp_raw.clone();
             let warning =
                 match tokio::task::spawn_blocking(move || append_sent_copy(&account_copy, &raw))
                     .await
@@ -829,9 +889,7 @@ impl MailTransport for GmailTransport {
                     )
                     .await?;
                 let Some(raw) = detail.raw else { continue };
-                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(raw)
-                    .map_err(|_| MailError::Parse)?;
+                let bytes = decode_gmail_source(&raw)?;
                 let mut mail =
                     parse_raw_message(&bytes, &account.account.id, &detail.id, Some("received"))?;
                 let labels = detail.label_ids.unwrap_or_default();
@@ -877,9 +935,9 @@ impl MailTransport for GmailTransport {
         draft: &'a DraftContent,
     ) -> BoxFuture<'a, MailResult<SendResult>> {
         Box::pin(async move {
-            let (_, raw) = build_message(account, draft)?;
+            let prepared = build_message(account, draft)?;
             let token = self.access_token(account).await?;
-            let response = self.client.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send").bearer_auth(token).json(&serde_json::json!({"raw":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)})).send().await.map_err(MailError::transport)?;
+            let response = self.client.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send").bearer_auth(token).json(&serde_json::json!({"raw":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(prepared.gmail_raw)})).send().await.map_err(MailError::transport)?;
             if !response.status().is_success() {
                 return Err(Self::api_error(response.status(), "send"));
             }
@@ -1126,3 +1184,73 @@ impl MailTransport for MockTransport {
 }
 
 pub type SharedTransport = Arc<dyn MailTransport>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emc2_core::{Account, AccountCredentials};
+
+    fn account() -> StoredAccount {
+        StoredAccount {
+            account: Account {
+                id: "a".into(),
+                email: "owner@example.com".into(),
+                name: Some("Owner".into()),
+                provider: Provider::Imap,
+                error: None,
+                sync_failure: None,
+                sync_warning: None,
+                sync_status: None,
+            },
+            has_synced: None,
+            credentials: AccountCredentials::default(),
+        }
+    }
+
+    fn draft() -> DraftContent {
+        DraftContent {
+            html: None,
+            invitation: None,
+            cc: Some(vec!["cc@example.com".into()]),
+            bcc: Some(vec!["hidden@example.com".into()]),
+            attachments: None,
+            to: vec!["visible@example.com".into()],
+            subject: "confidential".into(),
+            body: "body".into(),
+            in_reply_to: None,
+            thread_id: None,
+            references: None,
+            send_unknown: None,
+        }
+    }
+
+    #[test]
+    fn smtp_wire_form_hides_bcc_but_envelope_includes_it() {
+        let prepared = build_message(&account(), &draft()).unwrap();
+        let raw = String::from_utf8(prepared.smtp_raw).unwrap();
+        assert!(!raw.to_ascii_lowercase().contains("\nbcc:"), "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("\ncc: cc@example.com"));
+        let recipients: Vec<_> = prepared
+            .envelope
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(recipients.contains(&"hidden@example.com".into()));
+        assert_eq!(
+            prepared.envelope.from().map(ToString::to_string).as_deref(),
+            Some("owner@example.com")
+        );
+    }
+
+    #[test]
+    fn gmail_wire_form_keeps_bcc_only_for_provider_envelope_semantics() {
+        let prepared = build_message(&account(), &draft()).unwrap();
+        let gmail = String::from_utf8(prepared.gmail_raw).unwrap();
+        assert!(
+            gmail
+                .to_ascii_lowercase()
+                .contains("\nbcc: hidden@example.com")
+        );
+    }
+}

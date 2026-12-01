@@ -3,7 +3,7 @@ use std::sync::Arc;
 use emc2_core::{
     Account, AccountCredentials, AgentGrant, AgentTool, Mail, McpSettings, Provider, StoredAccount,
 };
-use emc2_mail::{MailService, MockTransport, SendResult, start_mcp_server};
+use emc2_mail::{MailService, MockTransport};
 use emc2_store::MailStore;
 use serde_json::{Value, json};
 
@@ -48,7 +48,7 @@ fn mail(account_id: &str) -> Mail {
 }
 
 struct Fixture {
-    store: MailStore,
+    store: Arc<MailStore>,
     transport: Arc<MockTransport>,
     server: emc2_mail::McpServerHandle,
 }
@@ -67,8 +67,11 @@ async fn make_fixture(enabled: bool, allow_sending: bool) -> Fixture {
         })
         .unwrap();
     let transport = Arc::new(MockTransport::new());
-    let service = Arc::new(MailService::new(store.clone(), transport.clone()));
-    let server = start_mcp_server(store.clone(), service, 0).await.unwrap();
+    let store = Arc::new(store);
+    let service = Arc::new(MailService::new_shared(store.clone(), transport.clone()));
+    let server = emc2_mail::start_mcp_server_shared(store.clone(), service, 0)
+        .await
+        .unwrap();
     assert!(server.endpoint().starts_with("http://127.0.0.1:"));
     Fixture {
         store,
@@ -155,7 +158,7 @@ async fn disabled_by_default_shape_and_auth_browser_invariants() {
 }
 
 #[tokio::test]
-async fn initialize_tools_read_search_and_archive_succeed_with_master_token() {
+async fn master_token_discovers_inventory_but_never_accesses_accounts() {
     let fixture = make_fixture(true, false).await;
     let endpoint = fixture.server.endpoint();
     let init = rpc(&endpoint, Some("master-token"), json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})).await.json::<Value>().await.unwrap();
@@ -176,6 +179,7 @@ async fn initialize_tools_read_search_and_archive_succeed_with_master_token() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     for expected in [
+        "get_connection_status",
         "list_accounts",
         "search_emails",
         "archive_email",
@@ -184,6 +188,25 @@ async fn initialize_tools_read_search_and_archive_succeed_with_master_token() {
     ] {
         assert!(names.contains(&expected), "missing {expected}");
     }
+    let status = rpc(
+        &endpoint,
+        Some("master-token"),
+        call("get_connection_status", json!({})),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert!(
+        !status["result"]["isError"].as_bool().unwrap_or(false),
+        "{status}"
+    );
+    assert!(
+        status["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"accounts\":0")
+    );
     let accounts = rpc(
         &endpoint,
         Some("master-token"),
@@ -193,77 +216,34 @@ async fn initialize_tools_read_search_and_archive_succeed_with_master_token() {
     .json::<Value>()
     .await
     .unwrap();
-    assert!(!accounts["result"]["isError"].as_bool().unwrap_or(false));
-    assert!(
-        accounts["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("a@example.com")
-    );
+    assert_eq!(accounts["result"]["isError"], true);
     assert!(
         !accounts["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("credentials")
+            .contains("a@example.com")
     );
-    let search = rpc(
-        &endpoint,
-        Some("master-token"),
-        call("search_emails", json!({"query":"Searchable"})),
-    )
-    .await
-    .json::<Value>()
-    .await
-    .unwrap();
-    assert!(
-        search["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Searchable subject")
-    );
-    let archive = rpc(
-        &endpoint,
-        Some("master-token"),
-        call("archive_email", json!({"emailId":"a:1:1"})),
-    )
-    .await
-    .json::<Value>()
-    .await
-    .unwrap();
-    assert!(
-        !archive["result"]["isError"].as_bool().unwrap_or(false),
-        "{archive}"
-    );
-    assert!(fixture.store.get_mail("a:1:1").unwrap().unwrap().archived);
     fixture.server.shutdown().await;
 }
 
 #[tokio::test]
-async fn reply_requires_separate_sending_opt_in_then_uses_transport_once() {
+async fn reply_creates_exactly_one_never_sent_proposal() {
     let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&AgentGrant {
+            id: "agent-1".into(),
+            name: "Reply scoped".into(),
+            account_ids: vec!["a".into()],
+            tools: vec![AgentTool::ReplyToEmail],
+            token: "agent-token".into(),
+            created_at: 1,
+        })
+        .unwrap();
     let endpoint = fixture.server.endpoint();
-    let denied = rpc(
+    let response = rpc(
         &endpoint,
-        Some("master-token"),
-        call("reply_to_email", json!({"emailId":"a:1:1","body":"reply"})),
-    )
-    .await
-    .json::<Value>()
-    .await
-    .unwrap();
-    assert_eq!(denied["result"]["isError"], true);
-    assert!(fixture.transport.calls().is_empty());
-    fixture.server.shutdown().await;
-
-    let fixture = make_fixture(true, true).await;
-    fixture.transport.push_send_result(Ok(SendResult {
-        message_id: Some("sent-id".into()),
-        sent_copy_warning: Some("copy warning".into()),
-    }));
-    let endpoint = fixture.server.endpoint();
-    let allowed = rpc(
-        &endpoint,
-        Some("master-token"),
+        Some("agent-token"),
         call("reply_to_email", json!({"emailId":"a:1:1","body":"reply"})),
     )
     .await
@@ -271,33 +251,36 @@ async fn reply_requires_separate_sending_opt_in_then_uses_transport_once() {
     .await
     .unwrap();
     assert!(
-        !allowed["result"]["isError"].as_bool().unwrap_or(false),
-        "{allowed}"
+        !response["result"]["isError"].as_bool().unwrap_or(false),
+        "{response}"
+    );
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"status\":\"pending\""), "{text}");
+    assert!(text.contains("\"action\":\"send\""), "{text}");
+    assert!(
+        fixture.transport.calls().is_empty(),
+        "proposal must never submit SMTP/provider mail"
     );
     assert!(
-        allowed["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("copy warning")
+        fixture.store.list_drafts("a").unwrap().is_empty(),
+        "approval has not created the editable draft yet"
     );
-    assert_eq!(fixture.transport.calls().len(), 1);
+    assert!(!fixture.store.list_agent_proposals().unwrap().is_empty());
     fixture.server.shutdown().await;
 }
 
 #[tokio::test]
 async fn agent_token_enforces_tool_and_account_scope() {
     let fixture = make_fixture(true, true).await;
-    fixture
-        .store
-        .save_agent_grant(&AgentGrant {
-            id: "agent-1".into(),
-            name: "Scoped".into(),
-            account_ids: vec!["a".into()],
-            tools: vec![AgentTool::ListAccounts, AgentTool::ReadEmail],
-            token: "agent-token".into(),
-            created_at: 1,
-        })
-        .unwrap();
+    let grant = AgentGrant {
+        id: "agent-1".into(),
+        name: "Scoped".into(),
+        account_ids: vec!["a".into()],
+        tools: vec![AgentTool::ListAccounts, AgentTool::ReadEmail],
+        token: "agent-token".into(),
+        created_at: 1,
+    };
+    fixture.store.save_agent_grant(&grant).unwrap();
     let endpoint = fixture.server.endpoint();
     let tools = rpc(
         &endpoint,
@@ -314,7 +297,10 @@ async fn agent_token_enforces_tool_and_account_scope() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["list_accounts", "read_email"]);
+    assert!(
+        names.len() > 2,
+        "tools/list is capability inventory, not authorization"
+    );
     let denied_tool = rpc(
         &endpoint,
         Some("agent-token"),
@@ -346,5 +332,26 @@ async fn agent_token_enforces_tool_and_account_scope() {
     .await
     .unwrap();
     assert!(!allowed["result"]["isError"].as_bool().unwrap_or(false));
+    let mut archive_grant = grant.clone();
+    archive_grant.tools.push(AgentTool::ArchiveEmail);
+    fixture.store.save_agent_grant(&archive_grant).unwrap();
+    let proposal = rpc(
+        &endpoint,
+        Some("agent-token"),
+        call("archive_email", json!({"emailId":"a:1:1"})),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert!(
+        !proposal["result"]["isError"].as_bool().unwrap_or(false),
+        "{proposal}"
+    );
+    assert!(
+        !fixture.store.get_mail("a:1:1").unwrap().unwrap().archived,
+        "proposal must not mutate mail before approval"
+    );
+    assert!(fixture.transport.calls().is_empty());
     fixture.server.shutdown().await;
 }

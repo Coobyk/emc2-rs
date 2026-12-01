@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -6,14 +6,20 @@ use std::thread;
 use std::time::Duration;
 
 use emc2_core::{
-    Account, AccountCredentials, AgentProposal, AgentProposalReceipt, AgentProposalStatus,
-    CalendarEvent, Commitment, ComposePreferences, Draft, DraftContent, Mail, MailContentNode,
-    McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
-    RecentRecipient, Rule, SavedContact, SavedView, SendPayload, StoredAccount,
-    embedded_attachment, image_source, parse_mail_content,
+    Account, AccountCredentials, AgentGrant, AgentProposal, AgentProposalReceipt,
+    AgentProposalStatus, CalendarEvent, Commitment, ComposePreferences, Draft, DraftAttachment,
+    DraftContent, Mail, MailContentNode, MailDirection, McpSettings, OutboxRecord, OutboxState,
+    OutboxStatus, PrivacyWords, Project, ProjectDecision, RecentRecipient, Rule, SavedContact,
+    SavedView, SendPayload, StoredAccount, SyncFailure, SyncFailureKind, SyncFailurePhase,
+    SyncStatus, apply_sort_decision, embedded_attachment, image_source, parse_mail_content,
+    sort_mail_local,
 };
-use emc2_mail::{MailError, MailService, MailTransport, start_mcp_server};
-use emc2_store::{MailStore, StoreError, encode_key_for_environment, resolve_data_key};
+use emc2_mail::agent::approve_agent_proposal;
+use emc2_mail::{MailError, MailResult, MailService, MailTransport, start_mcp_server_shared};
+use emc2_store::{
+    BackupPreview, BackupReport, DesktopPlatform, KeySource, MailStore, SafeStorageAdapter,
+    StoreError, proposal_content_digest, resolve_data_key, resolve_desktop_data_key,
+};
 use rune::Waker;
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 
@@ -217,6 +223,129 @@ pub(crate) struct StateSnapshot {
     pub last_sync: Option<i64>,
 }
 
+/// Serialize every provider mutation and sync through the transport object
+/// shared by the backend and MCP server. Provider success/failure ordering is
+/// therefore stable even when MCP work is outside the worker command queue.
+struct SerializingTransport {
+    inner: Arc<dyn MailTransport>,
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl SerializingTransport {
+    fn new(inner: Arc<dyn MailTransport>) -> Self {
+        Self {
+            inner,
+            gate: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl MailTransport for SerializingTransport {
+    fn sync_inbox<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        limit: usize,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<Vec<Mail>>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.sync_inbox(account, limit).await
+        })
+    }
+
+    fn validate_account<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.validate_account(account).await
+        })
+    }
+
+    fn archive_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.archive_remote(account, mail).await
+        })
+    }
+
+    fn set_unread_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        unread: bool,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.set_unread_remote(account, mail, unread).await
+        })
+    }
+
+    fn trash_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.trash_remote(account, mail).await
+        })
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        draft: &'a DraftContent,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::SendResult>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.send_message(account, draft).await
+        })
+    }
+}
+
+fn desktop_platform() -> DesktopPlatform {
+    if cfg!(target_os = "linux") {
+        DesktopPlatform::Linux
+    } else if cfg!(target_os = "macos") {
+        DesktopPlatform::MacOS
+    } else if cfg!(target_os = "windows") {
+        DesktopPlatform::Windows
+    } else {
+        DesktopPlatform::Other
+    }
+}
+
+fn protected_profile_artifacts_exist(path: &std::path::Path) -> bool {
+    ["key.protected", "key.current.json", "key.local"]
+        .iter()
+        .any(|name| path.join(name).exists())
+}
+
+fn resolve_profile_key(
+    path: &std::path::Path,
+    safe_storage: Option<&dyn SafeStorageAdapter>,
+) -> Result<(emc2_store::DataKey, KeySource), BackendError> {
+    if let Ok(explicit) = std::env::var("MAIL_DATA_KEY") {
+        let (key, source) = resolve_data_key(path, Some(&explicit))?;
+        return Ok((key, source));
+    }
+    if let Some(adapter) = safe_storage {
+        return resolve_desktop_data_key(path, desktop_platform(), adapter)
+            .map_err(BackendError::from);
+    }
+    if protected_profile_artifacts_exist(path) {
+        return Err(BackendError(
+            "This profile uses an OS-protected mail key, but no platform safe-storage adapter is available. The key was not replaced.".into(),
+        ));
+    }
+    resolve_data_key(path, None).map_err(BackendError::from)
+}
+
 /// Owns the desktop side of the asynchronous backend. Commands are cheap to
 /// submit from Rune handlers; SQLite, network sync, sending and MCP work all
 /// run on a dedicated Tokio runtime thread.
@@ -225,7 +354,7 @@ pub struct BackendBridge {
     events: mpsc::Receiver<BackendEvent>,
     waker: Arc<Mutex<Option<Waker>>>,
     snapshots: Arc<Mutex<Option<StateSnapshot>>>,
-    store: MailStore,
+    store: Arc<MailStore>,
     profile_dir: PathBuf,
 }
 
@@ -234,8 +363,26 @@ impl BackendBridge {
         let ProfileConfig::IsolatedProfile(path) = profile else {
             return Ok(None);
         };
-        let explicit_key = std::env::var("MAIL_DATA_KEY").ok();
-        let (key, _) = resolve_data_key(path, explicit_key.as_deref())?;
+        let (key, _) = resolve_profile_key(path, None)?;
+        let store = MailStore::open_with_key(path, key)?;
+        Ok(Some(Self::with_transport(
+            store,
+            path.clone(),
+            Arc::new(ProviderDispatch),
+        )))
+    }
+
+    /// Open a profile through the protected-key boundary. The production
+    /// adapter must be supplied by the desktop/platform layer; backend.rs does
+    /// not emulate OS safeStorage or weaken an existing protected profile.
+    pub fn connect_with_safe_storage(
+        profile: &ProfileConfig,
+        safe_storage: &dyn SafeStorageAdapter,
+    ) -> Result<Option<Self>, BackendError> {
+        let ProfileConfig::IsolatedProfile(path) = profile else {
+            return Ok(None);
+        };
+        let (key, _) = resolve_profile_key(path, Some(safe_storage))?;
         let store = MailStore::open_with_key(path, key)?;
         Ok(Some(Self::with_transport(
             store,
@@ -249,6 +396,15 @@ impl BackendBridge {
         profile_dir: PathBuf,
         transport: Arc<dyn MailTransport>,
     ) -> Self {
+        Self::with_shared_store(Arc::new(store), profile_dir, transport)
+    }
+
+    pub fn with_shared_store(
+        store: Arc<MailStore>,
+        profile_dir: PathBuf,
+        transport: Arc<dyn MailTransport>,
+    ) -> Self {
+        let transport: Arc<dyn MailTransport> = Arc::new(SerializingTransport::new(transport));
         let (commands, mut command_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
         let (events, event_rx) = mpsc::channel::<BackendEvent>();
         let waker = Arc::new(Mutex::new(None::<Waker>));
@@ -256,8 +412,7 @@ impl BackendBridge {
             events,
             waker: Arc::clone(&waker),
         };
-        let worker_store = store.clone();
-        let worker_profile = profile_dir.clone();
+        let worker_store = Arc::clone(&store);
         let snapshots = Arc::new(Mutex::new(None));
         let worker_snapshots = Arc::clone(&snapshots);
         thread::Builder::new()
@@ -275,15 +430,18 @@ impl BackendBridge {
                     }
                 };
                 runtime.block_on(async move {
-                    let service = Arc::new(MailService::new(worker_store.clone(), transport));
+                    let service = Arc::new(MailService::new_shared(
+                        Arc::clone(&worker_store),
+                        transport,
+                    ));
                     let mut worker = BackendWorker {
                         store: worker_store,
                         service,
-                        profile_dir: worker_profile,
                         sink,
                         snapshots: worker_snapshots,
                         mcp: None,
                         remote_image_permits: Arc::new(Semaphore::new(6)),
+                        previous_outbox_tick: now_ms(),
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -362,6 +520,38 @@ impl BackendBridge {
         &self.profile_dir
     }
 
+    /// Export a user-passphrase backup. This direct bridge method is the
+    /// backend-owned contract until the UI command enum can carry a passphrase.
+    pub fn export_backup_with_passphrase(
+        &self,
+        passphrase: &str,
+    ) -> Result<emc2_store::BackupExport, BackendError> {
+        self.store
+            .export_backup(passphrase)
+            .map_err(BackendError::from)
+    }
+
+    pub fn preview_backup_with_passphrase(
+        &self,
+        file: &str,
+        passphrase: &str,
+    ) -> Result<BackupPreview, BackendError> {
+        self.store
+            .preview_backup(file, passphrase)
+            .map_err(BackendError::from)
+    }
+
+    pub fn import_preview_backup(
+        &self,
+        file: &str,
+        passphrase: &str,
+        token: &str,
+    ) -> Result<BackupReport, BackendError> {
+        self.store
+            .import_preview_backup(file, passphrase, token)
+            .map_err(BackendError::from)
+    }
+
     /// Read the initial profile once at startup, before the first frame. The
     /// frame loop itself never performs this file or database work.
     pub fn initial_state(&self) -> Result<AppState, BackendError> {
@@ -398,13 +588,13 @@ impl BackendBridge {
 }
 
 struct BackendWorker {
-    store: MailStore,
+    store: Arc<MailStore>,
     service: Arc<MailService>,
-    profile_dir: PathBuf,
     sink: EventSink,
     snapshots: Arc<Mutex<Option<StateSnapshot>>>,
     mcp: Option<emc2_mail::McpServerHandle>,
     remote_image_permits: Arc<Semaphore>,
+    previous_outbox_tick: i64,
 }
 
 impl BackendWorker {
@@ -424,14 +614,8 @@ impl BackendWorker {
 
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
-            BackendCommand::SaveMail(mail) => {
-                self.store.save_mail(&mail).map_err(BackendError::from)
-            }
-            BackendCommand::DeleteMail(id) => self
-                .store
-                .delete_mail(&id)
-                .map(|_| ())
-                .map_err(BackendError::from),
+            BackendCommand::SaveMail(mail) => self.save_mail_provider_backed(mail).await,
+            BackendCommand::DeleteMail(id) => self.trash_mail_provider_backed(&id).await,
             BackendCommand::SaveRule(rule) => {
                 self.store.save_rule(&rule).map_err(BackendError::from)
             }
@@ -466,6 +650,13 @@ impl BackendWorker {
                 return;
             }
             BackendCommand::RemoveAccount(id) => self.remove_account(&id),
+            BackendCommand::SyncAccount(id) => {
+                self.sync_accounts(vec![id]).await;
+                return;
+            }
+            BackendCommand::RenameAccount { account_id, name } => {
+                self.rename_account(&account_id, name)
+            }
             BackendCommand::SaveCommitment(commitment) => self.save_commitment(&commitment),
             BackendCommand::SaveProject(project) => self.save_project(&project),
             BackendCommand::SaveCalendarEvent(event) => self.save_calendar_event(&event),
@@ -473,6 +664,14 @@ impl BackendWorker {
                 .store
                 .save_contact(&contact)
                 .map(|_| ())
+                .map_err(BackendError::from),
+            BackendCommand::SaveComposePreferences(preferences) => self
+                .store
+                .save_compose_preferences(&preferences)
+                .map_err(BackendError::from),
+            BackendCommand::SavePrivacyWords(words) => self
+                .store
+                .save_privacy_words(&words)
                 .map_err(BackendError::from),
             BackendCommand::SyncAll => {
                 self.sync_all().await;
@@ -482,9 +681,14 @@ impl BackendWorker {
                 self.update_mcp(settings).await;
                 return;
             }
-            BackendCommand::ApproveProposal(id) => self.update_proposal(&id, true),
-            BackendCommand::RejectProposal(id) => self.update_proposal(&id, false),
-            BackendCommand::ExportBackup => self.export_backup(),
+            BackendCommand::ApproveProposal(id) => {
+                self.approve_proposal(&id).await;
+                return;
+            }
+            BackendCommand::RejectProposal(id) => self.reject_proposal(&id),
+            BackendCommand::ExportBackup => Err(BackendError(
+                "Backup export requires a user passphrase. The backup UI command does not carry one yet; no unprotected or database-key backup was written.".into(),
+            )),
             BackendCommand::LoadRemoteImage { mail_id, src } => {
                 self.load_remote_image(mail_id, src);
                 return;
@@ -501,6 +705,125 @@ impl BackendWorker {
         if let Err(error) = result {
             self.sink.error(error);
         }
+        // Canonical snapshots are the correction mechanism for optimistic UI
+        // state, including after a provider action is refused or fails.
+        self.publish_snapshot();
+    }
+
+    async fn save_mail_provider_backed(&self, requested: Mail) -> Result<(), BackendError> {
+        let Some(before) = self.store.get_mail(&requested.id)? else {
+            // A command for unknown local mail cannot be a provider mutation.
+            // Keep it cache-local rather than inventing provider state.
+            return self.store.save_mail(&requested).map_err(BackendError::from);
+        };
+        if before.account_id != requested.account_id || before.remote_id != requested.remote_id {
+            return Err(BackendError(
+                "Cached message identity changed. Refresh before acting.".into(),
+            ));
+        }
+        let unread_changed = before.unread != requested.unread;
+        let archive_changed = before.archived != requested.archived;
+        let restore_inbox = before.archived && !requested.archived;
+        if restore_inbox {
+            return Err(BackendError(
+                "Inbox restoration requires a provider restore-inbox transport adapter; no local state was changed.".into(),
+            ));
+        }
+        let labels_changed = before.label_ids != requested.label_ids;
+        if labels_changed && !unread_changed && !archive_changed {
+            return Err(BackendError(
+                "Custom Gmail label mutation requires a provider label transport adapter; no local state was changed.".into(),
+            ));
+        }
+        if let Some(until) = requested.snoozed_until {
+            let now = now_ms();
+            if requested.snoozed_until != before.snoozed_until
+                && (until < now || until > now + 366 * DAY_MS)
+            {
+                return Err(BackendError(
+                    "Choose a snooze time within the next year.".into(),
+                ));
+            }
+        }
+        if requested.handled != before.handled && requested.handled.is_some() {
+            if requested.direction == Some(MailDirection::Sent) {
+                return Err(BackendError("Sent mail cannot be marked handled.".into()));
+            }
+            if requested.archived {
+                return Err(BackendError(
+                    "Archived mail cannot be marked handled. Move it to Inbox first.".into(),
+                ));
+            }
+        }
+
+        let account = self
+            .store
+            .get_account(&before.account_id)?
+            .ok_or_else(|| BackendError("Account not found.".into()))?;
+        // The worker queue serializes UI commands, and SerializingTransport
+        // extends the same ordering to MCP users of this MailService.
+        if unread_changed {
+            self.service
+                .transport()
+                .set_unread_remote(&account, &before, requested.unread)
+                .await?;
+        }
+        if archive_changed {
+            self.service
+                .transport()
+                .archive_remote(&account, &before)
+                .await?;
+        }
+
+        // Provider work is complete. Re-read before writing so a concurrent
+        // local pin/snooze/handled or sync update is not overwritten by the
+        // optimistic snapshot carried in this command.
+        let mut updated = self.store.get_mail(&requested.id)?.ok_or_else(|| {
+            BackendError("Message changed or disappeared after the provider update.".into())
+        })?;
+        if unread_changed {
+            updated.unread = requested.unread;
+            let mut labels = updated.label_ids.unwrap_or_default();
+            labels.retain(|label| label != "UNREAD");
+            if requested.unread {
+                labels.push("UNREAD".into());
+                labels.sort();
+                labels.dedup();
+            }
+            updated.label_ids = Some(labels);
+        }
+        if archive_changed {
+            updated.archived = true;
+            updated.snoozed_until = None;
+            if let Some(labels) = updated.label_ids.as_mut() {
+                labels.retain(|label| label != "INBOX");
+            }
+        }
+        if before.pinned != requested.pinned {
+            updated.pinned = requested.pinned;
+        }
+        if before.snoozed_until != requested.snoozed_until && !archive_changed {
+            updated.snoozed_until = requested.snoozed_until;
+        }
+        if before.handled != requested.handled {
+            updated.handled = requested.handled.clone();
+        }
+        if before.category != requested.category {
+            updated.category = requested.category;
+        }
+        if before.relevance != requested.relevance {
+            updated.relevance = requested.relevance;
+        }
+        if before.reason != requested.reason {
+            updated.reason = requested.reason.clone();
+        }
+        self.store.save_mail(&updated)?;
+        Ok(())
+    }
+
+    async fn trash_mail_provider_backed(&self, id: &str) -> Result<(), BackendError> {
+        self.service.trash_mail(id).await?;
+        Ok(())
     }
 
     fn load_remote_image(&self, mail_id: String, src: String) {
@@ -629,6 +952,36 @@ impl BackendWorker {
             self.sink
                 .emit(BackendEvent::ConnectAccountFinished { error });
         };
+        let email_trimmed = email.trim();
+        if email_trimmed.len() > 320
+            || email_trimmed.chars().any(char::is_whitespace)
+            || email_trimmed.split('@').count() != 2
+            || email_trimmed.split('@').any(str::is_empty)
+        {
+            finish(Some("Enter a valid email address.".into()));
+            return;
+        }
+        if provider != emc2_core::Provider::Gmail
+            && password
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            finish(Some("Enter the provider-issued app password.".into()));
+            return;
+        }
+        if provider == emc2_core::Provider::Imap
+            && (imap_host
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+                || smtp_host
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty()))
+        {
+            finish(Some(
+                "Custom IMAP requires both IMAP and SMTP hosts.".into(),
+            ));
+            return;
+        }
         let accounts = match self.store.list_accounts() {
             Ok(accounts) => accounts,
             Err(error) => {
@@ -636,13 +989,14 @@ impl BackendWorker {
                 return;
             }
         };
-        let existing_id = accounts
+        let existing = accounts
             .iter()
             .find(|account| {
                 account.account.provider == provider
-                    && account.account.email.eq_ignore_ascii_case(&email)
+                    && account.account.email.eq_ignore_ascii_case(email_trimmed)
             })
-            .map(|account| account.account.id.clone());
+            .cloned();
+        let existing_id = existing.as_ref().map(|account| account.account.id.clone());
         let id = match existing_id.or_else(|| {
             (1usize..)
                 .map(|index| format!("acct-local-{index}"))
@@ -658,18 +1012,39 @@ impl BackendWorker {
                 return;
             }
         };
+        let preset = emc2_mail::ProviderPresets::for_provider(provider);
+        let imap_host = imap_host.or_else(|| preset.as_ref().map(|preset| preset.imap_host.into()));
+        let imap_port = imap_port.or_else(|| preset.as_ref().map(|preset| preset.imap_port));
+        let smtp_host = smtp_host.or_else(|| preset.as_ref().map(|preset| preset.smtp_host.into()));
+        let smtp_port = smtp_port.or_else(|| preset.as_ref().map(|preset| preset.smtp_port));
         let account = StoredAccount {
             account: Account {
                 id: id.clone(),
-                email: email.clone(),
-                name,
+                email: existing
+                    .as_ref()
+                    .map(|account| account.account.email.clone())
+                    .unwrap_or_else(|| email_trimmed.to_string()),
+                name: name.or_else(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|account| account.account.name.clone())
+                }),
                 provider,
-                error: None,
-                sync_failure: None,
-                sync_warning: None,
+                error: existing
+                    .as_ref()
+                    .and_then(|account| account.account.error.clone()),
+                sync_failure: existing
+                    .as_ref()
+                    .and_then(|account| account.account.sync_failure.clone()),
+                sync_warning: existing
+                    .as_ref()
+                    .and_then(|account| account.account.sync_warning.clone()),
                 sync_status: None,
             },
-            has_synced: Some(false),
+            has_synced: existing
+                .as_ref()
+                .and_then(|account| account.has_synced)
+                .or(Some(false)),
             credentials: AccountCredentials {
                 refresh_token: None,
                 password,
@@ -677,7 +1052,7 @@ impl BackendWorker {
                 smtp_host,
                 imap_port,
                 smtp_port,
-                username: Some(email),
+                username: Some(email_trimmed.to_string()),
             },
         };
         if let Err(error) = self.service.transport().validate_account(&account).await {
@@ -709,6 +1084,29 @@ impl BackendWorker {
         Ok(())
     }
 
+    fn rename_account(&self, id: &str, name: Option<String>) -> Result<(), BackendError> {
+        let mut stored = self
+            .store
+            .get_account(id)?
+            .ok_or_else(|| BackendError("Account not found.".into()))?;
+        let normalized = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if normalized.is_some_and(|value| value.chars().count() > 80) {
+            return Err(BackendError(
+                "Account names are limited to 80 characters.".into(),
+            ));
+        }
+        if normalized.is_some_and(|value| value.chars().any(char::is_control)) {
+            return Err(BackendError(
+                "Account names cannot contain control characters.".into(),
+            ));
+        }
+        stored.account.name = normalized.map(str::to_string);
+        self.store.save_account(&stored).map_err(BackendError::from)
+    }
+
     fn remove_account(&self, id: &str) -> Result<(), BackendError> {
         let outbox = self.store.list_outbox()?;
         if outbox.iter().any(|entry| {
@@ -718,17 +1116,69 @@ impl BackendWorker {
                 "Wait for this account's in-flight send to finish.".into(),
             ));
         }
-        if !self.store.delete_account(id)? {
+        if self.store.get_account(id)?.is_none() {
             return Err(BackendError("Account not found.".into()));
         }
-        for entry in outbox.iter().filter(|entry| entry.status.account_id == id) {
-            self.store.delete_record(KIND_OUTBOX, &entry.status.id)?;
+        // delete_account owns the mail/label/upload purge. The rest of the
+        // original removal cascade is committed in one surrounding transaction
+        // so partially orphaned account data is not left behind.
+        if !self.store.delete_account(id)? {
+            return Err(StoreError::NotFound("Account not found.".into()).into());
         }
-        for draft in self.store.list_records::<Draft>(KIND_DRAFT)? {
-            if draft.account_id == id {
-                self.store.delete_record(KIND_DRAFT, &draft.id)?;
+        self.store.with_transaction(|session| {
+            for entry in outbox.iter().filter(|entry| entry.status.account_id == id) {
+                session.delete_record(KIND_OUTBOX, &entry.status.id)?;
             }
-        }
+            for draft in session.list_records::<Draft>(KIND_DRAFT)? {
+                if draft.account_id == id {
+                    session.delete_record(KIND_DRAFT, &draft.id)?;
+                }
+            }
+            for rule in session.list_records::<Rule>("rule")? {
+                if rule.account_id.as_deref() == Some(id) {
+                    session.delete_record("rule", &rule.id)?;
+                }
+            }
+            for proposal in session.list_records::<AgentProposal>(KIND_PROPOSAL)? {
+                if proposal.account_id == id {
+                    session.delete_record(KIND_PROPOSAL, &proposal.id)?;
+                }
+            }
+            for contact in session.list_records::<SavedContact>("contact")? {
+                if contact.account_id == id {
+                    session.delete_record("contact", &contact.id)?;
+                }
+            }
+            for recipient in session.list_records::<RecentRecipient>("recipient")? {
+                if recipient.account_id == id {
+                    session.delete_record("recipient", &recipient.id)?;
+                }
+            }
+            for event in session.list_records::<CalendarEvent>("calendarEvent")? {
+                if event.account_id.as_deref() == Some(id) {
+                    session.delete_record("calendarEvent", &event.id)?;
+                }
+            }
+            session.delete_record("coverage", id)?;
+            for mut grant in session.list_records::<AgentGrant>("agent")? {
+                if grant.account_ids.iter().any(|account| account == id) {
+                    grant.account_ids.retain(|account| account != id);
+                    if grant.account_ids.is_empty() {
+                        session.delete_record("agent", &grant.id)?;
+                    } else {
+                        session.put_record("agent", &grant.id, &grant)?;
+                    }
+                }
+            }
+            if let Some(mut compose) =
+                session.get_record::<ComposePreferences>(KIND_COMPOSE, "preferences")?
+                && compose.signatures.remove(id).is_some()
+            {
+                session.put_record(KIND_COMPOSE, "preferences", &compose)?;
+            }
+            Ok(())
+        })?;
+        let _ = self.store.cleanup_uploads(now_ms());
         self.emit_outbox();
         Ok(())
     }
@@ -740,6 +1190,8 @@ impl BackendWorker {
         content: DraftContent,
         due_at: i64,
     ) -> Result<(), BackendError> {
+        self.store
+            .validate_attachment_refs(&account_id, content.attachments.as_deref().unwrap_or(&[]))?;
         let payload = SendPayload {
             account_id: account_id.clone(),
             html: content.html,
@@ -878,24 +1330,53 @@ impl BackendWorker {
     async fn sync_accounts(&mut self, account_ids: Vec<String>) {
         self.sink.emit(BackendEvent::SyncStarted);
         let account_count = account_ids.len();
-        let mut synced = Vec::new();
-        let mut error = None;
-        for account_id in account_ids {
-            match self.service.sync_account(&account_id).await {
-                Ok(mail) => synced.extend(mail),
-                Err(sync_error) => {
-                    error = Some(sync_error.to_string());
-                    break;
+        let deduplicated: Vec<String> = account_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut accounts = Vec::new();
+        for account_id in deduplicated {
+            let Some(mut account) = self.store.get_account(&account_id).unwrap_or(None) else {
+                continue;
+            };
+            account.account.sync_status = Some(SyncStatus::Queued);
+            let _ = self.store.save_account(&account);
+            accounts.push(account);
+        }
+        self.publish_snapshot();
+
+        // The original service keeps at most two provider listings active.
+        // Joining each pair preserves deterministic completion reporting while
+        // still allowing independent account I/O to overlap.
+        let mut errors = Vec::new();
+        let mut message_count = 0usize;
+        for chunk in accounts.chunks(2) {
+            let mut tasks = Vec::new();
+            for account in chunk {
+                let store = Arc::clone(&self.store);
+                let transport = Arc::clone(self.service.transport());
+                let account = account.clone();
+                tasks.push(tokio::spawn(sync_and_record_account(
+                    store, transport, account,
+                )));
+            }
+            for task in tasks {
+                match task.await {
+                    Ok(Ok(count)) => message_count += count,
+                    Ok(Err(sync_error)) => errors.push(sync_error.to_string()),
+                    Err(join_error) => errors.push(format!("Sync task failed: {join_error}")),
                 }
             }
+            self.publish_snapshot();
         }
         let last_sync = self.store.get_last_sync().unwrap_or(None);
         self.publish_snapshot();
         self.sink.emit(BackendEvent::SyncFinished {
             accounts: account_count,
-            messages: synced.len(),
+            messages: message_count,
             last_sync,
-            error,
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
         });
     }
 
@@ -963,10 +1444,19 @@ impl BackendWorker {
     }
 
     async fn start_mcp(&mut self, mut settings: emc2_core::McpSettings) {
+        if settings.enabled && settings.token.as_deref().is_none_or(str::is_empty) {
+            settings.token = Some(format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            ));
+        }
         if self.mcp.is_none() {
-            match start_mcp_server(self.store.clone(), Arc::clone(&self.service), 0).await {
+            match start_mcp_server_shared(Arc::clone(&self.store), Arc::clone(&self.service), 0)
+                .await
+            {
                 Ok(handle) => {
-                    settings.endpoint = Some(handle.endpoint());
+                    settings.endpoint = Some(format!("{}/mcp", handle.endpoint()));
                     self.mcp = Some(handle);
                 }
                 Err(error) => {
@@ -996,60 +1486,187 @@ impl BackendWorker {
         }
     }
 
-    fn update_proposal(&self, id: &str, approve: bool) -> Result<(), BackendError> {
+    async fn approve_proposal(&self, id: &str) {
+        let result = (async {
+            let proposal: AgentProposal = self
+                .store
+                .get_record(KIND_PROPOSAL, id)?
+                .ok_or_else(|| BackendError("Agent proposal not found.".into()))?;
+            let expected = proposal_content_digest(&proposal);
+            approve_agent_proposal(self.store.as_ref(), self.service.as_ref(), id, &expected)
+                .await
+                .map_err(BackendError::from)
+        })
+        .await;
+        match result {
+            Ok(_) => {
+                self.sink
+                    .notice(ToastKind::Success, "Agent action completed.");
+                self.publish_snapshot();
+            }
+            Err(error) => {
+                self.sink.error(error);
+                self.publish_snapshot();
+            }
+        }
+    }
+
+    fn reject_proposal(&self, id: &str) -> Result<(), BackendError> {
         let mut proposal: AgentProposal = self
             .store
             .get_record(KIND_PROPOSAL, id)?
             .ok_or_else(|| BackendError("Agent proposal not found.".into()))?;
-        let now = now_ms();
-        if approve {
-            if proposal.status == AgentProposalStatus::Pending {
-                proposal.status = AgentProposalStatus::Executing;
-            }
-        } else {
-            proposal.status = AgentProposalStatus::Rejected;
-            proposal.receipt = Some(AgentProposalReceipt {
-                at: now,
-                message: "Rejected by user".into(),
-                draft_id: None,
-            });
+        if proposal.status != AgentProposalStatus::Pending {
+            return Err(BackendError("Agent proposal is no longer pending.".into()));
         }
+        proposal.status = AgentProposalStatus::Rejected;
+        proposal.receipt = Some(AgentProposalReceipt {
+            at: now_ms(),
+            message: "Rejected by user".into(),
+            draft_id: None,
+        });
         self.store.save_agent_proposal(&proposal)?;
         Ok(())
     }
 
-    fn export_backup(&self) -> Result<(), BackendError> {
-        let passphrase = encode_key_for_environment(self.store.data_key());
-        let export = self.store.export_backup(&passphrase)?;
-        let backup_dir = self.profile_dir.join("backups");
-        std::fs::create_dir_all(&backup_dir)?;
-        let filename = format!(
-            "emc2-backup-{}-{}.emc2-backup",
-            now_ms(),
-            &export.sha256[..12]
-        );
-        let path = backup_dir.join(&filename);
-        let temporary = backup_dir.join(format!("{filename}.tmp"));
-        {
-            use std::io::Write as _;
-            let mut file = std::fs::File::create(&temporary)?;
-            file.write_all(export.file.as_bytes())?;
-            file.sync_all()?;
+    async fn process_outbox_tick(&mut self) {
+        let now = now_ms();
+        if now < self.previous_outbox_tick || now - self.previous_outbox_tick > 2_000 {
+            match self.hold_pending_outbox_for_review() {
+                Ok(0) => {}
+                Ok(count) => {
+                    self.sink.notice(
+                        ToastKind::Warning,
+                        format!("{count} queued message(s) held after a clock or sleep gap"),
+                    );
+                    self.emit_outbox();
+                }
+                Err(error) => self.sink.error(error),
+            }
         }
-        std::fs::rename(&temporary, &path)?;
-        self.sink.notice(
-            ToastKind::Success,
-            format!("Encrypted backup exported as {filename}"),
+        self.previous_outbox_tick = now;
+        let due = self.store.list_outbox().map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.status.state == OutboxState::Pending
+                            && !entry.status.review
+                            && entry.status.due_at <= now
+                    })
+                    .collect::<Vec<_>>()
+            },
         );
-        Ok(())
+        for entry in due {
+            if let Err(error) = self.dispatch_outbox_entry(&entry).await {
+                self.sink.error(error);
+            }
+            self.emit_outbox();
+        }
     }
 
-    async fn process_outbox_tick(&mut self) {
-        match self.service.process_due_outbox(now_ms()).await {
-            Ok(processed) if processed > 0 => self.emit_outbox(),
-            Ok(_) => {}
-            Err(error) => self.sink.error(error),
+    fn hold_pending_outbox_for_review(&self) -> Result<usize, BackendError> {
+        self.store
+            .with_transaction(|session| {
+                let mut count = 0usize;
+                for mut entry in session.list_records::<OutboxRecord>(KIND_OUTBOX)? {
+                    if entry.status.state == OutboxState::Pending && !entry.status.review {
+                        entry.status.review = true;
+                        entry.status.updated_at = now_ms();
+                        session.put_record(KIND_OUTBOX, &entry.status.id, &entry)?;
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            })
+            .map_err(BackendError::from)
+    }
+
+    async fn dispatch_outbox_entry(&self, entry: &OutboxRecord) -> Result<(), BackendError> {
+        // Persisting Submitting before provider work is the duplicate-send
+        // guard. A later crash therefore becomes Unknown instead of retrying.
+        self.store.mark_outbox_submitting(&entry.status.id)?;
+        let account = self
+            .store
+            .get_account(&entry.status.account_id)?
+            .ok_or_else(|| BackendError("Outbox account not found.".into()))?;
+        let frozen = payload_content(&entry.payload);
+        let (materialized, hold) = match materialize_draft_attachments(
+            self.store.as_ref(),
+            &entry.status.account_id,
+            &frozen,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let warning = error.to_string();
+                self.store
+                    .mark_outbox_failed(&entry.status.id, Some(warning))?;
+                return Ok(());
+            }
+        };
+        let result = self
+            .service
+            .transport()
+            .send_message(&account, &materialized)
+            .await;
+        match result {
+            Ok(send) => {
+                let mut warnings = Vec::new();
+                if let Some(warning) = send.sent_copy_warning {
+                    warnings.push(warning);
+                }
+                if let Some(hold_id) = &hold
+                    && let Err(error) = self.store.release_attachment_hold(Some(hold_id))
+                {
+                    warnings.push(format!(
+                        "Sent copy completed, but attachment hold cleanup failed: {error}"
+                    ));
+                }
+                if let Err(error) = self.store.cleanup_uploads(now_ms()) {
+                    warnings.push(format!("Attachment cleanup failed: {error}"));
+                }
+                for address in entry
+                    .payload
+                    .to
+                    .iter()
+                    .flat_map(|value| value.split(','))
+                    .chain(
+                        entry
+                            .payload
+                            .cc
+                            .as_deref()
+                            .unwrap_or(&[])
+                            .iter()
+                            .flat_map(|value| value.split(',')),
+                    )
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                {
+                    self.store
+                        .record_recent_recipient(&entry.status.account_id, address)?;
+                }
+                self.store.mark_outbox_sent(
+                    &entry.status.id,
+                    (!warnings.is_empty()).then(|| warnings.join(" ")),
+                )?;
+            }
+            Err(error) if error.rejected_before_acceptance() => {
+                if let Some(hold_id) = &hold {
+                    let _ = self.store.release_attachment_hold(Some(hold_id));
+                }
+                let _ = self.store.cleanup_uploads(now_ms());
+                self.store
+                    .mark_outbox_failed(&entry.status.id, Some(error.to_string()))?;
+            }
+            Err(error) => {
+                // Ambiguous transport outcomes deliberately retain the
+                // attachment hold. Automatic retry/recall would risk a duplicate.
+                self.store
+                    .mark_outbox_unknown(&entry.status.id, Some(error.to_string()))?;
+            }
         }
+        Ok(())
     }
 
     fn emit_outbox(&self) {
@@ -1057,6 +1674,197 @@ impl BackendWorker {
             Ok(statuses) => self.sink.emit(BackendEvent::OutboxUpdated(statuses)),
             Err(error) => self.sink.error(error),
         }
+    }
+}
+
+const MIME_ENCODED_LIMIT: usize = 35 * 1024 * 1024;
+
+fn materialize_draft_attachments(
+    store: &MailStore,
+    account_id: &str,
+    content: &DraftContent,
+) -> Result<(DraftContent, Option<String>), StoreError> {
+    store.validate_attachment_refs(account_id, content.attachments.as_deref().unwrap_or(&[]))?;
+    let hold = store.hold_attachments(account_id, content.attachments.as_deref().unwrap_or(&[]))?;
+    let result = (|| {
+        let mut materialized = content.clone();
+        let mut encoded_total = materialized.body.len()
+            + materialized.html.as_deref().unwrap_or("").len()
+            + materialized.subject.len();
+        let mut attachments = materialized.attachments.take().unwrap_or_default();
+        for attachment in &mut attachments {
+            if let DraftAttachment::Stored {
+                filename,
+                content_type,
+                id,
+                ..
+            } = attachment
+            {
+                let bytes = store.upload_bytes(id)?;
+                let content = base64_encode(&bytes);
+                encoded_total += content.len() + filename.len() + content_type.len() + 128;
+                if encoded_total > MIME_ENCODED_LIMIT {
+                    return Err(StoreError::InvalidInput(
+                        "The encoded message exceeds the 35 MiB provider envelope limit.".into(),
+                    ));
+                }
+                *attachment = DraftAttachment::Inline {
+                    filename: filename.clone(),
+                    content_type: content_type.clone(),
+                    content,
+                };
+            } else if let DraftAttachment::Inline { content, .. } = attachment {
+                encoded_total += content.len();
+                if encoded_total > MIME_ENCODED_LIMIT {
+                    return Err(StoreError::InvalidInput(
+                        "The encoded message exceeds the 35 MiB provider envelope limit.".into(),
+                    ));
+                }
+            }
+        }
+        if !attachments.is_empty() {
+            materialized.attachments = Some(attachments);
+        }
+        Ok(materialized)
+    })();
+    match result {
+        Ok(materialized) => Ok((materialized, hold)),
+        Err(error) => {
+            if let Some(hold_id) = &hold {
+                let _ = store.release_attachment_hold(Some(hold_id));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        output.push(ALPHABET[(first >> 2) as usize] as char);
+        output.push(ALPHABET[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            output.push(ALPHABET[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char);
+        } else {
+            output.push('=');
+        }
+        if chunk.len() > 2 {
+            output.push(ALPHABET[(third & 0x3f) as usize] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
+const SYNC_FETCH_LIMIT: usize = 500;
+
+async fn sync_and_record_account(
+    store: Arc<MailStore>,
+    transport: Arc<dyn MailTransport>,
+    account: StoredAccount,
+) -> Result<usize, MailError> {
+    if let Some(mut current) = store.get_account(&account.account.id).ok().flatten()
+        && current.credentials == account.credentials
+    {
+        current.account.sync_status = Some(SyncStatus::Running);
+        let _ = store.save_account(&current);
+    }
+    let result = sync_account_snapshot(&store, &*transport, &account).await;
+    if let Some(mut current) = store.get_account(&account.account.id).ok().flatten()
+        && current.credentials == account.credentials
+    {
+        current.account.sync_status = None;
+        match &result {
+            Ok(_) => {
+                current.account.error = None;
+                current.account.sync_failure = None;
+                current.account.sync_warning = None;
+                current.has_synced = Some(true);
+            }
+            Err(error) => {
+                let failure = sync_failure_for(error);
+                current.account.error = Some(match failure.kind {
+                    SyncFailureKind::Auth => {
+                        "Authentication failed. Replace the account credentials.".into()
+                    }
+                    SyncFailureKind::Access => "The provider denied access to this mailbox.".into(),
+                    SyncFailureKind::Transient => {
+                        "The mail provider connection failed. Retry when it is available.".into()
+                    }
+                    SyncFailureKind::Message => "Some mail could not be read completely.".into(),
+                    SyncFailureKind::Unknown => "Mailbox sync failed.".into(),
+                });
+                current.account.sync_failure = Some(failure);
+            }
+        }
+        let _ = store.save_account(&current);
+    }
+    result
+}
+
+async fn sync_account_snapshot(
+    store: &Arc<MailStore>,
+    transport: &dyn MailTransport,
+    account: &StoredAccount,
+) -> Result<usize, MailError> {
+    let mut fetched = transport.sync_inbox(account, SYNC_FETCH_LIMIT).await?;
+    let rules = store.list_rules()?;
+    let mut present_remote_ids = HashSet::new();
+    let fetched_count = fetched.len();
+    for mail in &mut fetched {
+        present_remote_ids.insert(mail.remote_id.clone());
+        let exists = store.get_mail(&mail.id)?.is_some();
+        if !exists {
+            apply_sort_decision(mail, &sort_mail_local(mail, &rules));
+        }
+        store.upsert_synced_mail(mail)?;
+    }
+    if fetched_count < SYNC_FETCH_LIMIT {
+        store.archive_missing_received_mail(&account.account.id, &present_remote_ids)?;
+    }
+    store.set_last_sync(now_ms())?;
+    Ok(fetched_count)
+}
+
+fn sync_failure_for(error: &MailError) -> SyncFailure {
+    let (kind, phase) = match error {
+        MailError::Permission | MailError::McpDisabled => {
+            (SyncFailureKind::Access, SyncFailurePhase::Auth)
+        }
+        MailError::InvalidInput(_) | MailError::Rejected(_) => {
+            (SyncFailureKind::Access, SyncFailurePhase::Auth)
+        }
+        MailError::NotFound(_) | MailError::Parse | MailError::ParseLimit | MailError::Json(_) => {
+            (SyncFailureKind::Message, SyncFailurePhase::Read)
+        }
+        MailError::Conflict(_) => (SyncFailureKind::Unknown, SyncFailurePhase::Sync),
+        MailError::Transport(_)
+        | MailError::Unavailable(_)
+        | MailError::Http(_)
+        | MailError::Io(_)
+        | MailError::Join => (SyncFailureKind::Transient, SyncFailurePhase::Connect),
+        MailError::Store(_) => (SyncFailureKind::Unknown, SyncFailurePhase::Sync),
+    };
+    SyncFailure {
+        kind,
+        phase,
+        code: failure_code_name(kind).into(),
+        status: None,
+    }
+}
+
+fn failure_code_name(kind: SyncFailureKind) -> &'static str {
+    match kind {
+        SyncFailureKind::Auth => "AUTH",
+        SyncFailureKind::Access => "ACCESS",
+        SyncFailureKind::Transient => "TRANSIENT",
+        SyncFailureKind::Message => "MESSAGE",
+        SyncFailureKind::Unknown => "UNKNOWN",
     }
 }
 
@@ -1152,14 +1960,14 @@ mod tests {
     fn backend_executes_commands_persists_and_emits_events() {
         let dir = test_profile("commands");
         let (key, _) = resolve_data_key(&dir, None).expect("create test key");
-        let store = MailStore::open_with_key(&dir, key).expect("open test store");
+        let store = Arc::new(MailStore::open_with_key(&dir, key).expect("open test store"));
         let mut dataset = SyntheticDataset::demo();
         dataset.outbox.clear();
         store
             .seed_dataset(&dataset)
             .expect("seed synthetic dataset");
-        let bridge = BackendBridge::with_transport(
-            store.clone(),
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
             dir.clone(),
             Arc::new(MockTransport::new()),
         );
@@ -1263,10 +2071,10 @@ mod tests {
     fn invalid_connect_is_not_saved_or_synced() {
         let dir = test_profile("invalid-connect");
         let (key, _) = resolve_data_key(&dir, None).expect("create test key");
-        let store = MailStore::open_with_key(&dir, key).expect("open test store");
+        let store = Arc::new(MailStore::open_with_key(&dir, key).expect("open test store"));
         let transport = Arc::new(MockTransport::new());
         transport.set_sync_error(Some("authentication failed".into()));
-        let bridge = BackendBridge::with_transport(store.clone(), dir, transport);
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
 
         bridge
             .send(BackendCommand::ConnectAccount {
@@ -1308,5 +2116,174 @@ mod tests {
             store.list_accounts().expect("list accounts").is_empty(),
             "invalid account must not be saved"
         );
+    }
+
+    fn synthetic_store(name: &str) -> (Arc<MailStore>, PathBuf) {
+        let dir = test_profile(name);
+        let (key, _) = resolve_data_key(&dir, None).expect("create test key");
+        let store = Arc::new(MailStore::open_with_key(&dir, key).expect("open test store"));
+        let mut dataset = SyntheticDataset::demo();
+        dataset.outbox.clear();
+        store
+            .seed_dataset(&dataset)
+            .expect("seed synthetic dataset");
+        for mut account in store.list_accounts().expect("accounts") {
+            account.has_synced = Some(true);
+            store.save_account(&account).expect("mark account synced");
+        }
+        (store, dir)
+    }
+
+    #[test]
+    fn provider_archive_failure_does_not_commit_local_archive() {
+        let (store, dir) = synthetic_store("archive-failure");
+        let transport = Arc::new(MockTransport::new());
+        transport.set_archive_error(Some("synthetic archive loss".into()));
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| !mail.archived)
+            .expect("inbox mail");
+        mail.archived = true;
+        bridge
+            .send(BackendCommand::SaveMail(mail.clone()))
+            .expect("save command accepted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_error = false;
+        while !saw_error {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "provider failure was not reported");
+            if let Some(BackendEvent::Notice { message, .. }) = bridge.recv_event(remaining) {
+                saw_error = message.contains("synthetic archive loss");
+            }
+        }
+        assert!(
+            !store
+                .get_mail(&mail.id)
+                .expect("read mail")
+                .expect("mail exists")
+                .archived,
+            "provider failure must not commit local archive state"
+        );
+    }
+
+    #[test]
+    fn sync_reconciles_missing_mail_and_preserves_local_review_state() {
+        let (store, dir) = synthetic_store("sync-reconcile");
+        let account = store
+            .list_accounts()
+            .expect("accounts")
+            .into_iter()
+            .next()
+            .expect("account");
+        let mut kept = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| mail.account_id == account.account.id && !mail.archived)
+            .expect("kept mail");
+        kept.pinned = Some(true);
+        kept.snoozed_until = Some(now_ms() + 60_000);
+        store.save_mail(&kept).expect("save local state");
+        let missing = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| {
+                mail.account_id == account.account.id && mail.id != kept.id && !mail.archived
+            })
+            .expect("missing remote mail");
+        let mut incoming = kept.clone();
+        incoming.subject = "provider refresh".into();
+        let transport = Arc::new(MockTransport::with_inbox(vec![incoming]));
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        bridge.send(BackendCommand::SyncAll).expect("sync accepted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "sync did not finish");
+            match bridge.recv_event(remaining) {
+                Some(BackendEvent::SyncFinished { error, .. }) => {
+                    assert_eq!(error, None);
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let kept_after = store.get_mail(&kept.id).expect("read").expect("kept");
+        assert_eq!(kept_after.pinned, Some(true));
+        assert_eq!(kept_after.snoozed_until, kept.snoozed_until);
+        assert!(
+            store
+                .get_mail(&missing.id)
+                .expect("read")
+                .expect("missing")
+                .archived,
+            "complete listings archive cached mail absent from the provider"
+        );
+    }
+
+    #[test]
+    fn stored_attachment_is_materialized_and_held_for_send_preparation() {
+        let (store, _dir) = synthetic_store("attachment-materialize");
+        let account_id = store
+            .list_accounts()
+            .expect("accounts")
+            .first()
+            .expect("account")
+            .account
+            .id
+            .clone();
+        let upload = store
+            .store_upload_bytes(
+                &account_id,
+                "proof.txt",
+                "text/plain",
+                vec![b"synthetic bytes".to_vec()],
+                1024,
+            )
+            .expect("store upload");
+        let mut content = DraftContent {
+            html: None,
+            invitation: None,
+            cc: None,
+            bcc: None,
+            attachments: Some(vec![upload]),
+            to: vec!["person@example.org".into()],
+            subject: "attachment".into(),
+            body: "body".into(),
+            in_reply_to: None,
+            thread_id: None,
+            references: None,
+            send_unknown: None,
+        };
+        let (materialized, hold) =
+            materialize_draft_attachments(store.as_ref(), &account_id, &content)
+                .expect("materialize");
+        assert!(hold.is_some());
+        let Some(attachments) = &materialized.attachments else {
+            panic!("attachments missing");
+        };
+        match &attachments[0] {
+            DraftAttachment::Inline {
+                content: encoded, ..
+            } => {
+                assert_eq!(encoded, "c3ludGhldGljIGJ5dGVz");
+            }
+            DraftAttachment::Stored { .. } => panic!("stored reference was not materialized"),
+        }
+        content.attachments = Some(vec![DraftAttachment::Stored {
+            filename: "missing.txt".into(),
+            content_type: "text/plain".into(),
+            id: "missing-upload".into(),
+            size: 1,
+        }]);
+        assert!(materialize_draft_attachments(store.as_ref(), &account_id, &content).is_err());
+        store
+            .release_attachment_hold(hold.as_deref())
+            .expect("release test hold");
     }
 }

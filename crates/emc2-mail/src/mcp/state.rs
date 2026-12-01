@@ -4,18 +4,23 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use emc2_core::{AgentGrant, AgentTool, Commitment, CommitmentStatus, DraftContent, Mail, Project};
+use emc2_core::{
+    AgentAction, AgentGrant, AgentPayload, AgentProposalPayload, AgentTool, Commitment,
+    CommitmentStatus, Mail, MailPrivacyInput, PrivacyAccount, Project, collect_mail_private_names,
+    compile_mail_search, redact_address, redact_sender_name, redact_text,
+};
 use emc2_store::MailStore;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::actions::MailService;
+use crate::agent::{conversation, propose_agent_action};
 use crate::error::MailError;
 
 #[derive(Clone)]
 pub(crate) struct McpState {
-    pub store: MailStore,
+    pub store: Arc<MailStore>,
     pub service: Arc<MailService>,
 }
 
@@ -28,7 +33,7 @@ enum Auth {
 impl Auth {
     fn tool_allowed(&self, tool: &str) -> bool {
         match self {
-            Self::Master => true,
+            Self::Master => tool == "get_connection_status",
             Self::Agent(grant) => grant
                 .tools
                 .iter()
@@ -38,7 +43,7 @@ impl Auth {
 
     fn account_allowed(&self, account_id: &str) -> bool {
         match self {
-            Self::Master => true,
+            Self::Master => false,
             Self::Agent(grant) => grant
                 .account_ids
                 .iter()
@@ -75,6 +80,7 @@ fn tool_name(tool: AgentTool) -> &'static str {
 }
 
 const TOOLS: &[&str] = &[
+    "get_connection_status",
     "list_accounts",
     "list_emails",
     "search_emails",
@@ -172,8 +178,100 @@ fn public_account(account: &emc2_core::StoredAccount) -> Value {
     })
 }
 
+fn redaction_names(state: &McpState, auth: &Auth, mails: &[Mail]) -> Vec<String> {
+    let stored = state
+        .store
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|account| auth.account_allowed(&account.account.id))
+        .collect::<Vec<_>>();
+    let accounts = stored
+        .iter()
+        .map(|account| PrivacyAccount {
+            email: &account.account.email,
+            name: account.account.name.as_deref(),
+        })
+        .collect::<Vec<_>>();
+    let inputs = mails
+        .iter()
+        .map(|mail| MailPrivacyInput {
+            sender: mail.sender.clone(),
+            address: mail.address.clone(),
+            to: mail.to.clone(),
+            cc: mail.cc.clone().unwrap_or_default(),
+            reply_to: mail.reply_to.clone().unwrap_or_default(),
+            direction: mail.direction,
+        })
+        .collect::<Vec<_>>();
+    collect_mail_private_names(&accounts, &inputs)
+}
+
+fn redact_recipient_list(value: &str, names: &[String]) -> String {
+    value
+        .split(',')
+        .map(|part| {
+            let whitespace = part.len() - part.trim_start().len();
+            let (leading, rest) = part.split_at(whitespace);
+            format!("{leading}{}", redact_address(rest.trim_end(), names))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn shaped_mail(mail: &Mail, names: Option<&[String]>) -> Value {
+    if let Some(names) = names {
+        let mut value = serde_json::to_value(mail).unwrap_or_else(|_| json!({"id":mail.id}));
+        let address = redact_address(&mail.address, names);
+        let sender = redact_sender_name(&mail.sender, names);
+        value["address"] = json!(address);
+        value["addressPattern"] = json!("email");
+        value["sender"] = json!(sender);
+        value["to"] = json!(redact_recipient_list(&mail.to, names));
+        if let Some(cc) = &mail.cc {
+            value["cc"] = json!(redact_recipient_list(cc, names));
+        }
+        if let Some(reply_to) = &mail.reply_to {
+            value["replyTo"] = json!(redact_address(reply_to, names));
+        }
+        value["subject"] = json!(redact_text(&mail.subject, names));
+        value["preview"] = json!(redact_text(&mail.preview, names));
+        value["body"] = json!(redact_text(&mail.body, names));
+        if let Some(Some(html)) = &mail.html {
+            value["html"] = json!(redact_text(html, names));
+        }
+        if let Some(handled) = &mail.handled {
+            let mut handled_value = serde_json::to_value(handled).unwrap_or(Value::Null);
+            if let Some(reason) = &handled.reason {
+                handled_value["reason"] = json!(redact_text(reason, names));
+            }
+            value["handled"] = handled_value;
+        }
+        // Header lines can contain unredacted display names and are not part of
+        // the MCP redaction contract.
+        value
+            .as_object_mut()
+            .map(|object| object.remove("rawHeaders"));
+        value
+    } else {
+        serde_json::to_value(mail).unwrap_or_else(|_| json!({"id":mail.id}))
+    }
+}
+
 fn redacted_mail(mail: &Mail) -> Value {
-    serde_json::to_value(mail).unwrap_or_else(|_| json!({"id":mail.id}))
+    shaped_mail(mail, None)
+}
+
+fn shaped_mails(state: &McpState, auth: &Auth, mails: &[Mail], redact: bool) -> Vec<Value> {
+    if redact {
+        let names = redaction_names(state, auth, mails);
+        mails
+            .iter()
+            .map(|mail| shaped_mail(mail, Some(&names)))
+            .collect()
+    } else {
+        mails.iter().map(redacted_mail).collect()
+    }
 }
 
 fn tool_schema(name: &str) -> Value {
@@ -181,8 +279,12 @@ fn tool_schema(name: &str) -> Value {
         "read_email" | "get_thread" | "archive_email" | "mark_read" | "mark_handled" => {
             json!({"emailId":{"type":"string"}})
         }
-        "search_emails" => json!({"query":{"type":"string"},"accountId":{"type":"string"}}),
-        "list_emails" => json!({"accountId":{"type":"string"},"limit":{"type":"number"}}),
+        "search_emails" => {
+            json!({"query":{"type":"string"},"accountId":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"},"redact":{"type":"boolean"}})
+        }
+        "list_emails" => {
+            json!({"accountId":{"type":"string"},"limit":{"type":"number"},"offset":{"type":"number"},"redact":{"type":"boolean"},"category":{"type":"string"},"unread":{"type":"boolean"},"pinned":{"type":"boolean"},"view":{"type":"string","enum":["inbox","sent","all"]}})
+        }
         "reply_to_email" => json!({"emailId":{"type":"string"},"body":{"type":"string"}}),
         "propose_draft" => {
             json!({"accountId":{"type":"string"},"to":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body":{"type":"string"}})
@@ -251,6 +353,33 @@ async fn call_tool(
         return Err(MailError::Permission);
     }
     match name {
+        "get_connection_status" => {
+            let authenticated = match auth {
+                Auth::Master => "connection",
+                Auth::Agent(_) => "agent",
+            };
+            let accounts = auth
+                .agent()
+                .map(|grant| grant.account_ids.len())
+                .unwrap_or(0);
+            let tools = auth
+                .agent()
+                .map(|grant| {
+                    grant
+                        .tools
+                        .iter()
+                        .map(|tool| tool_name(*tool))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "server": {"name":"emc2","version":env!("CARGO_PKG_VERSION")},
+                "protocolVersion":"2025-11-25",
+                "authenticatedAs":authenticated,
+                "capabilities":{"tools":{}},
+                "permissions":{"grantedTools":tools,"accounts":accounts,"send":false}
+            }))
+        }
         "list_accounts" => {
             let accounts = state.store.list_accounts()?;
             Ok(json!(
@@ -271,28 +400,22 @@ async fn call_tool(
             let limit = arg(&args, "limit", "limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
-                .min(200) as usize;
-            let mut summaries = state.store.list_mail_summaries()?;
-            summaries.retain(|mail| {
-                auth.account_allowed(&mail.account_id)
-                    && account_filter
-                        .as_ref()
-                        .is_none_or(|account| account == &mail.account_id)
-            });
-            summaries.truncate(limit);
-            Ok(json!(summaries))
-        }
-        "search_emails" => {
-            let query = arg_string(&args, "query", "query")
-                .unwrap_or_default()
-                .to_lowercase();
-            let account_filter = arg_string(&args, "account_id", "accountId");
-            if let Some(account) = &account_filter
-                && !auth.account_allowed(account)
-            {
-                return Err(MailError::Permission);
-            }
-            let mut matches = state
+                .clamp(1, 100) as usize;
+            let offset = arg(&args, "offset", "offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(10_000) as usize;
+            let view = arg_string(&args, "view", "view").unwrap_or_else(|| "inbox".into());
+            let unread_only = arg(&args, "unread", "unread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pinned_only = arg(&args, "pinned", "pinned")
+                .or_else(|| arg(&args, "pinned_only", "pinnedOnly"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let category = arg_string(&args, "category", "category");
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut mails = state
                 .store
                 .list_mails()?
                 .into_iter()
@@ -302,57 +425,181 @@ async fn call_tool(
                         .as_ref()
                         .is_none_or(|account| account == &mail.account_id)
                 })
+                .filter(|mail| match view.as_str() {
+                    "sent" => mail.direction == Some(emc2_core::MailDirection::Sent),
+                    "all" => true,
+                    _ => !mail.archived && mail.snoozed_until.is_none_or(|at| at <= now),
+                })
+                .filter(|mail| !unread_only || mail.unread)
+                .filter(|mail| !pinned_only || mail.pinned == Some(true))
                 .filter(|mail| {
-                    query.is_empty()
-                        || format!(
-                            "{} {} {} {}",
-                            mail.sender, mail.subject, mail.preview, mail.body
-                        )
-                        .to_lowercase()
-                        .contains(&query)
+                    category.as_ref().is_none_or(|wanted| {
+                        serde_json::to_value(mail.category)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            == Some(wanted.clone())
+                    })
                 })
                 .collect::<Vec<_>>();
-            matches.truncate(100);
-            Ok(json!(matches.iter().map(redacted_mail).collect::<Vec<_>>()))
+            mails.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.id.cmp(&b.id)));
+            let count = mails.len();
+            let page: Vec<_> = mails.into_iter().skip(offset).take(limit).collect();
+            let redact = arg(&args, "redact", "redact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(
+                json!({"emails":shaped_mails(state,auth,&page,redact),"count":count,"offset":offset,"limit":limit}),
+            )
+        }
+        "search_emails" => {
+            let query = arg_string(&args, "query", "query").unwrap_or_default();
+            if query.len() > 8192 {
+                return Err(MailError::InvalidInput(
+                    "Invalid search. Check quotes, fields, and dates.".into(),
+                ));
+            }
+            let account_filter = arg_string(&args, "account_id", "accountId");
+            if let Some(account) = &account_filter
+                && !auth.account_allowed(account)
+            {
+                return Err(MailError::Permission);
+            }
+            let accounts: Vec<_> = state
+                .store
+                .list_accounts()?
+                .into_iter()
+                .map(|account| account.account)
+                .collect();
+            let exact = compile_mail_search(&query, &accounts, false);
+            if exact.error().is_some() {
+                return Err(MailError::InvalidInput(
+                    "Invalid search. Check quotes, fields, and dates.".into(),
+                ));
+            }
+            let granted: Vec<_> = state
+                .store
+                .list_mails()?
+                .into_iter()
+                .filter(|mail| auth.account_allowed(&mail.account_id))
+                .collect();
+            let exact_hits = granted.iter().filter(|mail| exact.matches(mail)).count();
+            let (compiled, typo_fallback) = if exact_hits == 0 && exact.typo_eligible() {
+                let fuzzy = compile_mail_search(&query, &accounts, true);
+                if granted.iter().any(|mail| fuzzy.matches(mail)) {
+                    (fuzzy, true)
+                } else {
+                    (exact, false)
+                }
+            } else {
+                (exact, false)
+            };
+            let limit = arg(&args, "limit", "limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 100) as usize;
+            let offset = arg(&args, "offset", "offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(10_000) as usize;
+            let unread_only = arg(&args, "unread", "unread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pinned_only = arg(&args, "pinned", "pinned")
+                .or_else(|| arg(&args, "pinned_only", "pinnedOnly"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut matches = granted
+                .into_iter()
+                .filter(|mail| compiled.matches(mail))
+                .filter(|mail| {
+                    account_filter
+                        .as_ref()
+                        .is_none_or(|account| account == &mail.account_id)
+                })
+                .filter(|mail| !unread_only || mail.unread)
+                .filter(|mail| !pinned_only || mail.pinned == Some(true))
+                .collect::<Vec<_>>();
+            matches.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.id.cmp(&b.id)));
+            let count = matches.len();
+            let page: Vec<_> = matches.into_iter().skip(offset).take(limit).collect();
+            let redact = arg(&args, "redact", "redact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(
+                json!({"emails":shaped_mails(state,auth,&page,redact),"count":count,"offset":offset,"limit":limit,"typoFallback":typo_fallback}),
+            )
         }
         "read_email" => {
             let id = arg_string(&args, "email_id", "emailId")
                 .ok_or_else(|| MailError::InvalidInput("emailId is required".into()))?;
-            Ok(redacted_mail(&require_mail(state, auth, &id)?))
+            let mail = require_mail(state, auth, &id)?;
+            let redact = arg(&args, "redact", "redact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(
+                shaped_mails(state, auth, std::slice::from_ref(&mail), redact)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null),
+            )
         }
         "get_thread" => {
             let id = arg_string(&args, "email_id", "emailId")
                 .ok_or_else(|| MailError::InvalidInput("emailId is required".into()))?;
-            let mail = require_mail(state, auth, &id)?;
-            let messages = state
-                .store
-                .list_mails()?
-                .into_iter()
-                .filter(|candidate| candidate.account_id == mail.account_id)
-                .filter(|candidate| {
-                    candidate.id == mail.id
-                        || (mail.thread_id.is_some() && candidate.thread_id == mail.thread_id)
-                        || candidate.message_id.is_some()
-                            && candidate.message_id == mail.in_reply_to
-                        || candidate.in_reply_to.is_some()
-                            && candidate.in_reply_to == mail.message_id
-                })
-                .collect::<Vec<_>>();
-            Ok(
-                json!({"messages":messages.iter().map(redacted_mail).collect::<Vec<_>>() ,"evidence":"Local evidence only."}),
-            )
+            require_mail(state, auth, &id)?;
+            let result = conversation(&state.store, &id)?;
+            let redact = arg(&args, "redact", "redact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if redact {
+                let names = redaction_names(state, auth, &result.messages);
+                let mut coverage = serde_json::to_value(&result.coverage)?;
+                if let Some(error) = result
+                    .coverage
+                    .as_ref()
+                    .and_then(|coverage| coverage.error.as_ref())
+                {
+                    coverage["error"] = json!(redact_text(error, &names));
+                }
+                return Ok(json!({
+                    "emails": result.messages.iter().map(|mail| shaped_mail(mail, Some(&names))).collect::<Vec<_>>(),
+                    "gaps": result.gaps.iter().map(|gap| redact_text(gap, &names)).collect::<Vec<_>>(),
+                    "coverage": coverage,
+                }));
+            }
+            Ok(json!({
+                "emails": result.messages.iter().map(redacted_mail).collect::<Vec<_>>(),
+                "gaps": result.gaps,
+                "coverage": result.coverage,
+            }))
         }
         "archive_email" => {
             let id = arg_string(&args, "email_id", "emailId")
                 .ok_or_else(|| MailError::InvalidInput("emailId is required".into()))?;
             require_mail(state, auth, &id)?;
-            Ok(redacted_mail(&state.service.archive_mail(&id).await?))
+            let agent = auth.agent().ok_or(MailError::Permission)?;
+            Ok(json!(propose_agent_action(
+                &state.store,
+                &agent.id,
+                AgentAction::Archive,
+                AgentProposalPayload::Mail { mail_id: id },
+                None,
+                Some("mcp".into())
+            )?))
         }
         "mark_read" => {
             let id = arg_string(&args, "email_id", "emailId")
                 .ok_or_else(|| MailError::InvalidInput("emailId is required".into()))?;
             require_mail(state, auth, &id)?;
-            Ok(redacted_mail(&state.service.set_unread(&id, false).await?))
+            let agent = auth.agent().ok_or(MailError::Permission)?;
+            Ok(json!(propose_agent_action(
+                &state.store,
+                &agent.id,
+                AgentAction::Read,
+                AgentProposalPayload::Mail { mail_id: id },
+                None,
+                Some("mcp".into())
+            )?))
         }
         "mark_handled" => {
             let id = arg_string(&args, "email_id", "emailId")
@@ -367,24 +614,20 @@ async fn call_tool(
             ))
         }
         "reply_to_email" => {
-            if !state.store.get_mcp_settings()?.allow_sending {
-                return Err(MailError::Permission);
-            }
             let id = arg_string(&args, "email_id", "emailId")
                 .ok_or_else(|| MailError::InvalidInput("emailId is required".into()))?;
-            let body = arg_string(&args, "body", "body").unwrap_or_default();
+            let body = arg_string(&args, "body", "body")
+                .filter(|body| !body.trim().is_empty() && body.len() <= 1_000_000)
+                .ok_or_else(|| MailError::InvalidInput("body is required".into()))?;
             let mail = require_mail(state, auth, &id)?;
-            let account = state
-                .store
-                .get_account(&mail.account_id)?
-                .ok_or_else(|| MailError::NotFound("Account not found.".into()))?;
             let mut references = mail.references.clone().unwrap_or_default();
             if let Some(message_id) = &mail.message_id
                 && !references.contains(message_id)
             {
                 references.push(message_id.clone());
             }
-            let draft = DraftContent {
+            let payload = AgentPayload {
+                account_id: mail.account_id.clone(),
                 html: None,
                 invitation: None,
                 cc: None,
@@ -406,17 +649,15 @@ async fn call_tool(
                 references: (!references.is_empty()).then_some(references),
                 send_unknown: None,
             };
-            let result = state
-                .service
-                .transport()
-                .send_message(&account, &draft)
-                .await?;
-            for recipient in &draft.to {
-                let _ = state
-                    .store
-                    .record_recent_recipient(&account.account.id, recipient);
-            }
-            Ok(json!({"messageId":result.message_id,"sentCopyWarning":result.sent_copy_warning}))
+            let agent = auth.agent().ok_or(MailError::Permission)?;
+            Ok(json!(propose_agent_action(
+                &state.store,
+                &agent.id,
+                AgentAction::Send,
+                AgentProposalPayload::Draft(Box::new(payload)),
+                Some(mail.id),
+                Some("mcp".into()),
+            )?))
         }
         "propose_draft" => {
             let account_id = arg_string(&args, "account_id", "accountId")
@@ -424,7 +665,8 @@ async fn call_tool(
             if !auth.account_allowed(&account_id) {
                 return Err(MailError::Permission);
             }
-            let content = DraftContent {
+            let payload = AgentPayload {
+                account_id,
                 html: arg_string(&args, "html", "html"),
                 invitation: None,
                 cc: arg(&args, "cc", "cc").and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -435,12 +677,22 @@ async fn call_tool(
                     .unwrap_or_default(),
                 subject: arg_string(&args, "subject", "subject").unwrap_or_default(),
                 body: arg_string(&args, "body", "body").unwrap_or_default(),
-                in_reply_to: None,
-                thread_id: None,
-                references: None,
+                in_reply_to: arg_string(&args, "in_reply_to", "inReplyTo"),
+                thread_id: arg_string(&args, "thread_id", "threadId"),
+                references: arg(&args, "references", "references")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
                 send_unknown: None,
             };
-            Ok(json!(state.store.create_draft(&account_id, content)?))
+            let source_mail_id = arg_string(&args, "source_mail_id", "sourceMailId");
+            let agent = auth.agent().ok_or(MailError::Permission)?;
+            Ok(json!(propose_agent_action(
+                &state.store,
+                &agent.id,
+                AgentAction::Draft,
+                AgentProposalPayload::Draft(Box::new(payload)),
+                source_mail_id,
+                Some("mcp".into()),
+            )?))
         }
         "list_projects" => Ok(json!(state.store.list_projects()?)),
         "list_commitments" => Ok(json!(state.store.list_commitments()?)),
@@ -601,7 +853,7 @@ pub(crate) async fn handle_mcp(
         ),
         "tools/list" => rpc_result(
             id,
-            json!({"tools":TOOLS.iter().filter(|tool| auth.tool_allowed(tool)).map(|tool| tool_schema(tool)).collect::<Vec<_>>()}),
+            json!({"tools":TOOLS.iter().map(|tool| tool_schema(tool)).collect::<Vec<_>>()}),
         ),
         "tools/call" => {
             let Some(params) = request.get("params") else {

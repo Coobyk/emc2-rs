@@ -5,17 +5,19 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use emc2_core::{
-    AgentProposal, ComposePreferences, ComposeTemplate, Draft, Mail, MailHandled, ProjectDecision,
-    Provider, Rule, sha256_hex,
+    AgentProposal, ComposePreferences, ComposeTemplate, Draft, DraftAttachment, Mail, MailHandled,
+    ProjectDecision, Provider, Rule, sha256_hex,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
+use crate::attachments::{ATTACHMENT_BYTES, restore_backup_upload_tx};
 use crate::error::StoreError;
 use crate::store::{
-    KIND_COMMITMENT, KIND_COMPOSE, KIND_DECISION, KIND_DRAFT, KIND_MAIL, KIND_PROJECT,
-    KIND_PROPOSAL, KIND_RULE, MailStore, get_record_tx, list_records_tx, put_mail_tx,
+    BackupPreviewState, KIND_COMMITMENT, KIND_COMPOSE, KIND_DECISION, KIND_DRAFT, KIND_MAIL,
+    KIND_PROJECT, KIND_PROPOSAL, KIND_RULE, MailStore, get_record_tx, list_records_tx, put_mail_tx,
 };
 
 pub const BACKUP_MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -98,6 +100,15 @@ pub struct BackupExport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BackupPreview {
+    pub report: BackupReport,
+    pub token: String,
+    pub digest: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupReport {
     pub manifest: BackupManifest,
     pub added: BTreeMap<String, usize>,
@@ -159,6 +170,164 @@ fn push_record<T: Serialize>(
     Ok(())
 }
 
+fn check_backup_content(content: &str) -> Result<usize, StoreError> {
+    let bytes = BASE64.decode(content).map_err(|_| invalid_backup())?;
+    if BASE64.encode(&bytes) != content || bytes.len() > ATTACHMENT_BYTES {
+        return Err(invalid_backup());
+    }
+    Ok(bytes.len())
+}
+
+fn export_attachment_object(
+    store: &MailStore,
+    item: &mut Value,
+    account_id: &str,
+) -> Result<(), StoreError> {
+    let file: DraftAttachment =
+        serde_json::from_value(item.clone()).map_err(|_| invalid_backup())?;
+    match file {
+        DraftAttachment::Stored {
+            id,
+            filename,
+            content_type,
+            size,
+        } => {
+            let reference = DraftAttachment::Stored {
+                id,
+                filename,
+                content_type,
+                size,
+            };
+            let content = store.backup_upload_content(account_id, &reference)?;
+            let object = item.as_object_mut().ok_or_else(invalid_backup)?;
+            object.remove("id");
+            object.remove("size");
+            object.insert("content".into(), Value::String(content));
+        }
+        DraftAttachment::Inline { content, .. } => {
+            check_backup_content(&content)?;
+        }
+    }
+    Ok(())
+}
+
+fn export_attachments(
+    store: &MailStore,
+    object: &mut serde_json::Map<String, Value>,
+    account_id: &str,
+) -> Result<(), StoreError> {
+    let Some(items) = object.get_mut("attachments").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if items.len() > 20 {
+        return Err(invalid_backup());
+    }
+    for item in items {
+        export_attachment_object(store, item, account_id)?;
+    }
+    Ok(())
+}
+
+fn portable_backup_record<T: Serialize>(
+    store: &MailStore,
+    kind: &str,
+    value: &T,
+) -> Result<Value, StoreError> {
+    let mut value = serde_json::to_value(value)?;
+    if kind == KIND_DRAFT {
+        let object = value.as_object_mut().ok_or_else(invalid_backup)?;
+        let account_id = object
+            .get("accountId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        export_attachments(store, object, &account_id)?;
+    }
+    if kind == KIND_PROPOSAL {
+        let object = value.as_object_mut().ok_or_else(invalid_backup)?;
+        if let Some(payload) = object.get_mut("payload").and_then(Value::as_object_mut) {
+            let account_id = payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            export_attachments(store, payload, &account_id)?;
+        }
+    }
+    Ok(value)
+}
+
+fn restore_backup_attachments(
+    session: &crate::store::StoreSession<'_, '_>,
+    object: &mut serde_json::Map<String, Value>,
+    account_id: &str,
+) -> Result<(), StoreError> {
+    let Some(items) = object.get_mut("attachments").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if items.len() > 20 {
+        return Err(invalid_backup());
+    }
+    let mut total = 0usize;
+    for item in items {
+        let (filename, content_type, content) = {
+            let object = item.as_object().ok_or_else(invalid_backup)?;
+            (
+                object
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_backup)?
+                    .to_string(),
+                object
+                    .get("contentType")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_backup)?
+                    .to_string(),
+                object
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_backup)?
+                    .to_string(),
+            )
+        };
+        total += check_backup_content(&content)?;
+        if total > ATTACHMENT_BYTES {
+            return Err(invalid_backup());
+        }
+        let restored =
+            restore_backup_upload_tx(session, account_id, &filename, &content_type, &content)?;
+        *item = serde_json::to_value(restored)?;
+    }
+    Ok(())
+}
+
+fn restore_record_backup_attachments(
+    session: &crate::store::StoreSession<'_, '_>,
+    row: &mut BackupRecordEnvelope,
+) -> Result<(), StoreError> {
+    if row.kind == KIND_DRAFT {
+        let object = row.value.as_object_mut().ok_or_else(invalid_backup)?;
+        let account_id = object
+            .get("accountId")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid_backup)?
+            .to_string();
+        restore_backup_attachments(session, object, &account_id)?;
+    }
+    if row.kind == KIND_PROPOSAL {
+        let object = row.value.as_object_mut().ok_or_else(invalid_backup)?;
+        if let Some(payload) = object.get_mut("payload").and_then(Value::as_object_mut) {
+            let account_id = payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid_backup)?
+                .to_string();
+            restore_backup_attachments(session, payload, &account_id)?;
+        }
+    }
+    Ok(())
+}
+
 fn capture_payload(store: &MailStore) -> Result<WorkspaceBackupPayload, StoreError> {
     let mut records = Vec::new();
     for commitment in store.list_commitments()? {
@@ -174,10 +343,12 @@ fn capture_payload(store: &MailStore) -> Result<WorkspaceBackupPayload, StoreErr
         push_record(&mut records, KIND_RULE, &rule.id, &rule)?;
     }
     for draft in store.list_records::<Draft>(KIND_DRAFT)? {
-        push_record(&mut records, KIND_DRAFT, &draft.id, &draft)?;
+        let value = portable_backup_record(store, KIND_DRAFT, &draft)?;
+        push_record(&mut records, KIND_DRAFT, &draft.id, &value)?;
     }
     for proposal in store.list_agent_proposals()? {
-        push_record(&mut records, KIND_PROPOSAL, &proposal.id, &proposal)?;
+        let value = portable_backup_record(store, KIND_PROPOSAL, &proposal)?;
+        push_record(&mut records, KIND_PROPOSAL, &proposal.id, &value)?;
     }
     let compose = store.get_compose_preferences()?;
     for template in &compose.templates {
@@ -216,6 +387,32 @@ fn capture_payload(store: &MailStore) -> Result<WorkspaceBackupPayload, StoreErr
     }
     for state in mail_states.values() {
         push_record(&mut records, KIND_WORKSPACE_MAIL_STATE, &state.id, state)?;
+    }
+
+    let mut backup_attachment_bytes = 0usize;
+    for record in &records {
+        if record.kind != KIND_DRAFT && record.kind != KIND_PROPOSAL {
+            continue;
+        }
+        let containers: Vec<&Value> = if record.kind == KIND_DRAFT {
+            vec![&record.value]
+        } else {
+            record.value.get("payload").into_iter().collect()
+        };
+        for container in containers {
+            if let Some(items) = container.get("attachments").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(content) = item.get("content").and_then(Value::as_str) {
+                        backup_attachment_bytes += check_backup_content(content)?;
+                        if backup_attachment_bytes > BACKUP_MAX_BYTES * 70 / 100 {
+                            return Err(StoreError::backup(
+                                "Backup exceeds the 128 MiB file limit.",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut counts = zero_counts();
@@ -595,6 +792,89 @@ impl MailStore {
         Ok(BackupExport { file, sha256 })
     }
 
+    pub fn preview_backup(
+        &self,
+        file: &str,
+        passphrase: &str,
+    ) -> Result<BackupPreview, StoreError> {
+        let digest = backup_sha256(file);
+        let payload = open_payload(file, passphrase)?;
+        validate_payload(&payload)?;
+        let accounts = self.list_accounts()?;
+        let mut account_mapping = HashMap::new();
+        for source in &payload.accounts {
+            let matches: Vec<_> = accounts
+                .iter()
+                .filter(|account| {
+                    account.account.provider == source.provider
+                        && account.account.email.eq_ignore_ascii_case(&source.email)
+                })
+                .collect();
+            if matches.len() == 1 {
+                account_mapping.insert(source.id.clone(), matches[0].account.id.clone());
+            }
+        }
+        let (records, missing_accounts) = prepare_records(&payload, &account_mapping);
+        let mut added = zero_counts();
+        let mut skipped = zero_counts();
+        for row in &records {
+            validate_record(row).map_err(|_| invalid_backup())?;
+            if self.get_record::<Value>(&row.kind, &row.id)?.is_some() {
+                *skipped.entry(row.kind.clone()).or_insert(0) += 1;
+            } else {
+                *added.entry(row.kind.clone()).or_insert(0) += 1;
+            }
+        }
+        let token = Uuid::new_v4().to_string();
+        let expires_at = chrono::Utc::now().timestamp_millis() + 5 * 60 * 1000;
+        *self
+            .backup_preview
+            .lock()
+            .map_err(|_| StoreError::Poisoned)? = Some(BackupPreviewState {
+            token: token.clone(),
+            digest: digest.clone(),
+            expires_at,
+        });
+        Ok(BackupPreview {
+            report: BackupReport {
+                manifest: payload.manifest.clone(),
+                added,
+                skipped,
+                missing_accounts,
+            },
+            token,
+            digest,
+            expires_at,
+        })
+    }
+
+    pub fn import_preview_backup(
+        &self,
+        file: &str,
+        passphrase: &str,
+        token: &str,
+    ) -> Result<BackupReport, StoreError> {
+        let digest = backup_sha256(file);
+        {
+            let mut state = self
+                .backup_preview
+                .lock()
+                .map_err(|_| StoreError::Poisoned)?;
+            let valid = state.as_ref().is_some_and(|preview| {
+                preview.token == token
+                    && preview.digest == digest
+                    && preview.expires_at >= chrono::Utc::now().timestamp_millis()
+            });
+            if !valid {
+                return Err(StoreError::conflict(
+                    "Backup preview expired. Preview the file again before importing.",
+                ));
+            }
+            *state = None;
+        }
+        self.import_backup(file, passphrase, &digest)
+    }
+
     /// Verify the encrypted file checksum, passphrase, authentication tag and
     /// payload shape before merging records. Existing records are skipped, not
     /// overwritten; any incompatibility aborts the complete transaction.
@@ -652,7 +932,7 @@ impl MailStore {
                 .map(|template| template.id.clone())
                 .collect();
 
-            for row in records {
+            for mut row in records {
                 validate_record(&row).map_err(|_| invalid_backup())?;
                 let exists = match row.kind.as_str() {
                     KIND_TEMPLATE => template_ids.contains(&row.id),
@@ -677,6 +957,7 @@ impl MailStore {
                     *skipped.entry(row.kind.clone()).or_insert(0) += 1;
                     continue;
                 }
+                restore_record_backup_attachments(session, &mut row)?;
 
                 match row.kind.as_str() {
                     KIND_TEMPLATE => {
