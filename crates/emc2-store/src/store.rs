@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::TimeZone;
 use emc2_core::{
     Account, AgentGrant, AgentProposal, CalendarEvent, CalendarEventSource, CalendarResponse,
@@ -24,6 +26,7 @@ use crate::key::{DATABASE_FILE, resolve_data_key};
 
 pub(crate) const KIND_ACCOUNT: &str = "account";
 pub(crate) const KIND_MAIL: &str = "mail";
+pub(crate) const KIND_ATTACHMENT: &str = "attachment";
 pub(crate) const KIND_MAIL_SUMMARY: &str = "mailSummary";
 pub(crate) const KIND_LABEL: &str = "label";
 pub(crate) const KIND_RULE: &str = "rule";
@@ -162,6 +165,13 @@ pub struct StoredMailSummary {
     pub source_digest: String,
     pub rules_digest: String,
     pub summary: MailSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredAttachment {
+    pub account_id: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
@@ -318,6 +328,7 @@ impl MailStore {
             if removed {
                 for mail in session.list_records::<Mail>(KIND_MAIL)? {
                     if mail.account_id == id {
+                        delete_attachment_records(session, &mail)?;
                         session.delete_record(KIND_MAIL, &mail.id)?;
                         session.delete_record(KIND_MAIL_SUMMARY, &mail.id)?;
                     }
@@ -343,8 +354,35 @@ impl MailStore {
         self.get_record(KIND_MAIL, id)
     }
 
+    pub fn get_attachment_bytes(
+        &self,
+        mail_id: &str,
+        attachment_id: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let key = attachment_key(mail_id, attachment_id);
+        let Some(record) = self.get_record::<StoredAttachment>(KIND_ATTACHMENT, &key)? else {
+            return Ok(None);
+        };
+        let bytes = BASE64
+            .decode(record.content)
+            .map_err(|_| StoreError::CorruptRecord {
+                kind: KIND_ATTACHMENT.into(),
+                id: key.clone(),
+            })?;
+        if bytes.len() > 524_288 {
+            return Err(StoreError::CorruptRecord {
+                kind: KIND_ATTACHMENT.into(),
+                id: key,
+            });
+        }
+        Ok(Some(bytes))
+    }
+
     pub fn delete_mail(&self, id: &str) -> Result<bool, StoreError> {
         self.with_transaction(|session| {
+            if let Some(mail) = session.get_record::<Mail>(KIND_MAIL, id)? {
+                delete_attachment_records(session, &mail)?;
+            }
             let removed = session.delete_record(KIND_MAIL, id)?;
             session.delete_record(KIND_MAIL_SUMMARY, id)?;
             Ok(removed)
@@ -1631,9 +1669,54 @@ fn require_account_tx(
 }
 
 pub(crate) fn put_mail_tx(conn: &Connection, key: &DataKey, mail: &Mail) -> Result<(), StoreError> {
-    let encrypted = encrypt_json(key, mail)?;
+    if let Some(existing) = get_record_tx::<Mail>(conn, key, KIND_MAIL, &mail.id)? {
+        for attachment in existing.attachments.as_deref().unwrap_or(&[]) {
+            delete_record_tx(
+                conn,
+                KIND_ATTACHMENT,
+                &attachment_key(&mail.id, &attachment.id),
+            )?;
+        }
+    }
+    let mut stored_mail = mail.clone();
+    if let Some(attachments) = stored_mail.attachments.as_mut() {
+        for attachment in attachments {
+            let Some(bytes) = attachment.content.take() else {
+                continue;
+            };
+            if bytes.len() > 524_288 {
+                attachment.unavailable = Some(true);
+                continue;
+            }
+            put_record_tx(
+                conn,
+                key,
+                KIND_ATTACHMENT,
+                &attachment_key(&mail.id, &attachment.id),
+                &StoredAttachment {
+                    account_id: mail.account_id.clone(),
+                    content: BASE64.encode(bytes),
+                },
+            )?;
+        }
+    }
+    let encrypted = encrypt_json(key, &stored_mail)?;
     put_encrypted(conn, KIND_MAIL, &mail.id, &encrypted)?;
-    write_summary_tx(conn, key, mail, &encrypted)
+    write_summary_tx(conn, key, &stored_mail, &encrypted)
+}
+
+fn attachment_key(mail_id: &str, attachment_id: &str) -> String {
+    format!("{mail_id}:{attachment_id}")
+}
+
+fn delete_attachment_records(
+    session: &StoreSession<'_, '_>,
+    mail: &Mail,
+) -> Result<(), StoreError> {
+    for attachment in mail.attachments.as_deref().unwrap_or(&[]) {
+        session.delete_record(KIND_ATTACHMENT, &attachment_key(&mail.id, &attachment.id))?;
+    }
+    Ok(())
 }
 
 fn write_summary_tx(

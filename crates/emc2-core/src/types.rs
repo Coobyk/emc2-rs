@@ -152,6 +152,11 @@ pub struct MailAttachment {
     pub remote_part: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_is_estimate: Option<bool>,
+    /// Decoded bytes kept only while importing or serving one message. They are
+    /// never serialized as part of the message metadata; encrypted attachment
+    /// records own persistence instead.
+    #[serde(skip)]
+    pub content: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

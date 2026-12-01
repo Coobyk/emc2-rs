@@ -1,16 +1,18 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{Datelike, TimeZone, Utc};
 use emc2_core::{
     Account, AgentProposal, AgentProposalStatus, CalendarEvent, Category, Commitment,
     CommitmentChange, CommitmentStatus, ComposePreferences, Draft, DraftContent, InboxTab, Mail,
-    MailDirection, MailHandled, MailHandledBy, MailMailbox, MailPrivacyInput, McpSettings,
-    OutboxState, OutboxStatus, PrivacyAccount, PrivacyWords, Project, ProjectDecision, Provider,
-    RecentRecipient, Rule, SavedContact, SavedView, SavedViewKind, SavedViewSort, SyntheticDataset,
-    apply_privacy_words, collect_mail_private_names, compile_mail_search, inbox_tab,
-    learned_owner_names, redact_private_text, scoped_message_names,
+    MailContentNode, MailDirection, MailHandled, MailHandledBy, MailMailbox, MailPrivacyInput,
+    McpSettings, OutboxState, OutboxStatus, PrivacyAccount, PrivacyWords, Project, ProjectDecision,
+    Provider, RecentRecipient, Rule, SavedContact, SavedView, SavedViewKind, SavedViewSort,
+    SyntheticDataset, apply_privacy_words, collect_mail_private_names, compile_mail_search,
+    embedded_attachment, image_source, inbox_tab, learned_owner_names, parse_mail_content,
+    redact_private_text, scoped_message_names,
 };
-use rune::{Key, Mods, TextEdit};
+use rune::{Image, ImageCache, Key, Mods, TextEdit};
 
 use crate::theme::ThemeConfig;
 
@@ -261,6 +263,13 @@ pub struct AppToast {
     pub undo_action: Option<UndoAction>,
 }
 
+#[derive(Clone, Debug)]
+pub enum RemoteImageLoad {
+    Loading,
+    Ready(Image),
+    Failed,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendCommand {
@@ -297,9 +306,18 @@ pub enum BackendCommand {
     ApproveProposal(String),
     RejectProposal(String),
     ExportBackup,
+    LoadRemoteImage {
+        mail_id: String,
+        src: String,
+    },
+    LoadEmbeddedImage {
+        mail_id: String,
+        attachment_id: String,
+        key: String,
+    },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AppState {
     pub search_edit: TextEdit,
     pub command_palette_edit: TextEdit,
@@ -363,6 +381,8 @@ pub struct AppState {
     pub status_note: Option<String>,
     pub demo_mode: bool,
     pub pending_commands: Vec<BackendCommand>,
+    pub image_cache: Option<Arc<ImageCache>>,
+    pub remote_images: BTreeMap<String, RemoteImageLoad>,
 
     /// When set, `now_ms` is deterministic. Demo and headless states set this;
     /// runtime states leave it empty and use UTC time.
@@ -483,6 +503,8 @@ impl AppState {
             status_note: None,
             demo_mode,
             pending_commands: Vec::new(),
+            image_cache: None,
+            remote_images: BTreeMap::new(),
             fixed_now_ms,
             next_id: 1,
         }
@@ -517,6 +539,100 @@ impl AppState {
         } else {
             self.remote_images_default = !self.remote_images_default;
         }
+        if self.effective_show_images() {
+            self.request_open_remote_images();
+        }
+    }
+
+    pub fn install_image_cache(&mut self, waker: rune::Waker) {
+        self.image_cache = Some(Arc::new(ImageCache::new(waker)));
+    }
+
+    pub fn receive_remote_image(&mut self, src: &str, result: Result<Arc<[u8]>, String>) {
+        let ready = result.ok().and_then(|bytes| {
+            self.image_cache
+                .as_ref()
+                .map(|cache| cache.load_scaled(bytes, 620.0, 2.0))
+        });
+        self.remote_images.insert(
+            src.to_string(),
+            ready.map_or(RemoteImageLoad::Failed, RemoteImageLoad::Ready),
+        );
+    }
+
+    pub fn remote_image(&self, src: &str) -> Option<&Image> {
+        match self.remote_images.get(src) {
+            Some(RemoteImageLoad::Ready(image)) => Some(image),
+            _ => None,
+        }
+    }
+
+    pub fn remote_image_loading(&self, src: &str) -> bool {
+        matches!(self.remote_images.get(src), Some(RemoteImageLoad::Loading))
+    }
+
+    pub fn remote_image_failed(&self, src: &str) -> bool {
+        matches!(self.remote_images.get(src), Some(RemoteImageLoad::Failed))
+    }
+
+    pub fn request_open_remote_images(&mut self) {
+        if !self.effective_show_images() {
+            return;
+        }
+        let Some(open_id) = self.open_mail_id.clone() else {
+            return;
+        };
+        let candidates = {
+            let conversation = self.conversation_for(&open_id);
+            let mut candidates = Vec::new();
+            for mail in &conversation {
+                let mut remote = BTreeSet::new();
+                let mut embedded = BTreeSet::new();
+                if let Some(html) = mail.html.as_ref().and_then(|html| html.as_deref())
+                    && let Some(nodes) = parse_mail_content(html, false)
+                {
+                    collect_remote_image_nodes(&nodes, &mut remote);
+                    collect_embedded_image_nodes(
+                        &nodes,
+                        mail.attachments.as_deref().unwrap_or(&[]),
+                        &mut embedded,
+                    );
+                }
+                for image in mail.images.as_deref().unwrap_or(&[]) {
+                    if let Some(src) = image_source(&image.src) {
+                        remote.insert(src);
+                    }
+                }
+                for src in remote {
+                    let private = self.privacy_mode && self.display_text(&src, Some(mail)) != src;
+                    candidates.push((mail.id.clone(), src, private, None));
+                }
+                for attachment_id in embedded {
+                    let key = embedded_image_key(&attachment_id);
+                    let private = self.privacy_mode && self.display_text(&key, Some(mail)) != key;
+                    candidates.push((mail.id.clone(), key, private, Some(attachment_id)));
+                }
+            }
+            candidates
+        };
+        let mut requests = Vec::new();
+        for (mail_id, key, private, embedded_id) in candidates {
+            if private || self.remote_images.contains_key(&key) {
+                continue;
+            }
+            self.remote_images
+                .insert(key.clone(), RemoteImageLoad::Loading);
+            requests.push(if let Some(attachment_id) = embedded_id {
+                BackendCommand::LoadEmbeddedImage {
+                    mail_id,
+                    attachment_id,
+                    key,
+                }
+            } else {
+                BackendCommand::LoadRemoteImage { mail_id, src: key }
+            });
+        }
+        self.pending_commands.extend(requests);
     }
 
     pub fn private_names_for(&self, mail: Option<&Mail>) -> Vec<String> {
@@ -938,6 +1054,7 @@ impl AppState {
         self.expanded_thread_ids
             .retain(|expanded| !conversation_ids.contains(expanded));
         self.expanded_thread_ids.insert(latest_id);
+        self.request_open_remote_images();
     }
 
     pub fn close_reader(&mut self) {
@@ -1813,6 +1930,53 @@ fn reply_all_recipients(mail: &Mail, first_recipient: &str) -> String {
         }
     }
     recipients.join(", ")
+}
+
+pub fn embedded_image_key(attachment_id: &str) -> String {
+    format!("embedded:{attachment_id}")
+}
+
+fn collect_remote_image_nodes(nodes: &[MailContentNode], sources: &mut BTreeSet<String>) {
+    for node in nodes {
+        let MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } = node
+        else {
+            continue;
+        };
+        if tag == "img"
+            && let Some(src) = attributes.get("src").and_then(|src| image_source(src))
+        {
+            sources.insert(src);
+        }
+        collect_remote_image_nodes(children, sources);
+    }
+}
+
+fn collect_embedded_image_nodes(
+    nodes: &[MailContentNode],
+    attachments: &[emc2_core::MailAttachment],
+    embedded: &mut BTreeSet<String>,
+) {
+    for node in nodes {
+        let MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } = node
+        else {
+            continue;
+        };
+        if tag == "img"
+            && let Some(src) = attributes.get("src")
+            && let Some(attachment) = embedded_attachment(src, attachments)
+        {
+            embedded.insert(attachment.id.clone());
+        }
+        collect_embedded_image_nodes(children, attachments, embedded);
+    }
 }
 
 #[cfg(test)]

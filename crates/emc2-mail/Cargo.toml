@@ -10,6 +10,7 @@ base64.workspace = true
 chrono.workspace = true
 emc2-core.workspace = true
 emc2-store.workspace = true
+futures-util.workspace = true
 imap.workspace = true
 lettre.workspace = true
 mail-parser.workspace = true

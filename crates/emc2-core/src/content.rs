@@ -1,4 +1,6 @@
 use regex::Regex;
+
+use crate::types::MailAttachment;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -17,6 +19,54 @@ pub fn embedded_image_type(content_type: &str) -> bool {
         content_type.to_ascii_lowercase().as_str(),
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
     )
+}
+
+fn percent_decode_cid(value: &str) -> Option<String> {
+    let input = value.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            if index + 2 >= input.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&input[index + 1..index + 3]).ok()?;
+            output.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            output.push(input[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(output).ok()
+}
+
+/// Resolve a CID image exactly as the Electron reader does: one unambiguous
+/// matching attachment, an embedded image MIME type, and bytes marked as
+/// available. Ambiguous or unavailable inline parts never fall back to a guess.
+pub fn embedded_attachment<'a>(
+    source: &str,
+    attachments: &'a [MailAttachment],
+) -> Option<&'a MailAttachment> {
+    let cid = source
+        .get(4..)
+        .filter(|_| source[..4].eq_ignore_ascii_case("cid:"))?;
+    let decoded = percent_decode_cid(cid)?;
+    let mut matches = attachments.iter().filter(|attachment| {
+        attachment
+            .content_id
+            .as_ref()
+            .and_then(|value| value.as_deref())
+            == Some(decoded.as_str())
+    });
+    let attachment = matches.next()?;
+    if matches.next().is_some()
+        || attachment.unavailable == Some(true)
+        || !embedded_image_type(&attachment.content_type)
+    {
+        return None;
+    }
+    Some(attachment)
 }
 
 pub fn bounded_mail_html(value: Option<&str>) -> Option<&str> {

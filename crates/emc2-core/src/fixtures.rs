@@ -324,6 +324,7 @@ impl SyntheticDataset {
             source_index: Some(0),
             remote_part: Some("2".into()),
             size_is_estimate: None,
+            content: None,
         }]);
         push(receipt);
 

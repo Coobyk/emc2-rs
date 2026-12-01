@@ -236,7 +236,8 @@ fn with_backend<T>(f: impl FnOnce(&BackendBridge) -> T) -> Option<T> {
     BACKEND.lock().ok()?.as_ref().map(f)
 }
 
-fn setup_backend(_state: &mut AppState, waker: rune::Waker) {
+fn setup_backend(state: &mut AppState, waker: rune::Waker) {
+    state.install_image_cache(waker.clone());
     with_backend(|bridge| bridge.set_waker(waker));
 }
 
@@ -324,6 +325,9 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 None if endpoint.is_some() => Some("Local MCP is running on loopback.".into()),
                 None => Some("Local MCP is off.".into()),
             };
+        }
+        BackendEvent::RemoteImageLoaded { src, result } => {
+            state.receive_remote_image(&src, result);
         }
         BackendEvent::Notice { kind, message } => {
             state.status_note = Some(message.clone());

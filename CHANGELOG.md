@@ -16,6 +16,7 @@ unversioned history without treating it as a release record.
 
 ### Fixed
 
+- HTML mail images render as images again: remote images are fetched through the bounded public-HTTPS loader with consent and privacy controls, and embedded CID image bytes are stored encrypted for local decoding instead of appearing as `[Image: …]` text.
 - With Subtle or Glass reduced to an opaque material on Windows, the Workspace, Mail and Accounts heading covers match the window frame instead of showing white strips.
 - Opened mail now has a Back control at the leading edge of its toolbar. The select-all control and Today status counts align with their rows, and Today's empty reading pane no longer appears as a mismatched side strip.
 

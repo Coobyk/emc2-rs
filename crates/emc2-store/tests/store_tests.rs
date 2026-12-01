@@ -749,3 +749,55 @@ fn encrypted_backup_round_trips_verifies_checksum_and_never_overwrites() {
         StoreError::Backup(_)
     ));
 }
+
+#[test]
+fn embedded_attachment_bytes_are_encrypted_and_roundtrip() {
+    let profile = TempProfile::new("embedded-attachment");
+    let store = open_store(&profile);
+    save_account(&store, "acct");
+    let mut message = mail("acct", "embedded", "Embedded image", "Body");
+    let bytes = vec![137, 80, 78, 71, 1, 2, 3];
+    message.html = Some(Some(
+        r#"<html><body><img src="cid:logo"></body></html>"#.to_string(),
+    ));
+    message.attachments = Some(vec![emc2_core::MailAttachment {
+        id: "attachment-1".into(),
+        filename: "logo.png".into(),
+        content_type: "image/png".into(),
+        size: bytes.len() as u64,
+        unavailable: None,
+        content_id: Some(Some("logo".into())),
+        upload_id: None,
+        source_index: Some(0),
+        remote_part: None,
+        size_is_estimate: None,
+        content: Some(bytes.clone()),
+    }]);
+
+    store.save_mail(&message).expect("save embedded mail");
+    assert_eq!(
+        store
+            .get_attachment_bytes(&message.id, "attachment-1")
+            .expect("read attachment"),
+        Some(bytes)
+    );
+    let persisted = store
+        .get_mail(&message.id)
+        .expect("read mail")
+        .expect("mail");
+    let attachment = &persisted.attachments.as_ref().expect("attachments")[0];
+    assert_eq!(attachment.unavailable, None);
+    assert_eq!(attachment.content, None);
+
+    let database = profile.path.join("mail.sqlite");
+    let conn = Connection::open(database).expect("open raw sqlite");
+    let encrypted: String = conn
+        .query_row(
+            "SELECT value FROM records WHERE kind = 'attachment' AND id = ?",
+            [format!("{}:attachment-1", message.id)],
+            |row| row.get(0),
+        )
+        .expect("encrypted attachment record");
+    assert!(!encrypted.contains("logo.png"));
+    assert!(!encrypted.contains("aW1hZ2U"));
+}

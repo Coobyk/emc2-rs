@@ -1,7 +1,8 @@
 use chrono::{TimeZone, Utc};
 use emc2_core::{
     Commitment, CommitmentChange, CommitmentStatus, Mail, MailContentNode, PlainTextBlock,
-    Unsubscribe, inbox_tab, mail_style, parse_mail_content, parse_plain_text_quotes,
+    Unsubscribe, embedded_attachment, image_source, inbox_tab, mail_style, parse_mail_content,
+    parse_plain_text_quotes,
 };
 use rune::{
     Align, Color, El, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el, hairline, icon, rich,
@@ -11,7 +12,7 @@ use rune_kit::Kit;
 
 use crate::compose;
 use crate::icons;
-use crate::state::{AppState, BackendCommand, DialogKind};
+use crate::state::{AppState, BackendCommand, DialogKind, embedded_image_key};
 use crate::theme::{Emc2Theme, RADIUS_CONTROL, READER_MEASURE};
 
 pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -929,6 +930,16 @@ fn render_html_node(
             render_html_children(state, theme, mail, children)
         }
         _ => {
+            if children.iter().any(contains_image) {
+                return render_mixed_children(
+                    state,
+                    theme,
+                    mail,
+                    children,
+                    InlineStyle::default(),
+                    None,
+                );
+            }
             if children.iter().any(is_block_html_node) {
                 let rendered = render_html_children(state, theme, mail, children);
                 return vec![sender_block(
@@ -1065,6 +1076,99 @@ fn node_text(node: &MailContentNode) -> &str {
     }
 }
 
+fn contains_image(node: &MailContentNode) -> bool {
+    match node {
+        MailContentNode::Text(_) => false,
+        MailContentNode::Element { tag, children, .. } => {
+            tag == "img" || children.iter().any(contains_image)
+        }
+    }
+}
+
+fn inline_context(
+    state: &AppState,
+    mail: &Mail,
+    tag: &str,
+    attributes: &std::collections::BTreeMap<String, String>,
+    mut style: InlineStyle,
+    link_url: Option<String>,
+) -> (InlineStyle, Option<String>) {
+    style.bold |= matches!(
+        tag,
+        "strong" | "b" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+    );
+    style.italic |= matches!(tag, "em" | "i");
+    style.mono |= tag == "code";
+    style = sender_inline_style(attributes, style);
+    let mut next_link = link_url;
+    if tag == "a"
+        && let Some(href) = attributes.get("href")
+        && safe_web_url(href)
+        && !private_url(state, mail, href)
+    {
+        style.link = true;
+        next_link = Some(href.clone());
+    }
+    (style, next_link)
+}
+
+fn push_mixed_paragraph(rendered: &mut Vec<El>, out: &mut InlineOut, theme: &Emc2Theme) {
+    if out.content.trim().is_empty() {
+        *out = InlineOut::new();
+        return;
+    }
+    let paragraph = std::mem::replace(out, InlineOut::new());
+    rendered.push(inline_paragraph(
+        paragraph,
+        theme,
+        TextStyle::new(15.0, 400.0).lh(24.0),
+    ));
+}
+
+fn render_mixed_children(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    children: &[MailContentNode],
+    style: InlineStyle,
+    link_url: Option<String>,
+) -> Vec<El> {
+    let mut rendered = Vec::new();
+    let mut out = InlineOut::new();
+    for child in children {
+        if !contains_image(child) {
+            append_inline(state, theme, mail, &mut out, child, style, link_url.clone());
+            continue;
+        }
+
+        push_mixed_paragraph(&mut rendered, &mut out, theme);
+        let MailContentNode::Element {
+            tag,
+            attributes,
+            children: nested,
+        } = child
+        else {
+            continue;
+        };
+        if tag == "img" {
+            rendered.push(image_block(state, theme, mail, attributes));
+        } else {
+            let (nested_style, nested_link) =
+                inline_context(state, mail, tag, attributes, style, link_url.clone());
+            rendered.extend(render_mixed_children(
+                state,
+                theme,
+                mail,
+                nested,
+                nested_style,
+                nested_link,
+            ));
+        }
+    }
+    push_mixed_paragraph(&mut rendered, &mut out, theme);
+    rendered
+}
+
 fn append_inline(
     state: &AppState,
     theme: &Emc2Theme,
@@ -1103,23 +1207,7 @@ fn append_inline(
                 );
                 return;
             }
-            let mut next = style;
-            next.bold |= matches!(
-                tag.as_str(),
-                "strong" | "b" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            );
-            next.italic |= matches!(tag.as_str(), "em" | "i");
-            next.mono |= tag == "code";
-            next = sender_inline_style(attributes, next);
-            let mut next_link = link_url;
-            if tag == "a"
-                && let Some(href) = attributes.get("href")
-                && safe_web_url(href)
-                && !private_url(state, mail, href)
-            {
-                next.link = true;
-                next_link = Some(href.clone());
-            }
+            let (next, next_link) = inline_context(state, mail, tag, attributes, style, link_url);
             for child in children {
                 append_inline(state, theme, mail, out, child, next, next_link.clone());
             }
@@ -1443,9 +1531,13 @@ fn image_block(
         .cloned()
         .unwrap_or_else(|| "image".into());
     let alt = state.display_text(&alt, Some(mail));
-    let src = attributes.get("src").cloned().unwrap_or_default();
-    let private_src = private_url(state, mail, &src);
-    let show_remote = state.effective_show_images() && !private_src && src.starts_with("http");
+    let raw_src = attributes.get("src").cloned().unwrap_or_default();
+    let src = image_source(&raw_src);
+    let embedded = embedded_attachment(&raw_src, mail.attachments.as_deref().unwrap_or(&[]));
+    let source_key = embedded
+        .map(|attachment| embedded_image_key(&attachment.id))
+        .or_else(|| src.clone());
+    let private_src = private_url(state, mail, &raw_src);
     let declared_width = attributes
         .get("width")
         .and_then(|value| html_dimension(value))
@@ -1469,31 +1561,73 @@ fn image_block(
     {
         return el().size(0.0, 0.0);
     }
-    let width = declared_width.unwrap_or(560.0).clamp(24.0, 560.0);
+
+    let images_on = state.effective_show_images() && !private_src;
+    let image = source_key
+        .as_deref()
+        .and_then(|source| state.remote_image(source));
+    let natural = image.and_then(|image| image.intrinsic_size());
+    let width = declared_width
+        .or_else(|| natural.map(|[width, _]| width))
+        .unwrap_or(560.0)
+        .clamp(24.0, 560.0);
     let height = declared_height
+        .or_else(|| {
+            natural.and_then(|[natural_width, natural_height]| {
+                (natural_width > 0.0).then(|| width * natural_height / natural_width)
+            })
+        })
         .unwrap_or(if declared_width.is_some() {
             width * 0.56
         } else {
             180.0
         })
         .clamp(18.0, 420.0);
+
+    let failed = source_key
+        .as_deref()
+        .is_some_and(|source| state.remote_image_failed(source));
+    let loading = source_key
+        .as_deref()
+        .is_some_and(|source| state.remote_image_loading(source));
+    let reason = if private_src {
+        "Image unavailable while personal information is hidden."
+    } else if !state.effective_show_images() {
+        "Image hidden. Use Show images in the toolbar to load it."
+    } else if source_key.is_none() {
+        "Unsupported image."
+    } else if failed {
+        "Image could not be loaded."
+    } else {
+        "Loading image…"
+    };
+
     let mut block = el()
         .w_full()
         .min_h(42.0)
         .max_w(width)
-        .padding(if show_remote { 0.0 } else { 10.0 })
+        .padding(if images_on && image.is_some() {
+            0.0
+        } else {
+            10.0
+        })
         .radius(RADIUS_CONTROL)
         .fill(theme.raised)
         .border(1.0, theme.line_subtle)
         .center_y();
-    if show_remote {
+    if images_on && let Some(image) = image {
         block = block.child(
-            el().web_image_fit(&src, SurfaceFit::Fit)
+            el().pixels_fit(image.pixels(), SurfaceFit::Fit)
                 .w_full()
                 .h(height)
                 .radius(RADIUS_CONTROL),
         );
     } else {
+        let detail = if (loading && !failed) || alt == "image" {
+            reason.to_string()
+        } else {
+            format!("{reason} {alt}")
+        };
         block = block.child(
             row()
                 .gap(7.0)
@@ -1504,7 +1638,7 @@ fn image_block(
                         .a11y_hidden(),
                 )
                 .child(
-                    text(format!("Image: {alt}"))
+                    text(detail)
                         .font(TextStyle::new(12.5, 400.0))
                         .color(theme.text_secondary)
                         .truncate(),
@@ -1844,6 +1978,79 @@ mod tests {
         assert!(all_text.contains("while queue.full()"));
         assert!(!all_text.contains("<script"));
         assert!(!all_text.contains("<img"));
+    }
+
+    #[test]
+    fn nested_remote_image_is_queued_and_never_becomes_literal_placeholder_text() {
+        let mut state = AppState::demo();
+        let url = "https://images.example.com/systems-weekly.png";
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "personal-005")
+                .expect("fixture mail");
+            mail.html = Some(Some(format!(
+                r#"<div><p>Before <a href="https://example.com/story"><img src="{url}" width="320" height="160"></a> after</p></div>"#
+            )));
+        }
+        state.open_mail("personal-005");
+        assert!(state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::LoadRemoteImage { mail_id, src }
+                if mail_id == "personal-005" && src == url
+        )));
+
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let all_text = visible_text(&runtime);
+        assert!(!all_text.contains("[Image:"), "{all_text}");
+        assert!(all_text.contains("Loading image…"), "{all_text}");
+        assert!(all_text.contains("Before"));
+        assert!(all_text.contains("after"));
+    }
+
+    #[test]
+    fn embedded_cid_image_is_queued_and_never_becomes_literal_placeholder_text() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "personal-005")
+                .expect("fixture mail");
+            mail.html = Some(Some(
+                r#"<div><p>Before <img src="cid:logo" width="120" height="60"> after</p></div>"#
+                    .to_string(),
+            ));
+            mail.attachments = Some(vec![emc2_core::MailAttachment {
+                id: "embedded-1".into(),
+                filename: "logo.png".into(),
+                content_type: "image/png".into(),
+                size: 4,
+                unavailable: None,
+                content_id: Some(Some("logo".into())),
+                upload_id: None,
+                source_index: Some(0),
+                remote_part: None,
+                size_is_estimate: None,
+                content: None,
+            }]);
+        }
+        state.open_mail("personal-005");
+        assert!(state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::LoadEmbeddedImage { mail_id, attachment_id, key }
+                if mail_id == "personal-005"
+                    && attachment_id == "embedded-1"
+                    && key == "embedded:embedded-1"
+        )));
+
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let all_text = visible_text(&runtime);
+        assert!(!all_text.contains("[Image:"), "{all_text}");
+        assert!(all_text.contains("Loading image…"), "{all_text}");
     }
 
     #[test]

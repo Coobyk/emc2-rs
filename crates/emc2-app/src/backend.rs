@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -6,14 +7,15 @@ use std::time::Duration;
 
 use emc2_core::{
     Account, AccountCredentials, AgentProposal, AgentProposalReceipt, AgentProposalStatus,
-    CalendarEvent, Commitment, ComposePreferences, Draft, DraftContent, Mail, McpSettings,
-    OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
+    CalendarEvent, Commitment, ComposePreferences, Draft, DraftContent, Mail, MailContentNode,
+    McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
     RecentRecipient, Rule, SavedContact, SavedView, SendPayload, StoredAccount,
+    embedded_attachment, image_source, parse_mail_content,
 };
 use emc2_mail::{MailError, MailService, MailTransport, start_mcp_server};
 use emc2_store::{MailStore, StoreError, encode_key_for_environment, resolve_data_key};
 use rune::Waker;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 
 use crate::state::{AppState, BackendCommand, ToastKind};
 
@@ -62,6 +64,10 @@ pub enum BackendEvent {
     Notice {
         kind: ToastKind,
         message: String,
+    },
+    RemoteImageLoaded {
+        src: String,
+        result: Result<Arc<[u8]>, String>,
     },
 }
 
@@ -277,6 +283,7 @@ impl BackendBridge {
                         sink,
                         snapshots: worker_snapshots,
                         mcp: None,
+                        remote_image_permits: Arc::new(Semaphore::new(6)),
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -397,6 +404,7 @@ struct BackendWorker {
     sink: EventSink,
     snapshots: Arc<Mutex<Option<StateSnapshot>>>,
     mcp: Option<emc2_mail::McpServerHandle>,
+    remote_image_permits: Arc<Semaphore>,
 }
 
 impl BackendWorker {
@@ -477,10 +485,79 @@ impl BackendWorker {
             BackendCommand::ApproveProposal(id) => self.update_proposal(&id, true),
             BackendCommand::RejectProposal(id) => self.update_proposal(&id, false),
             BackendCommand::ExportBackup => self.export_backup(),
+            BackendCommand::LoadRemoteImage { mail_id, src } => {
+                self.load_remote_image(mail_id, src);
+                return;
+            }
+            BackendCommand::LoadEmbeddedImage {
+                mail_id,
+                attachment_id,
+                key,
+            } => {
+                self.load_embedded_image(mail_id, attachment_id, key);
+                return;
+            }
         };
         if let Err(error) = result {
             self.sink.error(error);
         }
+    }
+
+    fn load_remote_image(&self, mail_id: String, src: String) {
+        let valid = self
+            .store
+            .get_mail(&mail_id)
+            .ok()
+            .flatten()
+            .is_some_and(|mail| mail_image_sources(&mail).contains(&src));
+        if !valid {
+            self.sink.emit(BackendEvent::RemoteImageLoaded {
+                src,
+                result: Err("This email does not contain that image.".into()),
+            });
+            return;
+        }
+        let sink = self.sink.clone();
+        let permits = self.remote_image_permits.clone();
+        tokio::spawn(async move {
+            let result = match permits.acquire_owned().await {
+                Ok(_permit) => emc2_mail::fetch_remote_image(&src)
+                    .await
+                    .map(|image| Arc::<[u8]>::from(image.bytes))
+                    .map_err(|error| error.to_string()),
+                Err(_) => Err("Remote image loader stopped.".into()),
+            };
+            sink.emit(BackendEvent::RemoteImageLoaded { src, result });
+        });
+    }
+
+    fn load_embedded_image(&self, mail_id: String, attachment_id: String, key: String) {
+        let result = (|| {
+            let mail = self
+                .store
+                .get_mail(&mail_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "This email is unavailable.".to_string())?;
+            let attachments = mail.attachments.as_deref().unwrap_or(&[]);
+            let referenced = mail
+                .html
+                .as_ref()
+                .and_then(|html| html.as_deref())
+                .and_then(|html| parse_mail_content(html, false))
+                .is_some_and(|nodes| {
+                    references_embedded_image(&nodes, attachments, &attachment_id)
+                });
+            if !referenced {
+                return Err("This email does not contain that embedded image.".to_string());
+            }
+            self.store
+                .get_attachment_bytes(&mail_id, &attachment_id)
+                .map_err(|error| error.to_string())?
+                .map(Arc::<[u8]>::from)
+                .ok_or_else(|| "Embedded image bytes are unavailable.".to_string())
+        })();
+        self.sink
+            .emit(BackendEvent::RemoteImageLoaded { src: key, result });
     }
 
     fn save_draft(&self, draft: Draft) -> Result<(), BackendError> {
@@ -1004,6 +1081,63 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+fn references_embedded_image(
+    nodes: &[MailContentNode],
+    attachments: &[emc2_core::MailAttachment],
+    attachment_id: &str,
+) -> bool {
+    nodes.iter().any(|node| {
+        let MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } = node
+        else {
+            return false;
+        };
+        (tag == "img"
+            && attributes
+                .get("src")
+                .and_then(|src| embedded_attachment(src, attachments))
+                .is_some_and(|attachment| attachment.id == attachment_id))
+            || references_embedded_image(children, attachments, attachment_id)
+    })
+}
+
+fn mail_image_sources(mail: &Mail) -> BTreeSet<String> {
+    let mut sources = BTreeSet::new();
+    if let Some(html) = mail.html.as_ref().and_then(|html| html.as_deref())
+        && let Some(nodes) = parse_mail_content(html, false)
+    {
+        collect_image_nodes(&nodes, &mut sources);
+    }
+    for image in mail.images.as_deref().unwrap_or(&[]) {
+        if let Some(src) = image_source(&image.src) {
+            sources.insert(src);
+        }
+    }
+    sources
+}
+
+fn collect_image_nodes(nodes: &[MailContentNode], sources: &mut BTreeSet<String>) {
+    for node in nodes {
+        let MailContentNode::Element {
+            tag,
+            attributes,
+            children,
+        } = node
+        else {
+            continue;
+        };
+        if tag == "img"
+            && let Some(src) = attributes.get("src").and_then(|src| image_source(src))
+        {
+            sources.insert(src);
+        }
+        collect_image_nodes(children, sources);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,7 +1207,8 @@ mod tests {
                 }
                 BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
-                | BackendEvent::McpStatus { .. } => {}
+                | BackendEvent::McpStatus { .. }
+                | BackendEvent::RemoteImageLoaded { .. } => {}
             }
         }
         assert!(saw_connect);
@@ -1161,7 +1296,8 @@ mod tests {
                 BackendEvent::SyncFinished { .. }
                 | BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
-                | BackendEvent::McpStatus { .. } => {}
+                | BackendEvent::McpStatus { .. }
+                | BackendEvent::RemoteImageLoaded { .. } => {}
             }
         }
 

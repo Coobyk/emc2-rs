@@ -8,6 +8,7 @@ pub mod error;
 pub mod mcp;
 pub mod mime;
 pub mod provider;
+pub mod remote_image;
 pub mod unsubscribe;
 
 pub use actions::MailService;
@@ -18,3 +19,4 @@ pub use provider::{
     GmailTransport, ImapSmtpTransport, LiveTransport, MailTransport, MockCall, MockTransport,
     ProviderPresets, SendResult,
 };
+pub use remote_image::{REMOTE_IMAGE_BYTES, RemoteImage, fetch_remote_image};

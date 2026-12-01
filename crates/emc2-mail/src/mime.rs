@@ -1,6 +1,6 @@
 use emc2_core::{
-    HeaderLine, Mail, MailAttachment, MailDirection, MailImage, bounded_mail_html,
-    embedded_image_type, image_source, parse_unsubscribe, preview_text,
+    HeaderLine, Mail, MailAttachment, MailDirection, MailImage, bounded_mail_html, image_source,
+    parse_unsubscribe, preview_text,
 };
 use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders};
 use sha2::{Digest, Sha256};
@@ -92,7 +92,7 @@ fn content_type(part: &mail_parser::MessagePart<'_>) -> String {
     }
 }
 
-fn extract_images(html: &str, inline_cids: &[(String, String)]) -> Vec<MailImage> {
+fn extract_images(html: &str) -> Vec<MailImage> {
     let mut images = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let lower = html.to_ascii_lowercase();
@@ -128,18 +128,6 @@ fn extract_images(html: &str, inline_cids: &[(String, String)]) -> Vec<MailImage
         }
         offset = end + 1;
     }
-    for (cid, filename) in inline_cids {
-        if images.len() >= 50 {
-            break;
-        }
-        let src = format!("cid:{cid}");
-        if html.contains(&src) && seen.insert(src.clone()) {
-            images.push(MailImage {
-                src,
-                alt: filename.chars().take(500).collect(),
-            });
-        }
-    }
     images
 }
 
@@ -173,7 +161,8 @@ pub fn parse_raw_message(
     }
 
     let mut attachments = Vec::new();
-    let mut inline_cids = Vec::new();
+    let mut imported_attachments = 0usize;
+    let mut imported_attachment_bytes = 0usize;
     for (index, part) in message.attachments().enumerate() {
         decoded_bytes += part.len();
         if decoded_bytes > DECODED_MAIL_LIMIT {
@@ -185,25 +174,29 @@ pub fn parse_raw_message(
             .content_id()
             .map(|value| value.trim_matches(['<', '>']).trim().to_string())
             .filter(|value| !value.is_empty() && value.len() <= 500);
-        if let Some(cid) = &content_id
-            && embedded_image_type(&kind)
-        {
-            inline_cids.push((cid.clone(), filename.clone()));
-        }
         let mut digest = Sha256::new();
         digest.update(format!("{account_id}:{remote_id}:{index}:").as_bytes());
         digest.update(part.contents());
+        let eligible = imported_attachments < 10
+            && part.len() <= 524_288
+            && imported_attachment_bytes + part.len() <= 1_048_576;
+        let content = eligible.then(|| part.contents().to_vec());
+        if content.is_some() {
+            imported_attachments += 1;
+            imported_attachment_bytes += part.len();
+        }
         attachments.push(MailAttachment {
             id: format!("{:x}", digest.finalize()),
             filename,
             content_type: kind,
             size: part.len() as u64,
-            unavailable: Some(true),
+            unavailable: (!eligible).then_some(true),
             content_id: Some(content_id),
             upload_id: None,
             source_index: Some(index as u32),
             remote_part: None,
             size_is_estimate: None,
+            content,
         });
     }
     if decoded_bytes > DECODED_MAIL_LIMIT {
@@ -253,7 +246,6 @@ pub fn parse_raw_message(
             .as_ref()
             .and_then(|html| html.as_deref())
             .unwrap_or(""),
-        &inline_cids,
     ));
     mail.message_id = message.message_id().map(str::to_string);
     mail.in_reply_to = text_values(message.in_reply_to()).first().cloned();
@@ -292,7 +284,11 @@ mod tests {
     fn parses_attachments_and_cid_images() {
         let raw = b"From: S <s@example.com>\r\nTo: me@example.com\r\nSubject: Files\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi <img src=\"cid:pix\" alt=\"pixel\"></p>\r\n--x\r\nContent-Type: image/png\r\nContent-Disposition: inline; filename=pix.png\r\nContent-ID: <pix>\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=doc.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--x--\r\n";
         let mail = parse_raw_message(raw, "acct", "r", None).unwrap();
-        assert_eq!(mail.attachments.as_ref().unwrap().len(), 2);
+        let attachments = mail.attachments.as_ref().unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].unavailable, None);
+        assert_eq!(attachments[0].content.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(attachments[1].unavailable, None);
         assert!(
             mail.html
                 .as_ref()
@@ -301,13 +297,7 @@ mod tests {
                 .unwrap()
                 .contains("<img")
         );
-        assert!(
-            mail.images
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|image| image.src == "cid:pix")
-        );
+        assert!(mail.images.as_ref().unwrap().is_empty());
     }
 
     #[test]
