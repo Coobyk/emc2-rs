@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Utc};
-use emc2_core::{Draft, DraftAttachment, OutboxState};
+use emc2_core::{Draft, DraftAttachment, OutboxState, missed_schedule};
 use rune::{Align, Color, Current, El, FileDialogOptions, Side, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
@@ -44,9 +44,9 @@ fn discard_composer(s: &mut AppState) {
             set_compose_status(s, "Review this draft in the Outbox before deleting it.");
             return;
         }
+        let command = delete_draft_backend_command(s, &draft_id);
         s.drafts.retain(|draft| draft.id != draft_id);
-        s.pending_commands
-            .push(BackendCommand::DeleteDraft(draft_id));
+        s.pending_commands.push(command);
     }
     s.compose = None;
 }
@@ -61,9 +61,34 @@ enum PendingDraftDelete {
     Draft(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct PendingOutboxRestore {
+    outbox_id: String,
+    source_draft_id: String,
+    source_revision: u32,
+    state: OutboxState,
+    open_composer: bool,
+    composer_was_open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PendingOutboxDiscard {
+    outbox_id: String,
+    state: OutboxState,
+}
+
+#[derive(Clone)]
+struct PendingReschedule {
+    outbox_id: String,
+    preserved_quick_track: rune::TextEdit,
+}
+
 #[derive(Default)]
 struct ComposeInteraction {
     draft_delete: Option<PendingDraftDelete>,
+    outbox_restore: Option<PendingOutboxRestore>,
+    outbox_discard: Option<PendingOutboxDiscard>,
+    reschedule_open: Option<PendingReschedule>,
 }
 
 thread_local! {
@@ -1344,6 +1369,20 @@ fn outbox_entry_blocks_draft(state: &AppState, draft_id: &str) -> bool {
         .any(|entry| entry.source_draft_id == draft_id)
 }
 
+fn delete_draft_backend_command(state: &AppState, draft_id: &str) -> BackendCommand {
+    state
+        .drafts
+        .iter()
+        .find(|draft| draft.id == draft_id)
+        .map(|draft| BackendCommand::DeleteDraftChecked {
+            account_id: draft.account_id.clone(),
+            draft_id: draft.id.clone(),
+            expected_revision: draft.revision,
+            confirm_unknown: draft.send_unknown,
+        })
+        .unwrap_or_else(|| BackendCommand::DeleteDraft(draft_id.to_string()))
+}
+
 fn resume_draft_guarded(s: &mut AppState, draft_id: String) {
     if outbox_entry_blocks_draft(s, &draft_id) {
         compose_toast(
@@ -1367,36 +1406,398 @@ fn delete_draft_guarded(s: &mut AppState, draft_id: String) {
         );
         return;
     }
+    let command = delete_draft_backend_command(s, &draft_id);
     s.drafts.retain(|draft| draft.id != draft_id);
-    s.pending_commands
-        .push(BackendCommand::DeleteDraft(draft_id));
+    s.pending_commands.push(command);
 }
 
-fn cancel_outbox_from_ui(s: &mut AppState, outbox_id: String) {
+fn request_outbox_restore(s: &mut AppState, outbox_id: String, open_composer: bool) {
+    let Some(entry) = s.outbox.iter().find(|entry| entry.id == outbox_id).cloned() else {
+        return;
+    };
+    if matches!(entry.state, OutboxState::Submitting | OutboxState::Sent) {
+        compose_toast(
+            s,
+            "This send can no longer be cancelled.",
+            ToastKind::Warning,
+        );
+        return;
+    }
+    if compose_interaction(|interaction| interaction.outbox_restore.is_some()) {
+        compose_toast(
+            s,
+            "Wait for the current outbox cancellation to finish before restoring another draft.",
+            ToastKind::Warning,
+        );
+        return;
+    }
+    compose_interaction_update(|interaction| {
+        interaction.outbox_restore = Some(PendingOutboxRestore {
+            outbox_id: outbox_id.clone(),
+            source_draft_id: entry.source_draft_id.clone(),
+            source_revision: entry.source_revision,
+            state: entry.state,
+            open_composer,
+            composer_was_open: s.compose.is_some(),
+        });
+    });
+    s.pending_commands
+        .push(BackendCommand::CancelOutbox(outbox_id));
+    compose_toast(
+        s,
+        "Cancellation requested. The outbox entry stays visible until the backend confirms it.",
+        ToastKind::Info,
+    );
+}
+
+fn confirmed_outbox_restore(state: &AppState) -> Option<(PendingOutboxRestore, Draft)> {
+    let pending = compose_interaction(|interaction| interaction.outbox_restore.clone())?;
+    if state
+        .outbox
+        .iter()
+        .any(|entry| entry.id == pending.outbox_id)
+    {
+        return None;
+    }
+    let restored_revision = pending.source_revision.checked_add(1)?;
+    let draft = state
+        .drafts
+        .iter()
+        .find(|draft| draft.id == pending.source_draft_id && draft.revision == restored_revision)
+        .cloned()?;
+    Some((pending, draft))
+}
+
+fn outbox_restore_watcher(state: &AppState) -> Option<El> {
+    let (pending, _) = confirmed_outbox_restore(state)?;
+    let outbox_id = pending.outbox_id.clone();
+    Some(
+        el().key(format!("outbox-restored-watcher-{outbox_id}"))
+            .w(0.0)
+            .h(0.0)
+            .a11y_hidden()
+            .on_mount(move |s: &mut AppState, _| complete_outbox_restore(s, outbox_id.clone())),
+    )
+}
+
+fn complete_outbox_restore(s: &mut AppState, outbox_id: String) {
+    let Some((pending, draft)) = confirmed_outbox_restore(s) else {
+        return;
+    };
+    if pending.outbox_id != outbox_id {
+        return;
+    }
+    // The typed backend cancellation event normally opens the restored draft
+    // before the authoritative snapshot reaches this watcher. Keep this as a
+    // fallback only; when a composer existed at request time, the backend
+    // correctly preserved it and the restored draft remains in Drafts.
+    if pending.open_composer && !pending.composer_was_open && s.compose.is_none() {
+        s.compose = Some(ComposeState::from_draft(&draft));
+    }
+    let (message, kind) = if pending.open_composer && pending.composer_was_open {
+        (
+            "Draft restored and saved in Drafts; the open composer was left unchanged.",
+            ToastKind::Warning,
+        )
+    } else if pending.open_composer {
+        (
+            if pending.state == OutboxState::Unknown {
+                "Draft restored. Check your provider before resending an unknown outcome."
+            } else {
+                "Send cancelled before submission. Exact draft restored."
+            },
+            if pending.state == OutboxState::Unknown {
+                ToastKind::Warning
+            } else {
+                ToastKind::Success
+            },
+        )
+    } else {
+        (
+            "Schedule cancelled. The exact draft is saved in Drafts.",
+            ToastKind::Success,
+        )
+    };
+    compose_toast(s, message, kind);
+    compose_interaction_update(|interaction| interaction.outbox_restore = None);
+}
+
+fn send_outbox_now_from_ui(s: &mut AppState, outbox_id: String) {
+    let Some(entry) = s.outbox.iter().find(|entry| entry.id == outbox_id).cloned() else {
+        return;
+    };
+    if entry.state == OutboxState::Unknown {
+        compose_toast(
+            s,
+            "Send outcome is unknown. Check the provider before creating another send.",
+            ToastKind::Warning,
+        );
+        return;
+    }
+    if entry.state != OutboxState::Pending {
+        compose_toast(
+            s,
+            "Only pending mail can be sent from the outbox.",
+            ToastKind::Warning,
+        );
+        return;
+    }
+    if !entry.review {
+        compose_toast(
+            s,
+            "This message is already armed for its existing send time.",
+            ToastKind::Info,
+        );
+        return;
+    }
+    s.pending_commands
+        .push(BackendCommand::SendOutboxNow(outbox_id));
+    compose_toast(
+        s,
+        "Send requested. The outbox entry stays visible until the backend confirms submission.",
+        ToastKind::Info,
+    );
+}
+
+fn reschedule_outbox_eligible(entry: &emc2_core::OutboxStatus) -> bool {
+    entry.state == OutboxState::Pending && entry.scheduled_for.is_some()
+}
+
+fn close_reschedule_outbox(s: &mut AppState) {
+    let pending = compose_interaction(|interaction| interaction.reschedule_open.clone());
+    if let Some(pending) = pending {
+        s.quick_track_edit = pending.preserved_quick_track;
+        compose_interaction_update(|interaction| interaction.reschedule_open = None);
+    }
+}
+
+fn toggle_reschedule_outbox(s: &mut AppState, outbox_id: String) {
+    if compose_interaction(|interaction| {
+        interaction
+            .reschedule_open
+            .as_ref()
+            .is_some_and(|pending| pending.outbox_id == outbox_id)
+    }) {
+        close_reschedule_outbox(s);
+        return;
+    }
+    let Some(entry) = s.outbox.iter().find(|entry| entry.id == outbox_id).cloned() else {
+        return;
+    };
+    if !reschedule_outbox_eligible(&entry) {
+        compose_toast(
+            s,
+            "Only pending scheduled mail can be rescheduled.",
+            ToastKind::Warning,
+        );
+        return;
+    }
+    close_reschedule_outbox(s);
+    let preserved_quick_track = s.quick_track_edit.clone();
+    let initial = entry.due_at.max(s.now_ms() + MIN_SCHEDULE_AHEAD_MS);
+    s.quick_track_edit = rune::TextEdit::new(format_local_timestamp(initial));
+    compose_interaction_update(|interaction| {
+        interaction.reschedule_open = Some(PendingReschedule {
+            outbox_id,
+            preserved_quick_track,
+        });
+    });
+}
+
+fn request_reschedule_outbox(s: &mut AppState, outbox_id: String, schedule_at: Option<i64>) {
+    let Some(entry) = s.outbox.iter().find(|entry| entry.id == outbox_id).cloned() else {
+        return;
+    };
+    if !reschedule_outbox_eligible(&entry) {
+        compose_toast(
+            s,
+            "Only pending scheduled mail can be rescheduled. Check uncertain outcomes with your provider.",
+            ToastKind::Warning,
+        );
+        close_reschedule_outbox(s);
+        return;
+    }
+    let schedule_at = match schedule_at.or_else(|| parse_schedule_edit_ms(&s.quick_track_edit.text))
+    {
+        Some(at) => at,
+        None => {
+            compose_toast(
+                s,
+                "Enter the new send time as YYYY-MM-DD HH:MM (local time).",
+                ToastKind::Warning,
+            );
+            return;
+        }
+    };
+    let now = s.now_ms();
+    if schedule_at < now + MIN_SCHEDULE_AHEAD_MS || schedule_at > now + SCHEDULE_HORIZON_MS {
+        compose_toast(
+            s,
+            "Choose a reschedule time at least one minute ahead and within one year.",
+            ToastKind::Warning,
+        );
+        return;
+    }
+    s.pending_commands.push(BackendCommand::RescheduleOutbox {
+        id: outbox_id,
+        schedule_at,
+    });
+    close_reschedule_outbox(s);
+    compose_toast(
+        s,
+        "Reschedule requested. The outbox entry keeps its current time until the backend confirms it.",
+        ToastKind::Info,
+    );
+}
+
+fn reschedule_stale_watcher(state: &AppState) -> Option<El> {
+    let pending = compose_interaction(|interaction| interaction.reschedule_open.clone())?;
+    let still_open = state
+        .outbox
+        .iter()
+        .any(|entry| entry.id == pending.outbox_id && reschedule_outbox_eligible(entry));
+    if still_open {
+        return None;
+    }
+    Some(
+        el().key(format!("outbox-reschedule-stale-{}", pending.outbox_id))
+            .w(0.0)
+            .h(0.0)
+            .a11y_hidden()
+            .on_mount(move |s: &mut AppState, _| close_reschedule_outbox(s)),
+    )
+}
+
+fn request_outbox_discard(s: &mut AppState, outbox_id: String) {
     let Some(entry) = s.outbox.iter().find(|entry| entry.id == outbox_id).cloned() else {
         return;
     };
     match entry.state {
-        OutboxState::Pending | OutboxState::Failed => {
-            s.pending_commands
-                .push(BackendCommand::CancelOutbox(outbox_id));
+        OutboxState::Submitting => compose_toast(
+            s,
+            "Wait for the current send to finish before discarding this entry.",
+            ToastKind::Warning,
+        ),
+        OutboxState::Sent => {
+            s.pending_commands.push(BackendCommand::DiscardOutbox {
+                id: outbox_id,
+                confirm_unknown: false,
+            });
             compose_toast(
                 s,
-                "Cancellation requested. The outbox entry stays visible until the backend confirms it.",
+                "Dismissal requested. The sent receipt stays visible until the backend confirms it.",
                 ToastKind::Info,
             );
         }
-        OutboxState::Unknown => compose_toast(
-            s,
-            "Send outcome is unknown. Check the provider before cancelling or retrying this message.",
-            ToastKind::Warning,
-        ),
-        OutboxState::Submitting | OutboxState::Sent => compose_toast(
-            s,
-            "This send can no longer be cancelled.",
-            ToastKind::Warning,
-        ),
+        state => compose_interaction_update(|interaction| {
+            interaction.outbox_discard = Some(PendingOutboxDiscard { outbox_id, state });
+        }),
     }
+}
+
+fn pending_outbox_discard_valid(state: &AppState, pending: &PendingOutboxDiscard) -> bool {
+    state
+        .outbox
+        .iter()
+        .any(|entry| entry.id == pending.outbox_id && entry.state == pending.state)
+}
+
+fn pending_outbox_discard_message(pending: &PendingOutboxDiscard) -> &'static str {
+    if pending.state == OutboxState::Unknown {
+        "Discard this local copy? It may already have been sent. Check your provider before discarding it."
+    } else {
+        "Discard this unsent message from this device?"
+    }
+}
+
+fn confirm_outbox_discard(s: &mut AppState) {
+    let pending = compose_interaction(|interaction| interaction.outbox_discard.clone());
+    if let Some(pending) = pending {
+        if pending_outbox_discard_valid(s, &pending) {
+            s.pending_commands.push(BackendCommand::DiscardOutbox {
+                id: pending.outbox_id,
+                confirm_unknown: pending.state == OutboxState::Unknown,
+            });
+            compose_toast(
+                s,
+                "Discard requested. The outbox entry stays visible until the backend confirms it.",
+                ToastKind::Info,
+            );
+        } else {
+            compose_toast(
+                s,
+                "This outbox entry changed. Refresh its status before discarding it.",
+                ToastKind::Warning,
+            );
+        }
+    }
+    compose_interaction_update(|interaction| interaction.outbox_discard = None);
+}
+
+fn cancel_outbox_discard(_: &mut AppState) {
+    compose_interaction_update(|interaction| interaction.outbox_discard = None);
+}
+
+fn outbox_discard_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
+    let pending = compose_interaction(|interaction| interaction.outbox_discard.clone())?;
+    if !pending_outbox_discard_valid(state, &pending) {
+        return None;
+    }
+    Some(
+        col()
+            .key("outbox-discard-confirmation")
+            .role("alertdialog")
+            .label("Discard outbox entry")
+            .w(300.0)
+            .padding(10.0)
+            .gap(8.0)
+            .fill(theme.raised)
+            .border(1.0, theme.line)
+            .radius(RADIUS_CONTROL)
+            .shadow(
+                10.0,
+                28.0,
+                Color::BLACK.alpha(if theme.is_dark { 0.4 } else { 0.18 }),
+            )
+            .anchored_fit(
+                &format!("scheduled-discard-{}", pending.outbox_id),
+                Side::Top,
+                Align::End,
+                6.0,
+            )
+            .child(
+                text(pending_outbox_discard_message(&pending))
+                    .key("outbox-discard-confirmation-copy")
+                    .font(kit.ty.small_medium)
+                    .color(theme.text)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
+                row()
+                    .key("outbox-discard-confirmation-actions")
+                    .w_full()
+                    .justify_end()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(cancel_outbox_discard)
+                            .build(kit)
+                            .key("outbox-discard-cancel"),
+                    )
+                    .child(
+                        Button::new("Discard")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press(confirm_outbox_discard)
+                            .build(kit)
+                            .key("outbox-discard-confirm"),
+                    ),
+            ),
+    )
 }
 
 fn pending_delete_message(state: &AppState, pending: &PendingDraftDelete) -> &'static str {
@@ -2490,19 +2891,41 @@ fn draft_row(draft: &Draft, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> E
         .on_press(move |s: &mut AppState| resume_draft_guarded(s, resume_id.clone()))
 }
 
+fn outbox_entry_visible_in_recovery(entry: &emc2_core::OutboxStatus) -> bool {
+    entry.scheduled_for.is_some() || entry.state != OutboxState::Pending || entry.review
+}
+
+fn attach_scheduled_overlays(mut page: El, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    if let Some(watcher) = outbox_restore_watcher(state) {
+        page = page.child(watcher);
+    }
+    if let Some(watcher) = reschedule_stale_watcher(state) {
+        page = page.child(watcher);
+    }
+    if let Some(confirmation) = outbox_discard_panel(state, theme, kit) {
+        page = page.child(confirmation);
+    }
+    page
+}
+
 pub fn view_scheduled_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
-    let entries: Vec<&emc2_core::OutboxStatus> = state
+    let mut entries: Vec<&emc2_core::OutboxStatus> = state
         .outbox
         .iter()
         .filter(|entry| {
-            entry.scheduled_for.is_some()
-                && (entry.state != OutboxState::Sent || entry.warning.is_some())
+            outbox_entry_visible_in_recovery(entry)
                 && state
                     .account_filter
                     .as_ref()
                     .is_none_or(|account| *account == entry.account_id)
         })
         .collect();
+    entries.sort_by(|left, right| {
+        left.due_at
+            .cmp(&right.due_at)
+            .then_with(|| left.created_at.cmp(&right.created_at))
+            .then_with(|| left.id.cmp(&right.id))
+    });
     let mut page = col()
         .key("scheduled-page")
         .w_full()
@@ -2510,13 +2933,19 @@ pub fn view_scheduled_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
         .padding(16.0)
         .gap(10.0)
         .child(
-            text("Scheduled")
+            text("Scheduled and outbox")
                 .key("scheduled-title")
                 .font(kit.ty.body_medium)
                 .color(theme.text),
         );
 
-    if entries.iter().any(|entry| entry.review) {
+    let needs_review = entries.iter().any(|entry| {
+        entry.state == OutboxState::Failed
+            || entry.state == OutboxState::Unknown
+            || (entry.state == OutboxState::Pending && entry.review)
+            || (entry.state == OutboxState::Sent && entry.warning.is_some())
+    });
+    if needs_review {
         page = page.child(
             row()
                 .key("scheduled-review-banner")
@@ -2526,7 +2955,7 @@ pub fn view_scheduled_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
                 .fill(theme.warning_soft)
                 .border(1.0, theme.warning)
                 .child(
-                    text("Restarted or missed schedule — review before sending")
+                    text("Held and uncertain sends are never retried automatically. Review each outcome before acting.")
                         .key("scheduled-review-copy")
                         .font(kit.ty.small_medium)
                         .color(theme.warning)
@@ -2537,16 +2966,17 @@ pub fn view_scheduled_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
     }
 
     if entries.is_empty() {
-        return page.child(empty_state(
-            "Nothing scheduled",
-            "Messages you send later will appear here with their delivery state.",
+        let page = page.child(empty_state(
+            "No scheduled or recovered mail",
+            "Scheduled sends, held outcomes and terminal receipts will appear here without message content.",
             "scheduled-empty",
             theme,
             kit,
         ));
+        return attach_scheduled_overlays(page, state, theme, kit);
     }
 
-    page.child(
+    let page = page.child(
         col()
             .key("scheduled-list")
             .w_full()
@@ -2561,7 +2991,44 @@ pub fn view_scheduled_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
                     .into_iter()
                     .map(|entry| scheduled_row(entry, state, theme, kit)),
             ),
-    )
+    );
+    attach_scheduled_overlays(page, state, theme, kit)
+}
+
+fn outbox_entry_title(entry: &emc2_core::OutboxStatus, now: i64) -> &'static str {
+    if missed_schedule(entry, now) {
+        "Missed scheduled message"
+    } else if entry.scheduled_for.is_some() {
+        "Scheduled message"
+    } else {
+        "Outbox message"
+    }
+}
+
+fn outbox_status_copy(entry: &emc2_core::OutboxStatus, now: i64) -> String {
+    match entry.state {
+        OutboxState::Pending if entry.review && missed_schedule(entry, now) => {
+            "Missed its scheduled time and was not sent. Review this saved message.".into()
+        }
+        OutboxState::Pending if entry.review => {
+            "Not sent. Review this saved message; it will not send automatically.".into()
+        }
+        OutboxState::Pending if entry.scheduled_for.is_some() => {
+            "Waiting for the scheduled time. Emc² must be running and online.".into()
+        }
+        OutboxState::Pending => format!(
+            "Sending in {} seconds.",
+            (entry.due_at - now).max(0).div_ceil(1_000)
+        ),
+        OutboxState::Submitting => "Submitting. Undo is no longer available.".into(),
+        OutboxState::Sent => "Provider accepted this message. There is no recall.".into(),
+        OutboxState::Failed => {
+            "Provider rejected this message before acceptance. Edit before trying again.".into()
+        }
+        OutboxState::Unknown => {
+            "Send status unknown. Check your provider. Resending may send a duplicate.".into()
+        }
+    }
 }
 
 fn scheduled_row(
@@ -2570,13 +3037,7 @@ fn scheduled_row(
     theme: &Emc2Theme,
     kit: &Kit,
 ) -> El {
-    let cancel_id = entry.id.clone();
-    let edit_id = entry.id.clone();
-    let source_draft = state
-        .drafts
-        .iter()
-        .find(|draft| draft.id == entry.source_draft_id)
-        .cloned();
+    let now = state.now_ms();
     let (badge, badge_fill, badge_ink) = match entry.state {
         OutboxState::Pending => ("Pending", theme.accent_soft, theme.accent_ink),
         OutboxState::Submitting => ("Submitting", theme.accent_soft, theme.accent_ink),
@@ -2584,48 +3045,82 @@ fn scheduled_row(
         OutboxState::Failed => ("Failed", theme.danger_soft, theme.danger),
         OutboxState::Unknown => ("Unknown", theme.warning_soft, theme.warning),
     };
-    let badge = if entry.review && entry.state != OutboxState::Sent {
+    let badge = if missed_schedule(entry, now) {
+        "Missed"
+    } else if entry.review && entry.state == OutboxState::Pending {
         "Review needed"
     } else {
         badge
     };
     let account = account_label(state, &entry.account_id);
-    let when = entry.scheduled_for.unwrap_or(entry.due_at);
-    let subject = source_draft
-        .as_ref()
-        .map(|draft| {
-            if draft.subject.trim().is_empty() {
-                "No subject".to_string()
+    let timing = entry.scheduled_for.map_or_else(
+        || format!("Due at {}", format_local_timestamp(entry.due_at)),
+        |scheduled| format!("Scheduled for {}", format_local_timestamp(scheduled)),
+    );
+
+    let mut actions = row()
+        .key("scheduled-actions")
+        .w_full()
+        .justify_end()
+        .center_y()
+        .gap(6.0)
+        .flex_wrap();
+
+    if entry.state == OutboxState::Pending && entry.review {
+        let send_id = entry.id.clone();
+        actions = actions.child(text_button(
+            "Send now",
+            format!("scheduled-send-now-{}", entry.id),
+            kit,
+            ButtonVariant::Submit,
+            move |s: &mut AppState| send_outbox_now_from_ui(s, send_id.clone()),
+        ));
+    }
+    if !matches!(entry.state, OutboxState::Submitting | OutboxState::Sent) {
+        let edit_id = entry.id.clone();
+        actions = actions.child(text_button(
+            "Edit back to draft",
+            format!("scheduled-edit-{}", entry.id),
+            kit,
+            ButtonVariant::Outline,
+            move |s: &mut AppState| request_outbox_restore(s, edit_id.clone(), true),
+        ));
+    }
+    if entry.state == OutboxState::Pending && entry.scheduled_for.is_some() {
+        let reschedule_id = entry.id.clone();
+        let cancel_id = entry.id.clone();
+        actions = actions
+            .child(text_button(
+                "Reschedule",
+                format!("scheduled-reschedule-{}", entry.id),
+                kit,
+                ButtonVariant::Outline,
+                move |s: &mut AppState| toggle_reschedule_outbox(s, reschedule_id.clone()),
+            ))
+            .child(text_button(
+                "Cancel schedule",
+                format!("scheduled-cancel-{}", entry.id),
+                kit,
+                ButtonVariant::GhostMuted,
+                move |s: &mut AppState| request_outbox_restore(s, cancel_id.clone(), false),
+            ));
+    }
+    if entry.state != OutboxState::Submitting {
+        let discard_id = entry.id.clone();
+        actions = actions.child(text_button(
+            if entry.state == OutboxState::Sent {
+                "Dismiss"
             } else {
-                state.display_text(&draft.subject, None)
-            }
-        })
-        .unwrap_or_else(|| format!("Draft {}", entry.source_draft_id));
-    let recipients = source_draft
-        .as_ref()
-        .map(|draft| state.display_text(&draft.to.join(", "), None))
-        .filter(|to| !to.trim().is_empty())
-        .unwrap_or_else(|| "Recipients unavailable locally".to_string());
+                "Discard"
+            },
+            format!("scheduled-discard-{}", entry.id),
+            kit,
+            ButtonVariant::GhostMuted,
+            move |s: &mut AppState| request_outbox_discard(s, discard_id.clone()),
+        ));
+    }
 
-    let edit_state = if source_draft.is_some() {
-        State::Rest
-    } else {
-        State::Disabled
-    };
-    let edit_button = {
-        let mut button = Button::new("Edit back to draft")
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular);
-        if source_draft.is_none() {
-            button = button.state(edit_state);
-        }
-        button
-            .on_press(move |s: &mut AppState| cancel_outbox_from_ui(s, edit_id.clone()))
-            .build(kit)
-            .key(format!("scheduled-edit-{}", entry.id))
-    };
-
-    col()
+    let mut row_content = col()
         .key(format!("scheduled-row-{}", entry.id))
         .w_full()
         .padding(12.0)
@@ -2639,7 +3134,7 @@ fn scheduled_row(
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text(subject)
+                    text(outbox_entry_title(entry, now))
                         .key("scheduled-subject")
                         .font(kit.ty.ui_medium)
                         .color(theme.text)
@@ -2660,14 +3155,26 @@ fn scheduled_row(
         )
         .child(
             text(format!(
-                "{recipients} · {account} · {}",
-                format_local_timestamp(when)
+                "{account} · {timing} local time · Created {}",
+                format_local_timestamp(entry.created_at)
             ))
             .key("scheduled-meta")
             .font(kit.ty.text_xsmall)
             .color(theme.text_secondary)
             .wrap()
             .w_full(),
+        )
+        .child(
+            text(outbox_status_copy(entry, now))
+                .key("scheduled-status-copy")
+                .font(kit.ty.text_xsmall)
+                .color(if entry.state == OutboxState::Unknown {
+                    theme.warning
+                } else {
+                    theme.text_secondary
+                })
+                .wrap()
+                .w_full(),
         )
         .children(entry.warning.as_deref().map(|warning| {
             text(format!("Warning: {warning}"))
@@ -2677,22 +3184,98 @@ fn scheduled_row(
                 .wrap()
                 .w_full()
         }))
-        .child(
+        .child(actions);
+
+    if compose_interaction(|interaction| {
+        interaction
+            .reschedule_open
+            .as_ref()
+            .is_some_and(|pending| pending.outbox_id == entry.id)
+    }) {
+        let one_hour_id = entry.id.clone();
+        let tomorrow_id = entry.id.clone();
+        let monday_id = entry.id.clone();
+        let custom_submit_id = entry.id.clone();
+        let custom_button_id = entry.id.clone();
+        let one_hour_at = now + 60 * 60 * 1_000;
+        let tomorrow_at = tomorrow_morning(now);
+        let monday_at = next_monday_morning(now);
+        row_content = row_content.child(
             row()
-                .key("scheduled-actions")
+                .key(format!("scheduled-reschedule-panel-{}", entry.id))
                 .w_full()
-                .justify_end()
-                .center_y()
                 .gap(6.0)
-                .child(edit_button)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text("Choose a new local send time. Explicit rescheduling re-arms a held entry; nothing re-arms it automatically.")
+                        .key("scheduled-reschedule-copy")
+                        .font(kit.ty.text_xsmall)
+                        .color(theme.text_secondary)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(180.0),
+                )
+                .child(
+                    TextInput::new(&state.quick_track_edit)
+                        .width(Some(150.0))
+                        .label("New send time (local time)")
+                        .placeholder("YYYY-MM-DD HH:MM")
+                        .on_edit(|s: &mut AppState| &mut s.quick_track_edit)
+                        .on_submit(move |s: &mut AppState, _| {
+                            request_reschedule_outbox(s, custom_submit_id.clone(), None)
+                        })
+                        .build(kit)
+                        .key(format!("scheduled-reschedule-time-{}", entry.id)),
+                )
                 .child(text_button(
-                    "Cancel",
-                    format!("scheduled-cancel-{}", entry.id),
+                    "Save custom time",
+                    format!("scheduled-reschedule-save-{}", entry.id),
+                    kit,
+                    ButtonVariant::Submit,
+                    move |s: &mut AppState| {
+                        request_reschedule_outbox(s, custom_button_id.clone(), None)
+                    },
+                ))
+                .child(text_button(
+                    "In 1 hour",
+                    format!("scheduled-reschedule-one-hour-{}", entry.id),
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| {
+                        request_reschedule_outbox(s, one_hour_id.clone(), Some(one_hour_at))
+                    },
+                ))
+                .child(text_button(
+                    "Tomorrow morning",
+                    format!("scheduled-reschedule-tomorrow-{}", entry.id),
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| {
+                        request_reschedule_outbox(s, tomorrow_id.clone(), Some(tomorrow_at))
+                    },
+                ))
+                .child(text_button(
+                    "Monday morning",
+                    format!("scheduled-reschedule-monday-{}", entry.id),
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| {
+                        request_reschedule_outbox(s, monday_id.clone(), Some(monday_at))
+                    },
+                ))
+                .child(text_button(
+                    "Cancel reschedule",
+                    format!("scheduled-reschedule-cancel-{}", entry.id),
                     kit,
                     ButtonVariant::GhostMuted,
-                    move |s: &mut AppState| cancel_outbox_from_ui(s, cancel_id.clone()),
+                    close_reschedule_outbox,
                 )),
-        )
+        );
+    }
+
+    row_content
 }
 
 fn empty_state(
@@ -2947,7 +3530,6 @@ mod tests {
     fn scheduled_page_renders_review_banner_rows_and_edit_action() {
         let state = AppState::demo();
         let outbox_id = state.outbox[0].id.clone();
-        let source_draft_id = state.outbox[0].source_draft_id.clone();
         let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(
@@ -2979,7 +3561,7 @@ mod tests {
                     .iter()
                     .any(|toast| toast.message.contains("Cancellation requested"))
             );
-            let _ = source_draft_id;
+            compose_interaction_update(|interaction| interaction.outbox_restore = None);
         });
     }
 
@@ -3496,6 +4078,12 @@ subject",
             .find(|draft| draft.id == draft_id)
             .expect("draft")
             .send_unknown = true;
+        let (account_id, revision) = state
+            .drafts
+            .iter()
+            .find(|draft| draft.id == draft_id)
+            .map(|draft| (draft.account_id.clone(), draft.revision))
+            .expect("draft");
         let pending = PendingDraftDelete::Draft(draft_id.clone());
         assert!(pending_delete_message(&state, &pending).contains("may already have been sent"));
 
@@ -3514,8 +4102,327 @@ subject",
             assert!(!state.drafts.iter().any(|draft| draft.id == draft_id));
             assert!(state.pending_commands.iter().any(|command| matches!(
                 command,
-                BackendCommand::DeleteDraft(id) if id == &draft_id
+                BackendCommand::DeleteDraftChecked {
+                    account_id: command_account,
+                    draft_id: command_draft,
+                    expected_revision,
+                    confirm_unknown: true,
+                } if command_draft == &draft_id && command_account == &account_id && *expected_revision == revision
             )));
+        });
+    }
+
+    fn outbox_test_entry(
+        template: &emc2_core::OutboxStatus,
+        id: &str,
+        state: OutboxState,
+        scheduled_for: Option<i64>,
+        review: bool,
+    ) -> emc2_core::OutboxStatus {
+        let mut entry = template.clone();
+        entry.id = id.into();
+        entry.state = state;
+        entry.scheduled_for = scheduled_for;
+        entry.review = review;
+        entry.due_at = scheduled_for.unwrap_or(entry.due_at);
+        entry.warning = None;
+        entry
+    }
+
+    fn runtime_has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some(key))
+    }
+
+    #[test]
+    fn scheduled_page_exposes_recovered_and_terminal_entries_without_message_content() {
+        let mut state = AppState::demo();
+        let template = state.outbox[0].clone();
+        let ordinary = outbox_test_entry(
+            &template,
+            "ordinary-undo",
+            OutboxState::Pending,
+            None,
+            false,
+        );
+        let recovered = outbox_test_entry(
+            &template,
+            "recovered-pending",
+            OutboxState::Pending,
+            None,
+            true,
+        );
+        let submitting = outbox_test_entry(
+            &template,
+            "submitting",
+            OutboxState::Submitting,
+            None,
+            false,
+        );
+        let failed = outbox_test_entry(&template, "failed", OutboxState::Failed, None, true);
+        let unknown = outbox_test_entry(&template, "unknown", OutboxState::Unknown, None, true);
+        let sent = outbox_test_entry(&template, "sent", OutboxState::Sent, None, false);
+        state.outbox = vec![ordinary, recovered, submitting, failed, unknown, sent];
+
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(!runtime_has_key(&rt, "scheduled-row-ordinary-undo"));
+        for id in [
+            "recovered-pending",
+            "submitting",
+            "failed",
+            "unknown",
+            "sent",
+        ] {
+            assert!(
+                runtime_has_key(&rt, &format!("scheduled-row-{id}")),
+                "missing row for {id}"
+            );
+        }
+        assert!(runtime_has_key(&rt, "scheduled-review-banner"));
+        assert!(runtime_has_key(&rt, "scheduled-discard-sent"));
+    }
+
+    #[test]
+    fn send_now_is_wired_only_for_held_pending_entries() {
+        let mut state = AppState::demo();
+        let template = state.outbox[0].clone();
+        state.outbox = vec![
+            outbox_test_entry(&template, "held", OutboxState::Pending, None, true),
+            outbox_test_entry(&template, "unknown", OutboxState::Unknown, None, true),
+        ];
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(runtime_has_key(&rt, "scheduled-send-now-held"));
+        assert!(!runtime_has_key(&rt, "scheduled-send-now-unknown"));
+        click(&mut rt, "scheduled-send-now-held");
+        rt.update(|state, _| {
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::SendOutboxNow(id) if id == "held"
+            )));
+            assert!(state.outbox.iter().any(|entry| entry.id == "held"));
+        });
+    }
+
+    #[test]
+    fn reschedule_panel_sends_explicit_backend_command_without_rearming_local_copy() {
+        let mut state = AppState::demo();
+        let entry = state
+            .outbox
+            .iter()
+            .find(|entry| entry.review)
+            .expect("review fixture")
+            .clone();
+        let outbox_id = entry.id.clone();
+        let expected_at = state.now_ms() + 60 * 60 * 1_000;
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, &format!("scheduled-reschedule-{outbox_id}"));
+        rt.frame(0.0);
+        assert!(runtime_has_key(
+            &rt,
+            &format!("scheduled-reschedule-panel-{outbox_id}")
+        ));
+        click(
+            &mut rt,
+            &format!("scheduled-reschedule-one-hour-{outbox_id}"),
+        );
+        rt.update(|state, _| {
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::RescheduleOutbox { id, schedule_at }
+                    if id == &outbox_id && *schedule_at == expected_at
+            )));
+            let current = state
+                .outbox
+                .iter()
+                .find(|entry| entry.id == outbox_id)
+                .expect("entry remains authoritative");
+            assert_eq!(current.scheduled_for, entry.scheduled_for);
+            assert!(current.review);
+        });
+    }
+
+    #[test]
+    fn custom_reschedule_time_is_parsed_as_local_time() {
+        let mut state = AppState::demo();
+        let entry = state
+            .outbox
+            .iter()
+            .find(|entry| entry.review)
+            .expect("review fixture")
+            .clone();
+        let outbox_id = entry.id.clone();
+        let expected_at = state.now_ms() + 2 * 60 * 60 * 1_000;
+        let input = Local
+            .timestamp_millis_opt(expected_at)
+            .single()
+            .expect("local time")
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let expected_at = parse_schedule_edit_ms(&input).expect("minute precision");
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, &format!("scheduled-reschedule-{outbox_id}"));
+        rt.frame(0.0);
+        rt.update(|state, _| state.quick_track_edit.replace_text(input));
+        rt.frame(0.0);
+        click(&mut rt, &format!("scheduled-reschedule-save-{outbox_id}"));
+        rt.update(|state, _| {
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::RescheduleOutbox { id, schedule_at }
+                    if id == &outbox_id && *schedule_at == expected_at
+            )));
+        });
+    }
+
+    #[test]
+    fn unknown_discard_requires_duplicate_risk_confirmation_payload() {
+        let mut state = AppState::demo();
+        let template = state.outbox[0].clone();
+        state.outbox = vec![outbox_test_entry(
+            &template,
+            "unknown",
+            OutboxState::Unknown,
+            None,
+            true,
+        )];
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(!runtime_has_key(&rt, "scheduled-send-now-unknown"));
+        assert!(!runtime_has_key(&rt, "scheduled-reschedule-unknown"));
+        click(&mut rt, "scheduled-discard-unknown");
+        rt.frame(0.0);
+        assert!(runtime_has_key(&rt, "outbox-discard-confirmation"));
+        rt.update(|state, _| {
+            assert!(!state.pending_commands.iter().any(|command| {
+                matches!(command, BackendCommand::DiscardOutbox { id, .. } if id == "unknown")
+            }));
+        });
+
+        click(&mut rt, "outbox-discard-confirm");
+        rt.frame(0.0);
+        rt.update(|state, _| {
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::DiscardOutbox {
+                    id,
+                    confirm_unknown: true,
+                } if id == "unknown"
+            )));
+            assert!(state.outbox.iter().any(|entry| entry.id == "unknown"));
+        });
+    }
+
+    #[test]
+    fn sent_receipt_dismissal_is_immediate_but_not_optimistic() {
+        let mut state = AppState::demo();
+        let template = state.outbox[0].clone();
+        state.outbox = vec![outbox_test_entry(
+            &template,
+            "sent",
+            OutboxState::Sent,
+            Some(emc2_core::DEMO_NOW - 60_000),
+            false,
+        )];
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "scheduled-discard-sent");
+        rt.frame(0.0);
+        assert!(!runtime_has_key(&rt, "outbox-discard-confirmation"));
+        rt.update(|state, _| {
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::DiscardOutbox {
+                    id,
+                    confirm_unknown: false,
+                } if id == "sent"
+            )));
+            assert!(state.outbox.iter().any(|entry| entry.id == "sent"));
+        });
+    }
+
+    #[test]
+    fn confirmed_edit_restores_draft_in_composer_without_optimistic_success() {
+        let mut state = AppState::demo();
+        let entry = state.outbox[0].clone();
+        let outbox_id = entry.id.clone();
+        let draft_id = entry.source_draft_id.clone();
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, &format!("scheduled-edit-{outbox_id}"));
+        rt.update(|state, _| {
+            assert!(state.compose.is_none());
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::CancelOutbox(id) if id == &outbox_id
+            )));
+        });
+
+        rt.update(|state, _| {
+            state.outbox.retain(|entry| entry.id != outbox_id);
+            let draft = state
+                .drafts
+                .iter_mut()
+                .find(|draft| draft.id == draft_id)
+                .expect("source draft");
+            draft.revision = draft.revision.saturating_add(1);
+        });
+        rt.frame(0.0);
+        rt.update(|state, _| {
+            assert!(
+                state
+                    .compose
+                    .as_ref()
+                    .is_some_and(|compose| compose.draft_id.as_deref() == Some(draft_id.as_str()))
+            );
+        });
+    }
+
+    #[test]
+    fn confirmed_edit_preserves_an_already_open_composer() {
+        let mut state = AppState::demo();
+        let entry = state.outbox[0].clone();
+        let outbox_id = entry.id.clone();
+        let draft_id = entry.source_draft_id.clone();
+        state.open_new_compose();
+        let mut rt = Runtime::new(state, scheduled_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, &format!("scheduled-edit-{outbox_id}"));
+        rt.update(|state, _| {
+            state.outbox.retain(|entry| entry.id != outbox_id);
+            let draft = state
+                .drafts
+                .iter_mut()
+                .find(|draft| draft.id == draft_id)
+                .expect("source draft");
+            draft.revision = draft.revision.saturating_add(1);
+        });
+        rt.frame(0.0);
+        rt.update(|state, _| {
+            assert!(
+                state
+                    .compose
+                    .as_ref()
+                    .is_some_and(|compose| compose.draft_id.is_none())
+            );
+            assert!(
+                state
+                    .toasts
+                    .iter()
+                    .any(|toast| toast.message.contains("open composer was left unchanged"))
+            );
         });
     }
 
