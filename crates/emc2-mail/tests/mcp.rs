@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use emc2_core::{
-    Account, AccountCredentials, AgentGrant, AgentTool, Category, Commitment, CommitmentStatus,
-    InboxTab, Mail, MailDirection, MailHandled, MailHandledBy, McpSettings, Project, Provider,
-    Rule, StoredAccount,
+    Account, AccountCredentials, AgentGrant, AgentProposalStatus, AgentTool, Category, Commitment,
+    CommitmentStatus, DraftAttachment, InboxTab, Mail, MailDirection, MailHandled, MailHandledBy,
+    McpSettings, Project, Provider, Rule, StoredAccount,
 };
 use emc2_mail::{MailService, MockTransport};
 use emc2_store::MailStore;
@@ -1265,5 +1265,267 @@ async fn propose_draft_preserves_review_shape_and_rejects_non_plain_or_unknown_c
     }
     assert!(fixture.store.list_drafts("a").unwrap().is_empty());
     assert!(fixture.transport.calls().is_empty());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn propose_draft_enforces_attachment_contract_before_and_at_approval() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-draft-attachments",
+            "draft-attachment-token",
+            vec![AgentTool::ProposeDraft],
+        ))
+        .unwrap();
+    let stored_a = fixture
+        .store
+        .store_upload_bytes(
+            "a",
+            "stored.txt",
+            "text/plain",
+            vec![b"stored bytes".to_vec()],
+            1024,
+        )
+        .unwrap();
+    let stored_b = fixture
+        .store
+        .store_upload_bytes(
+            "b",
+            "other.txt",
+            "text/plain",
+            vec![b"other account".to_vec()],
+            1024,
+        )
+        .unwrap();
+    let endpoint = fixture.server.endpoint();
+    let base = || json!({"to":["one@example.test"],"subject":"Synthetic","body":"Review"});
+
+    let mut valid_inline = base();
+    valid_inline["attachments"] =
+        json!([{"filename":"inline.txt","contentType":"text/plain","content":"eA=="}]);
+    let inline = tool(
+        &endpoint,
+        "draft-attachment-token",
+        "propose_draft",
+        json!({"accountId":"a","content":valid_inline}),
+    )
+    .await;
+    assert!(
+        !inline["result"]["isError"].as_bool().unwrap_or(false),
+        "{inline}"
+    );
+
+    let DraftAttachment::Stored {
+        filename,
+        content_type,
+        id,
+        size,
+    } = stored_a.clone()
+    else {
+        panic!("stored upload")
+    };
+    let mut valid_stored = base();
+    valid_stored["attachments"] = json!([{"filename":filename.clone(),"contentType":content_type.clone(),"id":id.clone(),"size":size}]);
+    let stored = tool(
+        &endpoint,
+        "draft-attachment-token",
+        "propose_draft",
+        json!({"accountId":"a","content":valid_stored}),
+    )
+    .await;
+    assert!(
+        !stored["result"]["isError"].as_bool().unwrap_or(false),
+        "{stored}"
+    );
+    assert_eq!(fixture.store.list_agent_proposals().unwrap().len(), 2);
+
+    let DraftAttachment::Stored {
+        filename: b_filename,
+        content_type: b_type,
+        id: b_id,
+        size: b_size,
+    } = stored_b
+    else {
+        panic!("stored upload")
+    };
+    let oversized_inline = "AAAA".repeat(174_764);
+    let mut invalid_inputs = vec![
+        json!([{"filename":"x.txt","contentType":"text/plain","content":"eA==","id":"123e4567-e89b-42d3-a456-426614174000"}]),
+        json!([{"filename":"x.txt","contentType":"text/plain","content":"eA==","size":1}]),
+        json!([{"filename":"../x.txt","contentType":"text/plain","content":"eA=="}]),
+        json!([{"filename":"x.txt","contentType":"not a type","content":"eA=="}]),
+        json!([{"filename":"x.txt","contentType":"text/plain","content":"YR=="}]),
+        json!([{"filename":"x.txt","contentType":"text/plain","content":" YQ=="}]),
+        json!([{"filename":"x.txt","contentType":"text/plain","content":oversized_inline}]),
+        json!(
+            (0..21)
+                .map(|_| json!({"filename":"x.txt","contentType":"text/plain","content":""}))
+                .collect::<Vec<_>>()
+        ),
+        json!([{"filename":b_filename,"contentType":b_type,"id":b_id,"size":b_size}]),
+        json!([{"filename":filename,"contentType":content_type,"id":id.clone(),"size":size+1}]),
+    ];
+    invalid_inputs
+        .push(json!([{"filename":"x.txt","contentType":"text/plain","id":"not-a-uuid","size":1}]));
+    for attachments in invalid_inputs {
+        let mut content = base();
+        content["attachments"] = attachments;
+        let rejected = tool(
+            &endpoint,
+            "draft-attachment-token",
+            "propose_draft",
+            json!({"accountId":"a","content":content}),
+        )
+        .await;
+        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    }
+    assert_eq!(fixture.store.list_agent_proposals().unwrap().len(), 2);
+
+    let proposal = decode_tool(&stored);
+    fixture.store.erase_upload(&id).unwrap();
+    let completed = emc2_mail::agent::approve_agent_proposal(
+        &fixture.store,
+        &fixture.service,
+        proposal["id"].as_str().unwrap(),
+        proposal["digest"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed.status, AgentProposalStatus::Failed);
+    assert!(fixture.store.list_drafts("a").unwrap().is_empty());
+    assert!(fixture.transport.calls().is_empty());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn reply_to_email_enforces_plain_send_schema_before_proposal() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-plain-reply",
+            "plain-reply-token",
+            vec![AgentTool::ReplyToEmail],
+        ))
+        .unwrap();
+    let endpoint = fixture.server.endpoint();
+    let proposal_count = || fixture.store.list_agent_proposals().unwrap().len();
+
+    let mut formatted_reply_to = mail("a");
+    formatted_reply_to.id = "a:formatted-reply-to".into();
+    formatted_reply_to.reply_to = Some("Reply Name <reply@example.com>".into());
+    fixture.store.save_mail(&formatted_reply_to).unwrap();
+    let rejected_address = tool(
+        &endpoint,
+        "plain-reply-token",
+        "reply_to_email",
+        json!({"id":"a:formatted-reply-to","body":"reply"}),
+    )
+    .await;
+    assert_eq!(rejected_address["result"]["isError"], true);
+    assert_eq!(proposal_count(), 0);
+
+    let mut controlled = mail("a");
+    controlled.id = "a:controlled".into();
+    controlled.subject = "bad\r\nsubject".into();
+    fixture.store.save_mail(&controlled).unwrap();
+    let rejected_subject = tool(
+        &endpoint,
+        "plain-reply-token",
+        "reply_to_email",
+        json!({"id":"a:controlled","body":"reply"}),
+    )
+    .await;
+    assert_eq!(rejected_subject["result"]["isError"], true);
+    assert_eq!(proposal_count(), 0);
+
+    let mut header_id = mail("a");
+    header_id.id = "a:header-id".into();
+    header_id.message_id = Some("<bad\nid@example.com>".into());
+    fixture.store.save_mail(&header_id).unwrap();
+    let rejected_header = tool(
+        &endpoint,
+        "plain-reply-token",
+        "reply_to_email",
+        json!({"id":"a:header-id","body":"reply"}),
+    )
+    .await;
+    assert_eq!(rejected_header["result"]["isError"], true);
+    assert_eq!(proposal_count(), 0);
+
+    let body = format!("{}😀", "x".repeat(999_999));
+    let rejected_utf16 = tool(
+        &endpoint,
+        "plain-reply-token",
+        "reply_to_email",
+        json!({"id":"a:1:1","body":body}),
+    )
+    .await;
+    assert_eq!(rejected_utf16["result"]["isError"], true);
+    assert_eq!(proposal_count(), 0);
+    let rejected_cc = tool(
+        &endpoint,
+        "plain-reply-token",
+        "reply_to_email",
+        json!({"id":"a:1:1","body":"reply","cc":["plain@example"]}),
+    )
+    .await;
+    assert_eq!(rejected_cc["result"]["isError"], true);
+    assert_eq!(proposal_count(), 0);
+    let rejected_serialized_size = tool(
+        &endpoint,
+        "plain-reply-token",
+        "reply_to_email",
+        json!({"id":"a:1:1","body":"é".repeat(1_000_000)}),
+    )
+    .await;
+    assert_eq!(rejected_serialized_size["result"]["isError"], true);
+    assert_eq!(proposal_count(), 0);
+
+    let accepted = tool(
+        &endpoint,
+        "plain-reply-token",
+        "reply_to_email",
+        json!({"id":"a:1:1","body":"reply","cc":["first.last+tag@example.com"]}),
+    )
+    .await;
+    assert!(
+        !accepted["result"]["isError"].as_bool().unwrap_or(false),
+        "{accepted}"
+    );
+    assert_eq!(proposal_count(), 1);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_email_mark_read_permission_names_mark_read() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-read-only",
+            "read-only-token",
+            vec![AgentTool::ReadEmail],
+        ))
+        .unwrap();
+    let response = tool(
+        &fixture.server.endpoint(),
+        "read-only-token",
+        "read_email",
+        json!({"id":"a:1:1","markRead":true}),
+    )
+    .await;
+    assert_eq!(response["result"]["isError"], true);
+    let decoded = decode_tool(&response);
+    assert_eq!(decoded["code"], "MCP_PERMISSION_REQUIRED");
+    assert!(
+        decoded["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not allow mark_read"),
+        "{decoded}"
+    );
     fixture.server.shutdown().await;
 }

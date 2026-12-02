@@ -133,6 +133,28 @@ pub enum Category {
     Other,
 }
 
+mod nullable_string_field {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<Option<String>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            None => serializer.serialize_none(),
+            Some(None) => serializer.serialize_unit(),
+            Some(Some(value)) => serializer.serialize_some(value),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer).map(Some)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailAttachment {
@@ -142,7 +164,12 @@ pub struct MailAttachment {
     pub size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "nullable_string_field::serialize",
+        deserialize_with = "nullable_string_field::deserialize"
+    )]
     pub content_id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_id: Option<String>,

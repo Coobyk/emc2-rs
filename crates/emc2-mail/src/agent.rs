@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use emc2_core::{
     AgentAction, AgentGrant, AgentPayload, AgentProposal, AgentProposalPayload,
-    AgentProposalReceipt, AgentProposalStatus, AgentTool, Category, Conversation, DraftContent,
-    InboxTab, LOCAL_EVIDENCE_CAVEAT, Mail, Rule, RuleCondition, apply_sort_decision,
-    correspondents, is_correspondent, matches_rule, matching_rule, sha256_hex, sort_mail_local,
+    AgentProposalReceipt, AgentProposalStatus, AgentTool, Category, Conversation, DraftAttachment,
+    DraftContent, InboxTab, LOCAL_EVIDENCE_CAVEAT, Mail, MailAttachment, MailDirection, Rule,
+    RuleCondition, apply_sort_decision, correspondents, is_correspondent, matches_rule,
+    matching_rule, sha256_hex, sort_mail_local,
 };
 use emc2_store::MailStore;
 use serde::Deserialize;
@@ -15,6 +16,603 @@ use crate::error::{MailError, MailResult};
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+const ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+const ATTACHMENT_COUNT: usize = 20;
+const INLINE_ATTACHMENT_BYTES: u64 = 1024 * 1024;
+const INLINE_ATTACHMENT_CONTENT_CHARS: usize = 699_052;
+const PLAIN_SEND_SERIALIZED_BYTES: usize = 1_900_000;
+
+fn utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            ch if ch <= '\u{1f}' => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+fn push_key(out: &mut String, first: &mut bool, key: &str) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    push_json_string(out, key);
+    out.push(':');
+}
+
+fn push_string_field(out: &mut String, first: &mut bool, key: &str, value: &str) {
+    push_key(out, first, key);
+    push_json_string(out, value);
+}
+
+fn push_u64_field(out: &mut String, first: &mut bool, key: &str, value: u64) {
+    push_key(out, first, key);
+    out.push_str(&value.to_string());
+}
+
+fn push_bool_field(out: &mut String, first: &mut bool, key: &str, value: bool) {
+    push_key(out, first, key);
+    out.push_str(if value { "true" } else { "false" });
+}
+
+fn push_string_array(out: &mut String, values: &[String]) {
+    out.push('[');
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        push_json_string(out, value);
+    }
+    out.push(']');
+}
+
+fn push_string_array_field(out: &mut String, first: &mut bool, key: &str, values: &[String]) {
+    push_key(out, first, key);
+    push_string_array(out, values);
+}
+
+fn mail_attachment_json(file: &MailAttachment) -> String {
+    let mut out = String::from("{");
+    let mut first = true;
+    let parsed_import_shape = file.source_index.is_some() || file.content_id.is_some();
+    if parsed_import_shape {
+        push_string_field(&mut out, &mut first, "id", &file.id);
+        if let Some(source_index) = file.source_index {
+            push_u64_field(&mut out, &mut first, "sourceIndex", u64::from(source_index));
+        }
+        if let Some(content_id) = &file.content_id {
+            push_key(&mut out, &mut first, "contentId");
+            match content_id {
+                Some(content_id) => push_json_string(&mut out, content_id),
+                None => out.push_str("null"),
+            }
+        }
+        push_string_field(&mut out, &mut first, "filename", &file.filename);
+        push_string_field(&mut out, &mut first, "contentType", &file.content_type);
+        push_u64_field(&mut out, &mut first, "size", file.size);
+    } else {
+        push_string_field(&mut out, &mut first, "id", &file.id);
+        push_string_field(&mut out, &mut first, "filename", &file.filename);
+        push_string_field(&mut out, &mut first, "contentType", &file.content_type);
+        push_u64_field(&mut out, &mut first, "size", file.size);
+        if file.size_is_estimate.is_some()
+            && file.upload_id.is_none()
+            && let Some(size_is_estimate) = file.size_is_estimate
+        {
+            push_bool_field(&mut out, &mut first, "sizeIsEstimate", size_is_estimate);
+        }
+    }
+    if !parsed_import_shape && file.size_is_estimate.is_some() && file.upload_id.is_none() {
+        if let Some(remote_part) = &file.remote_part {
+            push_string_field(&mut out, &mut first, "remotePart", remote_part);
+        }
+    } else if let Some(remote_part) = &file.remote_part {
+        if parsed_import_shape {
+            if let Some(unavailable) = file.unavailable {
+                push_bool_field(&mut out, &mut first, "unavailable", unavailable);
+            }
+            if let Some(upload_id) = &file.upload_id {
+                push_string_field(&mut out, &mut first, "uploadId", upload_id);
+            }
+            push_string_field(&mut out, &mut first, "remotePart", remote_part);
+            if let Some(size_is_estimate) = file.size_is_estimate {
+                push_bool_field(&mut out, &mut first, "sizeIsEstimate", size_is_estimate);
+            }
+            out.push('}');
+            return out;
+        }
+        push_string_field(&mut out, &mut first, "remotePart", remote_part);
+    }
+    if let Some(unavailable) = file.unavailable {
+        push_bool_field(&mut out, &mut first, "unavailable", unavailable);
+    }
+    if let Some(upload_id) = &file.upload_id {
+        push_string_field(&mut out, &mut first, "uploadId", upload_id);
+    }
+    if (parsed_import_shape || file.upload_id.is_some())
+        && let Some(size_is_estimate) = file.size_is_estimate
+    {
+        push_bool_field(&mut out, &mut first, "sizeIsEstimate", size_is_estimate);
+    }
+    out.push('}');
+    out
+}
+
+fn fingerprint_message_json(mail: &Mail) -> String {
+    let mut out = String::from("{");
+    let mut first = true;
+    push_string_field(&mut out, &mut first, "id", &mail.id);
+    push_string_field(&mut out, &mut first, "accountId", &mail.account_id);
+    push_string_field(&mut out, &mut first, "remoteId", &mail.remote_id);
+    if let Some(message_id) = &mail.message_id {
+        push_string_field(&mut out, &mut first, "messageId", message_id);
+    }
+    if let Some(in_reply_to) = &mail.in_reply_to {
+        push_string_field(&mut out, &mut first, "inReplyTo", in_reply_to);
+    }
+    if let Some(references) = &mail.references {
+        push_string_array_field(&mut out, &mut first, "references", references);
+    }
+    if let Some(thread_id) = &mail.thread_id {
+        push_string_field(&mut out, &mut first, "threadId", thread_id);
+    }
+    push_string_field(&mut out, &mut first, "to", &mail.to);
+    if let Some(cc) = &mail.cc {
+        push_string_field(&mut out, &mut first, "cc", cc);
+    }
+    if let Some(reply_to) = &mail.reply_to {
+        push_string_field(&mut out, &mut first, "replyTo", reply_to);
+    }
+    push_string_field(&mut out, &mut first, "address", &mail.address);
+    push_string_field(&mut out, &mut first, "subject", &mail.subject);
+    push_string_field(&mut out, &mut first, "body", &mail.body);
+    if let Some(attachments) = &mail.attachments {
+        push_key(&mut out, &mut first, "attachments");
+        out.push('[');
+        for (index, attachment) in attachments.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&mail_attachment_json(attachment));
+        }
+        out.push(']');
+    }
+    if let Some(direction) = mail.direction {
+        push_string_field(
+            &mut out,
+            &mut first,
+            "direction",
+            match direction {
+                MailDirection::Received => "received",
+                MailDirection::Sent => "sent",
+            },
+        );
+    }
+    out.push('}');
+    out
+}
+
+fn draft_attachment_json(file: &DraftAttachment) -> String {
+    let mut out = String::from("{");
+    let mut first = true;
+    match file {
+        DraftAttachment::Inline {
+            filename,
+            content_type,
+            content,
+        } => {
+            push_string_field(&mut out, &mut first, "filename", filename);
+            push_string_field(&mut out, &mut first, "contentType", content_type);
+            push_string_field(&mut out, &mut first, "content", content);
+        }
+        DraftAttachment::Stored {
+            filename,
+            content_type,
+            id,
+            size,
+        } => {
+            push_string_field(&mut out, &mut first, "filename", filename);
+            push_string_field(&mut out, &mut first, "contentType", content_type);
+            push_string_field(&mut out, &mut first, "id", id);
+            push_u64_field(&mut out, &mut first, "size", *size);
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn plain_send_payload_json(payload: &AgentPayload) -> String {
+    let mut out = String::from("{");
+    let mut first = true;
+    push_string_field(&mut out, &mut first, "accountId", &payload.account_id);
+    push_key(&mut out, &mut first, "to");
+    push_string_array(&mut out, &payload.to);
+    if let Some(bcc) = &payload.bcc {
+        push_string_array_field(&mut out, &mut first, "bcc", bcc);
+    }
+    if let Some(cc) = &payload.cc {
+        push_string_array_field(&mut out, &mut first, "cc", cc);
+    }
+    if let Some(attachments) = &payload.attachments {
+        push_key(&mut out, &mut first, "attachments");
+        out.push('[');
+        for (index, attachment) in attachments.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&draft_attachment_json(attachment));
+        }
+        out.push(']');
+    }
+    if let Some(references) = &payload.references {
+        push_string_array_field(&mut out, &mut first, "references", references);
+    }
+    push_string_field(&mut out, &mut first, "subject", &payload.subject);
+    push_string_field(&mut out, &mut first, "body", &payload.body);
+    if let Some(in_reply_to) = &payload.in_reply_to {
+        push_string_field(&mut out, &mut first, "inReplyTo", in_reply_to);
+    }
+    if let Some(thread_id) = &payload.thread_id {
+        push_string_field(&mut out, &mut first, "threadId", thread_id);
+    }
+    out.push('}');
+    out
+}
+
+fn base64_alphabet_value(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn canonical_base64_size(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() % 4 != 0
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    let padding = if value.ends_with("==") {
+        2
+    } else if value.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    let end = bytes.len().saturating_sub(padding);
+    if bytes[..end].contains(&b'=') || (padding != 0 && end < 2) {
+        return None;
+    }
+    if padding != 0 {
+        let bits = base64_alphabet_value(bytes[end - 1])?;
+        if bits & if padding == 2 { 15 } else { 3 } != 0 {
+            return None;
+        }
+    }
+    Some((bytes.len() / 4 * 3 - padding) as u64)
+}
+
+fn valid_attachment_filename(value: &str) -> bool {
+    !value.is_empty()
+        && utf16_len(value) <= 255
+        && value != "."
+        && value != ".."
+        && !value
+            .chars()
+            .any(|ch| ch <= '\u{1f}' || ch == '\u{7f}' || matches!(ch, '/' | '\\' | ':'))
+}
+
+fn valid_attachment_type_part(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'!' | b'#' | b'$' | b'&' | b'^' | b'.' | b'+' | b'-'
+                )
+        })
+}
+
+fn valid_attachment_content_type(value: &str) -> bool {
+    utf16_len(value) <= 127
+        && value.split_once('/').is_some_and(|(kind, subtype)| {
+            valid_attachment_type_part(kind) && valid_attachment_type_part(subtype)
+        })
+}
+
+fn valid_zod_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36
+        || ![8, 13, 18, 23].iter().all(|index| bytes[*index] == b'-')
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let lowercase = value.to_ascii_lowercase();
+    if lowercase == "00000000-0000-0000-0000-000000000000"
+        || lowercase == "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    {
+        return true;
+    }
+    matches!(bytes[14], b'1'..=b'8')
+        && matches!(bytes[19].to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b')
+}
+
+fn validate_attachment_schema(file: &DraftAttachment) -> MailResult<u64> {
+    let invalid = || invalid_input("Draft content is invalid.");
+    match file {
+        DraftAttachment::Inline {
+            filename,
+            content_type,
+            content,
+        } => {
+            if !valid_attachment_filename(filename)
+                || !valid_attachment_content_type(content_type)
+                || utf16_len(content) > INLINE_ATTACHMENT_CONTENT_CHARS
+            {
+                return Err(invalid());
+            }
+            let size = canonical_base64_size(content).ok_or_else(invalid)?;
+            if size > 524_288 {
+                return Err(invalid());
+            }
+            Ok(size)
+        }
+        DraftAttachment::Stored {
+            filename,
+            content_type,
+            id,
+            size,
+        } => {
+            if !valid_attachment_filename(filename)
+                || !valid_attachment_content_type(content_type)
+                || !valid_zod_uuid(id)
+                || *size > ATTACHMENT_BYTES
+            {
+                return Err(invalid());
+            }
+            Ok(*size)
+        }
+    }
+}
+
+fn validate_attachment_bounds(files: &[DraftAttachment]) -> MailResult<()> {
+    if files.len() > ATTACHMENT_COUNT {
+        return Err(invalid_input("Draft content is invalid."));
+    }
+    let mut total = 0_u64;
+    let mut inline_total = 0_u64;
+    for file in files {
+        let size = validate_attachment_schema(file)?;
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| invalid_input("Draft content is invalid."))?;
+        if matches!(file, DraftAttachment::Inline { .. }) {
+            inline_total = inline_total
+                .checked_add(size)
+                .ok_or_else(|| invalid_input("Draft content is invalid."))?;
+        }
+    }
+    if total > ATTACHMENT_BYTES || inline_total > INLINE_ATTACHMENT_BYTES {
+        return Err(invalid_input("Draft content is invalid."));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_draft_attachments_input(value: &Value) -> MailResult<Vec<DraftAttachment>> {
+    let invalid = || invalid_input("Draft content is invalid.");
+    let Some(items) = value.as_array() else {
+        return Err(invalid());
+    };
+    let mut files = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(object) = item.as_object() else {
+            return Err(invalid());
+        };
+        let string_field = |key: &str| object.get(key).and_then(Value::as_str);
+        let file = if object.len() == 3
+            && object.contains_key("filename")
+            && object.contains_key("contentType")
+            && object.contains_key("content")
+        {
+            DraftAttachment::Inline {
+                filename: string_field("filename").ok_or_else(invalid)?.into(),
+                content_type: string_field("contentType").ok_or_else(invalid)?.into(),
+                content: string_field("content").ok_or_else(invalid)?.into(),
+            }
+        } else if object.len() == 4
+            && object.contains_key("filename")
+            && object.contains_key("contentType")
+            && object.contains_key("id")
+            && object.contains_key("size")
+        {
+            DraftAttachment::Stored {
+                filename: string_field("filename").ok_or_else(invalid)?.into(),
+                content_type: string_field("contentType").ok_or_else(invalid)?.into(),
+                id: string_field("id").ok_or_else(invalid)?.into(),
+                size: object
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(invalid)?,
+            }
+        } else {
+            return Err(invalid());
+        };
+        files.push(file);
+    }
+    validate_attachment_bounds(&files)?;
+    Ok(files)
+}
+
+fn validate_attachment_references(
+    store: &MailStore,
+    account_id: &str,
+    attachments: Option<&[DraftAttachment]>,
+) -> MailResult<()> {
+    if let Some(attachments) = attachments {
+        validate_attachment_bounds(attachments)?;
+        store.validate_attachment_refs(account_id, attachments)?;
+    }
+    Ok(())
+}
+
+fn joined_utf16_len(values: &[String]) -> usize {
+    if values.is_empty() {
+        0
+    } else {
+        values.iter().map(|value| utf16_len(value)).sum::<usize>() + values.len() - 1
+    }
+}
+
+fn validate_draft_payload(store: &MailStore, payload: &AgentPayload) -> MailResult<()> {
+    let invalid = || invalid_input("Draft content is invalid.");
+    if payload.html.is_some() || payload.invitation.is_some() {
+        return Err(invalid_input("MCP drafts are plain text only."));
+    }
+    if payload.to.len() > 100
+        || payload.to.iter().any(|value| utf16_len(value) > 10_000)
+        || joined_utf16_len(&payload.to) > 10_000
+        || payload.cc.as_ref().is_some_and(|values| {
+            values.len() > 100 || values.iter().any(|value| utf16_len(value) > 320)
+        })
+        || payload.bcc.as_ref().is_some_and(|values| {
+            values.len() > 100 || values.iter().any(|value| utf16_len(value) > 320)
+        })
+        || utf16_len(&payload.subject) > 998
+        || utf16_len(&payload.body) > 1_000_000
+        || payload
+            .in_reply_to
+            .as_deref()
+            .is_some_and(|value| utf16_len(value) > 998)
+        || payload
+            .thread_id
+            .as_deref()
+            .is_some_and(|value| utf16_len(value) > 100)
+        || payload.references.as_ref().is_some_and(|values| {
+            values.len() > 100 || values.iter().any(|value| utf16_len(value) > 998)
+        })
+    {
+        return Err(invalid());
+    }
+    validate_attachment_references(store, &payload.account_id, payload.attachments.as_deref())
+}
+
+fn zod_email_local(local: &str) -> bool {
+    if local.is_empty() || local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    let mut chars = local.chars();
+    let Some(last) = chars.next_back() else {
+        return false;
+    };
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'' | '+' | '-' | '.'))
+        && (last.is_ascii_alphanumeric() || matches!(last, '_' | '+' | '-'))
+}
+
+pub(crate) fn valid_zod_email(value: &str) -> bool {
+    if utf16_len(value) > 320 {
+        return false;
+    }
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || !zod_email_local(local) {
+        return false;
+    }
+    let labels = domain.split('.').collect::<Vec<_>>();
+    if labels.len() < 2 {
+        return false;
+    }
+    let (final_label, preceding) = labels.split_last().unwrap();
+    if final_label.len() < 2 || !final_label.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    preceding.iter().all(|label| {
+        let mut bytes = label.bytes();
+        bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric())
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn has_header_control(value: &str) -> bool {
+    value.chars().any(|ch| ch <= '\u{1f}' || ch == '\u{7f}')
+}
+
+fn validate_email_list(values: &[String], max: usize) -> bool {
+    values.len() <= max && values.iter().all(|value| valid_zod_email(value))
+}
+
+fn validate_send_payload(store: &MailStore, payload: &AgentPayload) -> MailResult<()> {
+    let invalid = || invalid_input("Plain send input is invalid.");
+    if payload.html.is_some() || payload.invitation.is_some() || payload.send_unknown.is_some() {
+        return Err(invalid());
+    }
+    if payload.to.is_empty()
+        || !validate_email_list(&payload.to, 100)
+        || payload
+            .cc
+            .as_deref()
+            .is_some_and(|values| !validate_email_list(values, 100))
+        || payload
+            .bcc
+            .as_deref()
+            .is_some_and(|values| !validate_email_list(values, 100))
+        || utf16_len(&payload.subject) > 998
+        || has_header_control(&payload.subject)
+        || utf16_len(&payload.body) == 0
+        || utf16_len(&payload.body) > 1_000_000
+        || payload
+            .in_reply_to
+            .as_deref()
+            .is_some_and(|value| utf16_len(value) > 998 || has_header_control(value))
+        || payload
+            .thread_id
+            .as_deref()
+            .is_some_and(|value| utf16_len(value) > 100)
+        || payload.references.as_ref().is_some_and(|values| {
+            values.len() > 100
+                || values
+                    .iter()
+                    .any(|value| utf16_len(value) > 998 || has_header_control(value))
+        })
+    {
+        return Err(invalid());
+    }
+    validate_attachment_references(store, &payload.account_id, payload.attachments.as_deref())?;
+    if plain_send_payload_json(payload).len() > PLAIN_SEND_SERIALIZED_BYTES {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn reference_keys(mail: &Mail) -> HashSet<String> {
@@ -111,30 +709,17 @@ pub fn conversation(store: &MailStore, id: &str) -> MailResult<Conversation> {
     })
 }
 
-fn fingerprint_identity(mail: &Mail) -> Value {
-    json!({
-        "id": mail.id,
-        "accountId": mail.account_id,
-        "remoteId": mail.remote_id,
-        "messageId": mail.message_id,
-        "inReplyTo": mail.in_reply_to,
-        "references": mail.references,
-        "threadId": mail.thread_id,
-        "to": mail.to,
-        "cc": mail.cc,
-        "replyTo": mail.reply_to,
-        "address": mail.address,
-        "subject": mail.subject,
-        "body": mail.body,
-        "attachments": mail.attachments,
-        "direction": mail.direction,
-    })
-}
-
 pub fn conversation_fingerprint(store: &MailStore, id: &str) -> MailResult<String> {
     let result = conversation(store, id)?;
-    let identities: Vec<_> = result.messages.iter().map(fingerprint_identity).collect();
-    Ok(sha256_hex(serde_json::to_string(&identities)?.as_bytes()))
+    let mut serialized = String::from("[");
+    for (index, mail) in result.messages.iter().enumerate() {
+        if index != 0 {
+            serialized.push(',');
+        }
+        serialized.push_str(&fingerprint_message_json(mail));
+    }
+    serialized.push(']');
+    Ok(sha256_hex(serialized.as_bytes()))
 }
 
 pub fn tool_for_action(action: AgentAction) -> AgentTool {
@@ -185,6 +770,21 @@ pub fn propose_agent_action(
             (mail.account_id.clone(), Some(mail.id.clone()))
         }
     };
+    if let AgentProposalPayload::Draft(content) = &payload {
+        match action {
+            AgentAction::Draft => validate_draft_payload(store, content)?,
+            AgentAction::Send => validate_send_payload(store, content)?,
+            _ => {
+                return Err(MailError::InvalidInput(
+                    "Proposal payload does not match its action.".into(),
+                ));
+            }
+        }
+    } else if matches!(action, AgentAction::Draft | AgentAction::Send) {
+        return Err(MailError::InvalidInput(
+            "Proposal payload does not match its action.".into(),
+        ));
+    }
     assert_agent(store, agent_id, tool_for_action(action), Some(&account_id))?;
     let source_fingerprint = if let Some(source) = &source_mail_id {
         let mail = store.get_mail(source)?.ok_or_else(|| {
@@ -318,6 +918,11 @@ pub async fn approve_agent_proposal(
         let mut draft_id = None;
         match (&executing.action, &executing.payload) {
             (AgentAction::Draft | AgentAction::Send, AgentProposalPayload::Draft(payload)) => {
+                if executing.action == AgentAction::Draft {
+                    validate_draft_payload(store, payload)?;
+                } else {
+                    validate_send_payload(store, payload)?;
+                }
                 let draft = store.create_draft(&payload.account_id, payload_content(payload))?;
                 draft_id = Some(draft.id);
                 if executing.action == AgentAction::Send {

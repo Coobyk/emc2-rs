@@ -1,9 +1,10 @@
 use emc2_core::{
     Account, AccountCredentials, AgentAction, AgentGrant, AgentPayload, AgentProposal,
-    AgentProposalPayload, AgentProposalStatus, AgentTool, CommitmentStatus, Mail, Project,
-    Provider, StoredAccount,
+    AgentProposalPayload, AgentProposalStatus, AgentTool, CommitmentStatus, Mail, MailAttachment,
+    MailDirection, Project, Provider, StoredAccount,
 };
 use emc2_mail::MailError;
+use emc2_mail::agent::conversation_fingerprint;
 use emc2_mail::agent_work::{
     AgentCommitmentInput, AgentProjectInput, create_agent_project, list_agent_commitments,
     list_agent_projects, track_agent_commitment,
@@ -439,6 +440,58 @@ fn scoped_lists_hide_mixed_foreign_missing_and_historically_foreign_evidence() {
 }
 
 #[test]
+fn replay_is_denied_after_grant_or_project_validity_changes() {
+    let store = seeded_store();
+    save_work_grant(&store);
+    let project = create_agent_project(&store, "agent-1", project_input(PROJECT_REQUEST)).unwrap();
+    let commitment = track_agent_commitment(
+        &store,
+        "agent-1",
+        commitment_input(COMMITMENT_REQUEST, Some(project.id.clone())),
+    )
+    .unwrap();
+
+    let mut without_project_tool = work_grant(all_work_tools());
+    without_project_tool
+        .tools
+        .retain(|tool| *tool != AgentTool::CreateProject);
+    store.save_agent_grant(&without_project_tool).unwrap();
+    assert!(create_agent_project(&store, "agent-1", project_input(PROJECT_REQUEST)).is_err());
+
+    let mut without_commitment_tool = work_grant(all_work_tools());
+    without_commitment_tool
+        .tools
+        .retain(|tool| *tool != AgentTool::TrackCommitment);
+    store.save_agent_grant(&without_commitment_tool).unwrap();
+    assert!(
+        track_agent_commitment(
+            &store,
+            "agent-1",
+            commitment_input(COMMITMENT_REQUEST, Some(project.id.clone())),
+        )
+        .is_err()
+    );
+
+    save_work_grant(&store);
+    store.delete_mail("a:evidence").unwrap();
+    assert!(
+        track_agent_commitment(
+            &store,
+            "agent-1",
+            commitment_input(COMMITMENT_REQUEST, Some(project.id)),
+        )
+        .is_err()
+    );
+    assert_eq!(store.list_projects().unwrap().len(), 1);
+    assert_eq!(store.list_commitments().unwrap().len(), 1);
+    assert_eq!(
+        store.list_commitments().unwrap()[0].id,
+        commitment.id,
+        "failed replay must not rewrite saved work"
+    );
+}
+
+#[test]
 fn legacy_due_at_derives_utc_date_and_empty_evidence_is_valid() {
     let store = seeded_store();
     save_work_grant(&store);
@@ -522,5 +575,84 @@ fn proposal_content_digest_known_vector_is_unchanged() {
     assert_eq!(
         proposal.digest,
         "99849def55f60d6aafdf5d2758ff657b3bcb76adee7bbb52c9f47b9fd4d53abf"
+    );
+}
+
+fn vector_mail(id: &str) -> Mail {
+    let mut mail = mail("a", "remote");
+    mail.id = id.into();
+    mail.remote_id = format!("remote-{id}");
+    mail.direction = None;
+    mail
+}
+
+#[test]
+fn conversation_fingerprint_matches_typescript_json_stringify_vectors() {
+    let store = test_store();
+
+    let mut first = vector_mail("m1");
+    first.remote_id = "r1".into();
+    first.to = "user@example.com".into();
+    first.address = "sender@example.com".into();
+    first.subject = "Hello \"world\" 💥".into();
+    first.body = "Line\n\u{7}end".into();
+    store.save_mail(&first).unwrap();
+    assert_eq!(
+        conversation_fingerprint(&store, "m1").unwrap(),
+        "83580c87bf710e5deeeab637f358e90905b02d17076bb28914fa8011f83f0450"
+    );
+    store.delete_mail("m1").unwrap();
+
+    let mut second = vector_mail("m2");
+    second.remote_id = "r2".into();
+    second.message_id = Some("<m2@example.com>".into());
+    second.in_reply_to = Some("<parent@example.com>".into());
+    second.references = Some(vec![
+        "<parent@example.com>".into(),
+        "<missing@example.com>".into(),
+    ]);
+    second.thread_id = Some("thread-1".into());
+    second.to = "User <user@example.com>".into();
+    second.cc = Some("cc@example.com".into());
+    second.reply_to = Some("reply@example.com".into());
+    second.address = "sender@example.com".into();
+    second.subject = "Re: thread".into();
+    second.body = "body".into();
+    second.direction = Some(MailDirection::Sent);
+    second.attachments = Some(vec![MailAttachment {
+        id: "file".into(),
+        filename: "a.txt".into(),
+        content_type: "text/plain".into(),
+        size: 5,
+        unavailable: None,
+        content_id: Some(None),
+        upload_id: None,
+        source_index: Some(0),
+        remote_part: None,
+        size_is_estimate: None,
+        content: None,
+    }]);
+    store.save_mail(&second).unwrap();
+    assert_eq!(
+        conversation_fingerprint(&store, "m2").unwrap(),
+        "48b58c36c2b5086554ba09235711c7ed17566d04b6ca828d681aab6274246ff4"
+    );
+    store.delete_mail("m2").unwrap();
+
+    let mut third = vector_mail("m3");
+    third.remote_id = "r3".into();
+    third.message_id = Some("<m3@example.com>".into());
+    third.references = Some(Vec::new());
+    third.thread_id = Some("thread-2".into());
+    third.to = "user@example.com".into();
+    third.address = "sender@example.com".into();
+    third.subject = "ASCII".into();
+    third.body = String::new();
+    third.attachments = Some(Vec::new());
+    third.direction = Some(MailDirection::Received);
+    store.save_mail(&third).unwrap();
+    assert_eq!(
+        conversation_fingerprint(&store, "m3").unwrap(),
+        "ce3943dedc56dc0cf15981f00fa66fe72c2cd3edab2e5ff47ebe4236c28274ae"
     );
 }

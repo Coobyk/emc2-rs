@@ -603,10 +603,17 @@ pub fn create_agent_project(
     let account_id = input.account_id.clone();
     let result = store.with_transaction(|session| {
         if let Some(existing) = session.get_record::<Project>(KIND_PROJECT, &id)? {
+            let valid_agent = agent_valid_in_session(
+                session,
+                agent_id,
+                AgentTool::CreateProject,
+                &input.account_id,
+            )?;
             let in_account = project_in_account_with(&existing, &account_id, |mail_id| {
                 session.get_record::<Mail>(KIND_MAIL, mail_id)
             })?;
             if existing.revision != 1
+                || !valid_agent
                 || !in_account
                 || project_digest(&existing.name, &existing.source_mail_ids) != expected_digest
             {
@@ -669,6 +676,12 @@ pub fn track_agent_commitment(
     let account_id = input.account_id.clone();
     let result = store.with_transaction(|session| {
         if let Some(existing) = session.get_record::<Commitment>(KIND_COMMITMENT, &id)? {
+            let valid_agent = agent_valid_in_session(
+                session,
+                agent_id,
+                AgentTool::TrackCommitment,
+                &input.account_id,
+            )?;
             let in_account = commitment_in_account_with(
                 &existing,
                 &account_id,
@@ -676,6 +689,7 @@ pub fn track_agent_commitment(
                 |project_id| session.get_record::<Project>(KIND_PROJECT, project_id),
             )?;
             if existing.revision != 1
+                || !valid_agent
                 || !in_account
                 || stored_commitment_digest(&existing) != expected_digest
             {

@@ -17,8 +17,8 @@ use subtle::ConstantTimeEq;
 
 use crate::actions::MailService;
 use crate::agent::{
-    conversation, conversation_members, list_agent_rules, propose_agent_action, remove_agent_rule,
-    set_agent_rule,
+    conversation, conversation_members, list_agent_rules, parse_draft_attachments_input,
+    propose_agent_action, remove_agent_rule, set_agent_rule, valid_zod_email,
 };
 use crate::agent_work::{
     AgentCommitmentInput, AgentProjectInput, create_agent_project, list_agent_commitments,
@@ -402,11 +402,14 @@ fn privacy_input(mail: &Mail) -> MailPrivacyInput {
     }
 }
 
-fn redaction_names(state: &McpState, auth: &Auth, mails: &[Mail]) -> Vec<String> {
+fn redaction_names(
+    state: &McpState,
+    auth: &Auth,
+    mails: &[Mail],
+) -> Result<Vec<String>, MailError> {
     let stored = state
         .store
-        .list_accounts()
-        .unwrap_or_default()
+        .list_accounts()?
         .into_iter()
         .filter(|account| auth.account_allowed(&account.account.id))
         .collect::<Vec<_>>();
@@ -418,7 +421,7 @@ fn redaction_names(state: &McpState, auth: &Auth, mails: &[Mail]) -> Vec<String>
         })
         .collect::<Vec<_>>();
     let inputs = mails.iter().map(privacy_input).collect::<Vec<_>>();
-    collect_mail_private_names(&accounts, &inputs)
+    Ok(collect_mail_private_names(&accounts, &inputs))
 }
 
 fn redacted_page_summaries(
@@ -426,27 +429,24 @@ fn redacted_page_summaries(
     auth: &Auth,
     slice: &[Mail],
     permitted_mails: &[Mail],
-) -> Vec<Value> {
-    // Match the TypeScript closure rule: names come from each row's complete
-    // same-account conversation, never merely from the rows visible on this page.
+) -> Result<Vec<Value>, MailError> {
     let page_members = conversation_members(slice, permitted_mails);
     let mut by_mail_id: HashMap<String, Vec<String>> = HashMap::new();
-    slice
-        .iter()
-        .map(|mail| {
-            let names = if let Some(names) = by_mail_id.get(&mail.id) {
-                names.clone()
-            } else {
-                let thread = conversation_members(std::slice::from_ref(mail), &page_members);
-                let names = redaction_names(state, auth, &thread);
-                for member in &thread {
-                    by_mail_id.insert(member.id.clone(), names.clone());
-                }
-                names
-            };
-            mail_summary(mail, Some(&names))
-        })
-        .collect()
+    let mut rows = Vec::with_capacity(slice.len());
+    for mail in slice {
+        let names = if let Some(names) = by_mail_id.get(&mail.id) {
+            names.clone()
+        } else {
+            let thread = conversation_members(std::slice::from_ref(mail), &page_members);
+            let names = redaction_names(state, auth, &thread)?;
+            for member in &thread {
+                by_mail_id.insert(member.id.clone(), names.clone());
+            }
+            names
+        };
+        rows.push(mail_summary(mail, Some(&names)));
+    }
+    Ok(rows)
 }
 
 #[derive(Debug)]
@@ -596,7 +596,7 @@ fn page_results(
         .cloned()
         .collect::<Vec<_>>();
     let emails = if input.redact {
-        redacted_page_summaries(state, auth, &slice, &permitted_mails)
+        redacted_page_summaries(state, auth, &slice, &permitted_mails)?
     } else {
         slice.iter().map(|mail| mail_summary(mail, None)).collect()
     };
@@ -807,6 +807,30 @@ fn strict_string_list(value: Option<&Value>) -> Result<Option<Vec<String>>, Mail
     string_list(Some(value))
 }
 
+fn strict_optional_string(
+    object: &Value,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<String>, MailError> {
+    let mut present = Vec::new();
+    for key in [camel, snake] {
+        if let Some(value) = object.get(key) {
+            present.push(value);
+        }
+    }
+    if present.len() > 1 {
+        return Err(invalid_input("Draft content is invalid."));
+    }
+    let Some(value) = present.pop() else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(str::to_string)
+        .map(Some)
+        .ok_or_else(|| invalid_input("Draft content is invalid."))
+}
+
 fn connection_status(state: &McpState, auth: &Auth) -> Result<Value, MailError> {
     let tools = auth
         .agent()
@@ -897,11 +921,13 @@ fn creation_failure() -> &'static str {
     "Creation not confirmed. Read scoped saved work before continuing. Retry only with the same requestId and identical input; never use a new requestId to retry an uncertain creation."
 }
 
-fn failure_payload(error: &MailError, auth: &Auth, tool: &str) -> Value {
+fn failure_payload(error: &MailError, auth: &Auth, tool: &str, mark_read_proposal: bool) -> Value {
     let text = error.to_string();
     if matches!(error, MailError::Permission) {
         let permission_tool = if tool == "unmark_handled" {
             "mark_handled"
+        } else if tool == "read_email" && mark_read_proposal {
+            "mark_read"
         } else if matches!(
             tool,
             "list_inbox_rules" | "set_inbox_rule" | "remove_inbox_rule"
@@ -1006,7 +1032,7 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
                 return Ok(mail_full(&mail, None));
             }
             let thread = conversation(&state.store, &id)?;
-            let names = redaction_names(state, auth, &thread.messages);
+            let names = redaction_names(state, auth, &thread.messages)?;
             Ok(mail_full(&mail, Some(&names)))
         }
         "get_thread" => {
@@ -1015,7 +1041,7 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
             let result = conversation(&state.store, &id)?;
             let redact = arg_bool(&args, "redact", "redact", false)?;
             let mut output = if redact {
-                let names = redaction_names(state, auth, &result.messages);
+                let names = redaction_names(state, auth, &result.messages)?;
                 json!({
                     "emails": result.messages.iter().map(|mail| mail_full(mail, Some(&names))).collect::<Vec<_>>(),
                     "gaps": result.gaps.iter().map(|gap| redact_gap(gap, &names)).collect::<Vec<_>>(),
@@ -1029,7 +1055,7 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
             if let Some(coverage) = &result.coverage {
                 let mut coverage_value = serde_json::to_value(coverage)?;
                 if redact && let Some(error) = &coverage.error {
-                    let names = redaction_names(state, auth, &result.messages);
+                    let names = redaction_names(state, auth, &result.messages)?;
                     coverage_value["error"] = json!(redact_text(error, &names));
                 }
                 output["coverage"] = coverage_value;
@@ -1079,7 +1105,7 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
                 .ok_or_else(|| invalid_input("body is required"))?;
             let reply_all = arg_bool(&args, "reply_all", "replyAll", false)?;
             let explicit_cc = strict_string_list(arg(&args, "cc", "cc"))?.unwrap_or_default();
-            if explicit_cc.len() > 100 || explicit_cc.iter().any(|cc| !valid_email(cc)) {
+            if explicit_cc.len() > 100 || explicit_cc.iter().any(|cc| !valid_zod_email(cc)) {
                 return Err(invalid_input("Recipients are invalid."));
             }
             let mail = require_mail(state, auth, &id)?;
@@ -1247,16 +1273,8 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
             if subject.chars().count() > 998 || body.chars().count() > 1_000_000 {
                 return Err(invalid_input("Draft content is invalid."));
             }
-            let in_reply_to = content
-                .get("inReplyTo")
-                .or_else(|| content.get("in_reply_to"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let thread_id = content
-                .get("threadId")
-                .or_else(|| content.get("thread_id"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let in_reply_to = strict_optional_string(&content, "inReplyTo", "in_reply_to")?;
+            let thread_id = strict_optional_string(&content, "threadId", "thread_id")?;
             let references = strict_string_list(content.get("references"))?;
             if in_reply_to
                 .as_deref()
@@ -1272,10 +1290,7 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
             }
             let attachments: Option<Vec<DraftAttachment>> = content
                 .get("attachments")
-                .map(|value| {
-                    serde_json::from_value(value.clone())
-                        .map_err(|_| invalid_input("Draft content is invalid."))
-                })
+                .map(parse_draft_attachments_input)
                 .transpose()?;
             let send_unknown = match content
                 .get("sendUnknown")
@@ -1444,9 +1459,17 @@ pub(crate) async fn handle_mcp(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let mark_read_proposal = name == "read_email"
+                && args
+                    .get("markRead")
+                    .or_else(|| args.get("mark_read"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
             match call_tool(&state, &auth, name, args) {
                 Ok(value) => tool_text(id, value),
-                Err(error) => tool_error_json(id, failure_payload(&error, &auth, name)),
+                Err(error) => {
+                    tool_error_json(id, failure_payload(&error, &auth, name, mark_read_proposal))
+                }
             }
         }
         _ => rpc_error(id, -32601, "Method not found"),
