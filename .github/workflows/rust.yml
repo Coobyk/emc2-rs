@@ -1,0 +1,67 @@
+name: Rust
+
+# Verifies the native Rune workspace (crates/) on ready pull requests that
+# touch it and on manual dispatch. The paths filter keeps runs rare; every job
+# runs on a GitHub-hosted standard runner, which GitHub does not bill for the
+# public repository. If the repository becomes private, re-check hosted-runner
+# billing before relying on this workflow, as with ci.yml. A newer push cancels
+# the older run. This workflow has no release or packaging authority.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace (GitHub)
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1
+      - name: Cache Cargo registry, git checkouts and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      # Debug builds enable Rune's dev tooling, and --list-scenes returns
+      # before window or GPU setup, so this runs without a display.
+      - name: Headless scene listing smoke
+        run: |
+          scenes="$(cargo run -q -p emc2-app --locked -- --list-scenes)"
+          printf '%s\n' "$scenes"
+          grep -qx 'inbox' <<< "$scenes"
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-audit@0.23.0
+      - run: cargo audit

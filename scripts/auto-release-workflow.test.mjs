@@ -9,8 +9,8 @@ import vm from "node:vm";
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const job = (name) => workflow.slice(workflow.indexOf(`\n  ${name}:\n`) + 1).split(/\n  (?=[a-z0-9-]+:\n)/)[0];
 
-test("only the budgeted CI, nightly and release workflows remain", () => {
-  assert.deepEqual(readdirSync(new URL("../.github/workflows/", import.meta.url)).sort(), ["ci.yml", "nightly.yml", "release.yml"]);
+test("only the budgeted CI, nightly, release and Rust workflows remain", () => {
+  assert.deepEqual(readdirSync(new URL("../.github/workflows/", import.meta.url)).sort(), ["ci.yml", "nightly.yml", "release.yml", "rust.yml"]);
   const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   assert.deepEqual(ci.match(/runs-on: \S+/g), ["runs-on: ubuntu-latest", "runs-on: ubuntu-latest", "runs-on: ubuntu-latest", "runs-on: windows-latest"]);
   const windows = ci.split("\n  windows:\n")[1];
@@ -36,6 +36,36 @@ test("only the budgeted CI, nightly and release workflows remain", () => {
   assert.doesNotMatch(workflow, /npm version|git tag|git commit|git push/);
   assert.match(job("checks"), /!contains\(github\.event\.head_commit\.message, '\[skip release\]'\)/);
   assert.match(job("checks"), /run: echo "version=\$\(node scripts\/release-version\.mjs\)" >> "\$GITHUB_OUTPUT"/);
+
+  const rust = readFileSync(new URL("../.github/workflows/rust.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const rustTriggers = rust.split("\non:\n")[1].split("\npermissions:")[0];
+  assert.match(rustTriggers, /^  pull_request:\n    branches: \[main\]\n    types: \[opened, synchronize, reopened, ready_for_review\]\n    paths:\n/);
+  for (const path of ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/rust.yml"]) {
+    assert.ok(rustTriggers.includes(`      - '${path}'\n`), path);
+  }
+  assert.match(rustTriggers, /\n  workflow_dispatch:\n$/);
+  assert.doesNotMatch(rustTriggers, /\n  (push|schedule|merge_group|workflow_call):/);
+  assert.doesNotMatch(rust, /pull_request_target|workflow_run/);
+  assert.match(rust, /\npermissions:\n  contents: read\n/);
+  assert.doesNotMatch(rust, /contents: write/);
+  assert.match(rust, /if: github\.event_name == 'workflow_dispatch' \|\| !github\.event\.pull_request\.draft/);
+  assert.match(rust, /runs-on: ubuntu-latest\n    timeout-minutes: 60\n/);
+  assert.match(rust, /cancel-in-progress: true/);
+  assert.match(rust, /uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1\n        with:\n          persist-credentials: false/);
+  assert.match(rust, /uses: actions\/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\.1\.0/);
+  assert.match(rust, /uses: taiki-e\/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2\.90\.8/);
+  for (const [, name, sha] of rust.matchAll(/uses: ([\w/-]+)@(\S+)/g)) {
+    assert.match(sha, /^[0-9a-f]{40}$/, `${name} must be pinned to a full commit SHA`);
+  }
+  assert.match(rust, /rustup toolchain install 1\.100\.1 --profile minimal --component rustfmt --component clippy/);
+  assert.match(rust, /cargo fmt --all -- --check/);
+  assert.match(rust, /cargo check --workspace --all-targets --locked/);
+  assert.match(rust, /cargo clippy --workspace --all-targets --locked -- -D warnings/);
+  assert.match(rust, /cargo test --workspace --locked/);
+  assert.match(rust, /cargo run -q -p emc2-app --locked -- --list-scenes/);
+  assert.match(rust, /tool: cargo-audit@0\.23\.0\n/);
+  assert.match(rust, /- run: cargo audit\n/);
+  assert.doesNotMatch(rust, /electron-builder|npm |release\.yml|nightly\.yml/);
 });
 
 test("manual release requires an existing stable tag at the immutable build commit", { skip: process.platform === "win32" }, () => {

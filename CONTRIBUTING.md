@@ -121,6 +121,7 @@ per-launch token. Never commit secrets. Other environment variables
 | Electron, preload, storage, packaging | Also `npm run check:desktop` with an isolated profile per [docs/KB.md](docs/KB.md); require startup result and exit |
 | Native Windows or macOS | Startup on the affected OS and architecture (macOS needs desktop and Keychain access) |
 | Android (`android/`) | Bounded unit tests, lint, APK build and synthetic Device Hub smoke per [docs/android.md](docs/android.md); desktop checks still apply to shared/root application changes |
+| Native Rust client (`crates/`) | `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `cargo run -p emc2-app --locked -- --list-scenes`, each through the bounded wrapper below on shared Linux hosts |
 | Documentation only | Relative links, command names, factual claims, `git diff --check` |
 
 - Tests use `tsx --test` over `server/`, `desktop/`, `src/` and `scripts/` test files.
@@ -167,6 +168,23 @@ serial run after checking existing evidence:
   server/*.test.ts desktop/*.test.ts src/*.test.tsx scripts/*.test.mjs
 ```
 
+Rust workspace commands use the same wrapper. Install the pinned toolchain
+once with `rustup toolchain install 1.100.1 --profile minimal --component
+rustfmt --component clippy && rustup default 1.100.1`, then bound each cargo
+invocation; limit parallel codegen on shared hosts:
+
+```sh
+"$FLEET_BIN" verification bounded --memory-mib 6144 --timeout 3600 -- \
+  env CARGO_BUILD_JOBS=2 cargo test --workspace --locked
+"$FLEET_BIN" verification bounded --memory-mib 4096 --timeout 1800 -- \
+  env CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+`cargo fmt --all -- --check` and `cargo run -p emc2-app --locked --
+--list-scenes` are lighter; the scene listing is a headless debug-build smoke
+that needs no display. Adjust memory and jobs to the host; exit 125 still
+means containment failed.
+
 The wrapper sets the cgroup memory limit, disables swap, applies an external
 deadline and cleans up descendants. Exit 125 means containment or cleanup
 failed. Stop and report it. After a failed test, preserve its first log,
@@ -211,6 +229,16 @@ The [journey map](docs/user-journeys.md) identifies focused checks; the
   capped if it becomes private ([ADR 0105](docs/adr/0105-automatic-public-pr-ci.md)).
   Skipped or absent checks are not passing application verification. Review dependency advisories, licenses
   and updates manually.
+- [Rust CI](.github/workflows/rust.yml) runs on ready pull requests that touch
+  `crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or the
+  workflow itself, and on manual dispatch. It installs the pinned Rust
+  1.100.1 toolchain, caches Cargo registry, git and target output, and runs
+  `cargo fmt --all -- --check`, `cargo check --workspace --all-targets
+  --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+  `cargo test --workspace --locked`, a headless `emc2 --list-scenes` smoke and
+  `cargo audit`, all on `ubuntu-latest`. Like ci.yml it uses GitHub-hosted
+  standard runners at no cost while the repository is public; it has no
+  release or packaging authority and does not dispatch or authorize releases.
 - Repository protections and Actions enablement are separate settings. Deleting
   workflows does not remove required checks, merge-queue rules or approvals.
   A maintainer must reconcile any requirements for removed CI before merging;

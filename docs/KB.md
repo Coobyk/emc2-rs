@@ -227,6 +227,35 @@ Keystore-backed encrypted snapshot. It never shares or migrates desktop data.
 Build commands, limits and proof boundaries are in [Android](android.md).
 The architecture is recorded in [ADR 0079](adr/0079-standalone-android-client.md).
 
+## Native Rust client
+
+`crates/` holds the native Rune mail client in a Cargo workspace: the `emc2`
+binary from the `emc2-app` crate over the `emc2-core`, `emc2-store` and
+`emc2-mail` libraries. It is a separate implementation from the Electron
+renderer and Node mail service. There is no `rust-toolchain.toml`; the
+toolchain is pinned to Rust 1.100.1 in `.github/workflows/rust.yml` and in
+[CONTRIBUTING.md](../CONTRIBUTING.md#bounded-local-verification).
+
+Verification commands, each bounded on shared Linux hosts:
+
+- `cargo fmt --all -- --check`
+- `cargo check --workspace --all-targets --locked`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo test --workspace --locked`
+- `cargo run -p emc2-app --locked -- --list-scenes`
+
+Debug builds enable Rune's dev tooling, and `--list-scenes` prints the
+registered scene names and returns before window or GPU setup, so the smoke
+needs no display. It does not exercise rendering, providers or storage.
+
+[The Rust workflow](../.github/workflows/rust.yml) runs these checks plus
+`cargo audit` (cargo-audit 0.23.0 via a pinned install action) on ready pull
+requests that touch `crates/**`, `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml` or the workflow itself, and on manual dispatch. It uses
+GitHub-hosted standard runners at no cost while the repository is public and
+has no release or packaging authority. The Electron release workflows are
+unchanged; the workspace has no packaging path yet.
+
 ## Source release version
 
 The source package and both lockfile version fields are 0.2.44, matching
@@ -1714,7 +1743,10 @@ run once, on Linux. See [ADR 0064](adr/0064-balanced-auto-release.md) and
 and schedules start no workflow. Automatic patch release, the earlier CI and CodeQL workflow files and the Dependabot configuration
 are removed. Dependency review and auto-merge helpers remain absent. See
 [ADR 0063](adr/0063-manual-release-only-actions.md); ADRs 0061 and 0062 remain
-historical decisions.
+historical decisions. A fourth workflow,
+[Rust CI](../.github/workflows/rust.yml), verifies the native `crates/`
+workspace on path-filtered pull requests and manual dispatch; see
+[Native Rust client](#native-rust-client).
 
 A manual dispatch requires an existing stable `v<major>.<minor>.<patch>` tag
 resolving to the run commit. The build-version script also requires the tag to
