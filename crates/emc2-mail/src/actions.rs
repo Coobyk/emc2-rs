@@ -30,6 +30,23 @@ fn payload_content(payload: &SendPayload) -> DraftContent {
     }
 }
 
+fn refuse_foreign_handled(mail: &Mail, agent_id: &str) -> MailResult<()> {
+    let Some(handled) = &mail.handled else {
+        return Ok(());
+    };
+    if handled.by == MailHandledBy::Agent && handled.agent_id.as_deref() == Some(agent_id) {
+        return Ok(());
+    }
+    Err(MailError::InvalidInput(
+        if handled.by == MailHandledBy::Agent {
+            "Another assistant marked this email handled. Only it or the user can change that."
+        } else {
+            "The user marked this email handled. Only the user can change that."
+        }
+        .into(),
+    ))
+}
+
 /// Mail operations shared by the desktop API, outbox worker and MCP server.
 /// Provider mutations go through MailTransport; Handled, Snooze and Pin remain
 /// strictly local to this client.
@@ -134,7 +151,9 @@ impl MailService {
         self.mark_handled_by(id, None, None)
     }
 
-    /// Agent-aware variant used by the permission-checked MCP tool.
+    /// Agent-aware variant used by the permission-checked MCP tool. An
+    /// assistant may replace only its own local mark; user and other-assistant
+    /// decisions are immutable to it.
     pub fn mark_handled_by(
         &self,
         id: &str,
@@ -145,6 +164,31 @@ impl MailService {
             .store
             .get_mail(id)?
             .ok_or_else(|| MailError::NotFound("Mail not found.".into()))?;
+        if mail.direction == Some(emc2_core::MailDirection::Sent) {
+            return Err(MailError::InvalidInput(
+                "Sent mail cannot be marked handled.".into(),
+            ));
+        }
+        if mail.archived {
+            return Err(MailError::InvalidInput(
+                "Archived mail cannot be marked handled. It is already out of the Inbox.".into(),
+            ));
+        }
+        if let Some((agent_id, _)) = &agent {
+            refuse_foreign_handled(&mail, agent_id)?;
+        }
+        let reason = reason
+            .map(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 500 {
+                    Err(MailError::InvalidInput(
+                        "Choose a reason between 1 and 500 characters.".into(),
+                    ))
+                } else {
+                    Ok(trimmed.to_string())
+                }
+            })
+            .transpose()?;
         mail.handled = Some(MailHandled {
             at: now_ms(),
             by: if agent.is_some() {
@@ -165,6 +209,19 @@ impl MailService {
             .store
             .get_mail(id)?
             .ok_or_else(|| MailError::NotFound("Mail not found.".into()))?;
+        mail.handled = None;
+        self.store.save_mail(&mail)?;
+        Ok(mail)
+    }
+
+    /// Agent-aware unhandle. The permission grant is shared with
+    /// mark_handled, exactly like the TypeScript MCP tool pair.
+    pub fn clear_handled_by(&self, id: &str, agent_id: &str) -> MailResult<Mail> {
+        let mut mail = self
+            .store
+            .get_mail(id)?
+            .ok_or_else(|| MailError::NotFound("Mail not found.".into()))?;
+        refuse_foreign_handled(&mail, agent_id)?;
         mail.handled = None;
         self.store.save_mail(&mail)?;
         Ok(mail)

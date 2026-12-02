@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use emc2_core::{
-    Account, AccountCredentials, AgentGrant, AgentTool, Mail, McpSettings, Provider, StoredAccount,
+    Account, AccountCredentials, AgentGrant, AgentTool, Category, Commitment, CommitmentStatus,
+    InboxTab, Mail, MailDirection, MailHandled, MailHandledBy, McpSettings, Project, Provider,
+    Rule, StoredAccount,
 };
 use emc2_mail::{MailService, MockTransport};
 use emc2_store::MailStore;
@@ -50,6 +52,7 @@ fn mail(account_id: &str) -> Mail {
 struct Fixture {
     store: Arc<MailStore>,
     transport: Arc<MockTransport>,
+    service: Arc<MailService>,
     server: emc2_mail::McpServerHandle,
 }
 
@@ -69,13 +72,14 @@ async fn make_fixture(enabled: bool, allow_sending: bool) -> Fixture {
     let transport = Arc::new(MockTransport::new());
     let store = Arc::new(store);
     let service = Arc::new(MailService::new_shared(store.clone(), transport.clone()));
-    let server = emc2_mail::start_mcp_server_shared(store.clone(), service, 0)
+    let server = emc2_mail::start_mcp_server_shared(store.clone(), service.clone(), 0)
         .await
         .unwrap();
     assert!(server.endpoint().starts_with("http://127.0.0.1:"));
     Fixture {
         store,
         transport,
+        service,
         server,
     }
 }
@@ -92,6 +96,29 @@ async fn rpc(endpoint: &str, bearer: Option<&str>, body: Value) -> reqwest::Resp
 
 fn call(name: &str, arguments: Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+async fn tool(endpoint: &str, bearer: &str, name: &str, arguments: Value) -> Value {
+    rpc(endpoint, Some(bearer), call(name, arguments))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap()
+}
+
+fn decode_tool(result: &Value) -> Value {
+    serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn grant(id: &str, token: &str, tools: Vec<AgentTool>) -> AgentGrant {
+    AgentGrant {
+        id: id.into(),
+        name: format!("Synthetic {id}"),
+        account_ids: vec!["a".into()],
+        tools,
+        token: token.into(),
+        created_at: 1,
+    }
 }
 
 #[tokio::test]
@@ -184,7 +211,10 @@ async fn master_token_discovers_inventory_but_never_accesses_accounts() {
         "search_emails",
         "archive_email",
         "reply_to_email",
-        "manage_inbox_rules",
+        "list_inbox_rules",
+        "set_inbox_rule",
+        "remove_inbox_rule",
+        "unmark_handled",
     ] {
         assert!(names.contains(&expected), "missing {expected}");
     }
@@ -205,7 +235,7 @@ async fn master_token_discovers_inventory_but_never_accesses_accounts() {
         status["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("\"accounts\":0")
+            .contains("\"accountCount\":0")
     );
     let accounts = rpc(
         &endpoint,
@@ -352,6 +382,888 @@ async fn agent_token_enforces_tool_and_account_scope() {
         !fixture.store.get_mail("a:1:1").unwrap().unwrap().archived,
         "proposal must not mutate mail before approval"
     );
+    assert!(fixture.transport.calls().is_empty());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbox_views_categories_and_search_follow_typescript_semantics() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-views",
+            "view-token",
+            vec![AgentTool::ListEmails, AgentTool::SearchEmails],
+        ))
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut sent = mail("a");
+    sent.id = "a:sent".into();
+    sent.date = 60;
+    sent.direction = Some(MailDirection::Sent);
+    let mut handled = mail("a");
+    handled.id = "a:handled".into();
+    handled.date = 50;
+    handled.handled = Some(MailHandled {
+        at: 1,
+        by: MailHandledBy::You,
+        agent_id: None,
+        agent_name: None,
+        reason: None,
+    });
+    let mut archived = mail("a");
+    archived.id = "a:archive".into();
+    archived.date = 40;
+    archived.archived = true;
+    let mut snoozed = mail("a");
+    snoozed.id = "a:snoozed".into();
+    snoozed.date = 30;
+    snoozed.snoozed_until = Some(now + 60_000);
+    let mut expired = mail("a");
+    expired.id = "a:expired".into();
+    expired.date = 20;
+    expired.unread = true;
+    expired.pinned = Some(true);
+    expired.snoozed_until = Some(now - 1);
+    for item in [sent, handled, archived, snoozed, expired] {
+        fixture.store.save_mail(&item).unwrap();
+    }
+
+    let endpoint = fixture.server.endpoint();
+    let response = tool(
+        &endpoint,
+        "view-token",
+        "list_emails",
+        json!({"view":"inbox","limit":10}),
+    )
+    .await;
+    assert!(
+        !response["result"]["isError"].as_bool().unwrap_or(false),
+        "{response}"
+    );
+    let decoded = decode_tool(&response);
+    let ids: Vec<_> = decoded["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["a:expired", "a:1:1"]);
+    let first_page = decode_tool(
+        &tool(
+            &endpoint,
+            "view-token",
+            "list_emails",
+            json!({"view":"inbox","limit":1}),
+        )
+        .await,
+    );
+    assert_eq!(first_page["emails"][0]["id"], "a:expired");
+    assert_eq!(first_page["nextOffset"], 1);
+    let second_page = decode_tool(
+        &tool(
+            &endpoint,
+            "view-token",
+            "list_emails",
+            json!({"view":"inbox","limit":1,"offset":1}),
+        )
+        .await,
+    );
+    assert_eq!(second_page["emails"][0]["id"], "a:1:1");
+    assert_eq!(second_page["nextOffset"], Value::Null);
+    for (input, expected) in [
+        (json!({"view":"inbox","unreadOnly":true}), "a:expired"),
+        (json!({"view":"inbox","pinnedOnly":true}), "a:expired"),
+    ] {
+        let filtered = decode_tool(&tool(&endpoint, "view-token", "list_emails", input).await);
+        let ids: Vec<_> = filtered["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![expected]);
+    }
+
+    for (category, expected) in [("archive", "a:archive"), ("snoozed", "a:snoozed")] {
+        let response = tool(
+            &endpoint,
+            "view-token",
+            "list_emails",
+            json!({"view":"all","category":category}),
+        )
+        .await;
+        let decoded = decode_tool(&response);
+        let ids: Vec<_> = decoded["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![expected]);
+    }
+    let all = decode_tool(&tool(&endpoint, "view-token", "list_emails", json!({"limit":10})).await);
+    assert_eq!(all["emails"].as_array().unwrap().len(), 6);
+
+    let search = decode_tool(
+        &tool(
+            &endpoint,
+            "view-token",
+            "search_emails",
+            json!({"query":"searchable","view":"inbox","limit":10}),
+        )
+        .await,
+    );
+    let ids: Vec<_> = search["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["a:expired", "a:1:1"]);
+    let substring_literal = decode_tool(
+        &tool(
+            &endpoint,
+            "view-token",
+            "search_emails",
+            json!({"query":"subject:searchable"}),
+        )
+        .await,
+    );
+    assert_eq!(substring_literal["emails"].as_array().unwrap().len(), 0);
+
+    for input in [
+        json!({"view":"bogus"}),
+        json!({"limit":101}),
+        json!({"query":"x","syntax":"bogus"}),
+    ] {
+        let tool_name = if input.get("query").is_some() {
+            "search_emails"
+        } else {
+            "list_emails"
+        };
+        let response = tool(&endpoint, "view-token", tool_name, input).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+    let invalid = tool(
+        &endpoint,
+        "view-token",
+        "search_emails",
+        json!({"query":"subject:\"broken","syntax":"app"}),
+    )
+    .await;
+    let error = decode_tool(&invalid);
+    assert_eq!(error["code"], "MCP_INVALID_QUERY");
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn handled_marks_are_owned_bounded_reversible_and_refuse_archived_mail() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-handled",
+            "handled-token",
+            vec![AgentTool::MarkHandled],
+        ))
+        .unwrap();
+    let endpoint = fixture.server.endpoint();
+    let marked = tool(
+        &endpoint,
+        "handled-token",
+        "mark_handled",
+        json!({"id":"a:1:1","reason":"Synthetic work completed"}),
+    )
+    .await;
+    assert!(
+        !marked["result"]["isError"].as_bool().unwrap_or(false),
+        "{marked}"
+    );
+    let decoded = decode_tool(&marked);
+    assert_eq!(decoded["email"]["handled"]["by"], "agent");
+    assert_eq!(
+        decoded["email"]["handled"]["reason"],
+        "Synthetic work completed"
+    );
+
+    let replaced = tool(
+        &endpoint,
+        "handled-token",
+        "mark_handled",
+        json!({"id":"a:1:1","reason":"Own mark updated"}),
+    )
+    .await;
+    assert!(!replaced["result"]["isError"].as_bool().unwrap_or(false));
+    let unmarked = tool(
+        &endpoint,
+        "handled-token",
+        "unmark_handled",
+        json!({"id":"a:1:1"}),
+    )
+    .await;
+    assert!(
+        !unmarked["result"]["isError"].as_bool().unwrap_or(false),
+        "{unmarked}"
+    );
+    assert_eq!(decode_tool(&unmarked)["email"]["handled"], Value::Null);
+
+    let mut user_marked = mail("a");
+    user_marked.id = "a:user-mark".into();
+    user_marked.handled = Some(MailHandled {
+        at: 1,
+        by: MailHandledBy::You,
+        agent_id: None,
+        agent_name: None,
+        reason: None,
+    });
+    let mut other_marked = mail("a");
+    other_marked.id = "a:other-mark".into();
+    other_marked.handled = Some(MailHandled {
+        at: 1,
+        by: MailHandledBy::Agent,
+        agent_id: Some("other-agent".into()),
+        agent_name: Some("Other".into()),
+        reason: None,
+    });
+    let mut archived = mail("a");
+    archived.id = "a:archived".into();
+    archived.archived = true;
+    for item in [user_marked, other_marked, archived] {
+        fixture.store.save_mail(&item).unwrap();
+    }
+    for (id, expected) in [
+        ("a:user-mark", "MCP_HANDLED_REFUSED"),
+        ("a:other-mark", "MCP_HANDLED_REFUSED"),
+        ("a:archived", "MCP_HANDLED_REFUSED"),
+    ] {
+        let response = tool(
+            &endpoint,
+            "handled-token",
+            "mark_handled",
+            json!({"id":id,"reason":"try"}),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(decode_tool(&response)["code"], expected);
+    }
+    for id in ["a:user-mark", "a:other-mark"] {
+        let response = tool(
+            &endpoint,
+            "handled-token",
+            "unmark_handled",
+            json!({"id":id}),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(decode_tool(&response)["code"], "MCP_HANDLED_REFUSED");
+    }
+    for reason in ["".to_string(), "x".repeat(501)] {
+        let response = tool(
+            &endpoint,
+            "handled-token",
+            "mark_handled",
+            json!({"id":"a:1:1","reason":reason}),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true);
+    }
+    assert!(fixture.transport.calls().is_empty());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbox_rules_are_scoped_owned_correspondent_safe_and_resort_after_writes() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-rules",
+            "rules-token",
+            vec![AgentTool::ManageInboxRules],
+        ))
+        .unwrap();
+    fixture
+        .store
+        .save_rule(&Rule {
+            created_at: Some(1),
+            excluded_mail_ids: None,
+            account_id: Some("a".into()),
+            condition: None,
+            id: "user-rule".into(),
+            sender: "sender@example.com".into(),
+            instruction: "Teach rule".into(),
+            category: Category::Important,
+            relevance: 2,
+            tab: Some(InboxTab::Primary),
+            agent_id: None,
+        })
+        .unwrap();
+    fixture
+        .store
+        .save_rule(&Rule {
+            created_at: Some(2),
+            excluded_mail_ids: None,
+            account_id: Some("a".into()),
+            condition: None,
+            id: "other-rule".into(),
+            sender: "other@example.com".into(),
+            instruction: "Other assistant".into(),
+            category: Category::Other,
+            relevance: 1,
+            tab: Some(InboxTab::Updates),
+            agent_id: Some("other-agent".into()),
+        })
+        .unwrap();
+    let endpoint = fixture.server.endpoint();
+    let listed = decode_tool(
+        &tool(
+            &endpoint,
+            "rules-token",
+            "list_inbox_rules",
+            json!({"accountId":"a"}),
+        )
+        .await,
+    );
+    let rules = listed["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().any(|rule| rule["createdBy"] == "you"));
+    let legacy_listed = tool(
+        &endpoint,
+        "rules-token",
+        "manage_inbox_rules",
+        json!({"action":"list","accountId":"a"}),
+    )
+    .await;
+    assert!(
+        !legacy_listed["result"]["isError"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+
+    let change_user = tool(
+        &endpoint,
+        "rules-token",
+        "set_inbox_rule",
+        json!({"accountId":"a","sender":"sender@example.com","tab":"promotions","reason":"move"}),
+    )
+    .await;
+    assert_eq!(decode_tool(&change_user)["code"], "MCP_RULE_REFUSED");
+    let remove_user = tool(
+        &endpoint,
+        "rules-token",
+        "remove_inbox_rule",
+        json!({"id":"user-rule"}),
+    )
+    .await;
+    assert_eq!(decode_tool(&remove_user)["code"], "MCP_RULE_REFUSED");
+    let remove_other = tool(
+        &endpoint,
+        "rules-token",
+        "remove_inbox_rule",
+        json!({"id":"other-rule"}),
+    )
+    .await;
+    assert_eq!(decode_tool(&remove_other)["code"], "MCP_RULE_REFUSED");
+
+    let mut sent = mail("a");
+    sent.id = "a:sent-correspondent".into();
+    sent.direction = Some(MailDirection::Sent);
+    sent.to = "vip@example.com".into();
+    fixture.store.save_mail(&sent).unwrap();
+    let correspondent = tool(
+        &endpoint,
+        "rules-token",
+        "set_inbox_rule",
+        json!({"accountId":"a","sender":"vip@example.com","tab":"promotions","reason":"move"}),
+    )
+    .await;
+    assert_eq!(decode_tool(&correspondent)["code"], "MCP_RULE_REFUSED");
+
+    let mut bot = mail("a");
+    bot.id = "a:bot".into();
+    bot.address = "bot@example.com".into();
+    fixture.store.save_mail(&bot).unwrap();
+    let created = tool(
+        &endpoint,
+        "rules-token",
+        "set_inbox_rule",
+        json!({"accountId":"a","sender":"bot@example.com","tab":"updates","reason":"automation"}),
+    )
+    .await;
+    assert!(
+        !created["result"]["isError"].as_bool().unwrap_or(false),
+        "{created}"
+    );
+    let rule = decode_tool(&created)["rule"].clone();
+    assert_eq!(rule["createdBy"], "assistant");
+    assert_eq!(rule["tab"], "updates");
+    let resort = fixture.store.get_mail("a:bot").unwrap().unwrap();
+    assert_eq!(resort.category, Category::Other);
+    assert_eq!(resort.relevance, 1);
+    let removed = tool(
+        &endpoint,
+        "rules-token",
+        "remove_inbox_rule",
+        json!({"id":rule["id"].as_str().unwrap()}),
+    )
+    .await;
+    assert!(
+        !removed["result"]["isError"].as_bool().unwrap_or(false),
+        "{removed}"
+    );
+    let restored = fixture.store.get_mail("a:bot").unwrap().unwrap();
+    assert_eq!(restored.category, Category::Important);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn projects_and_commitments_are_account_scoped_and_creation_replays_exactly() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-work",
+            "work-token",
+            vec![
+                AgentTool::ListProjects,
+                AgentTool::ListCommitments,
+                AgentTool::CreateProject,
+                AgentTool::TrackCommitment,
+            ],
+        ))
+        .unwrap();
+    fixture.store.save_mail(&mail("b")).unwrap();
+    let endpoint = fixture.server.endpoint();
+    let project_input = json!({
+        "requestId": uuid::Uuid::new_v4().to_string(),
+        "accountId": "a",
+        "name": "Synthetic project",
+        "sourceMailIds": ["a:1:1"],
+    });
+    let created = tool(
+        &endpoint,
+        "work-token",
+        "create_project",
+        project_input.clone(),
+    )
+    .await;
+    assert!(
+        !created["result"]["isError"].as_bool().unwrap_or(false),
+        "{created}"
+    );
+    let project = decode_tool(&created);
+    assert_eq!(project["accountIds"], json!(["a"]));
+    assert_eq!(project["revision"], 1);
+    let replay = decode_tool(
+        &tool(
+            &endpoint,
+            "work-token",
+            "create_project",
+            project_input.clone(),
+        )
+        .await,
+    );
+    assert_eq!(replay, project);
+    let mut conflict_input = project_input.clone();
+    conflict_input["name"] = json!("Changed project");
+    let conflict = tool(&endpoint, "work-token", "create_project", conflict_input).await;
+    assert_eq!(conflict["result"]["isError"], true);
+
+    let commitment_input = json!({
+        "requestId": uuid::Uuid::new_v4().to_string(),
+        "accountId": "a",
+        "sourceMailId": "a:1:1",
+        "text": "Send the synthetic file",
+        "reason": "Requested deliverable",
+        "status": "needs-work",
+        "dueDate": "2028-02-29",
+        "followUpAt": 1845896400000i64,
+        "evidenceMailIds": [],
+        "projectId": project["id"].as_str().unwrap(),
+    });
+    let tracked = tool(
+        &endpoint,
+        "work-token",
+        "track_commitment",
+        commitment_input.clone(),
+    )
+    .await;
+    assert!(
+        !tracked["result"]["isError"].as_bool().unwrap_or(false),
+        "{tracked}"
+    );
+    let commitment = decode_tool(&tracked);
+    assert_eq!(commitment["status"], "needs-work");
+    assert_eq!(commitment["dueDate"], "2028-02-29");
+    let replay = decode_tool(
+        &tool(
+            &endpoint,
+            "work-token",
+            "track_commitment",
+            commitment_input,
+        )
+        .await,
+    );
+    assert_eq!(replay, commitment);
+
+    for project_record in [
+        Project {
+            id: "foreign-project".into(),
+            name: "Foreign project label".into(),
+            source_mail_ids: vec!["b:1:1".into()],
+            account_ids: vec!["b".into()],
+            cross_account_confirmed: false,
+            revision: 0,
+            updated_at: 0,
+        },
+        Project {
+            id: "missing-sources".into(),
+            name: "Missing sources".into(),
+            source_mail_ids: vec!["missing".into()],
+            account_ids: vec!["a".into()],
+            cross_account_confirmed: false,
+            revision: 0,
+            updated_at: 0,
+        },
+    ] {
+        fixture.store.save_project(&project_record, None).unwrap();
+    }
+    let base_commitment = |id: &str, account_id: &str, source: &str| Commitment {
+        id: id.into(),
+        account_id: account_id.into(),
+        source_mail_id: source.into(),
+        text: "Foreign commitment label".into(),
+        reason: "synthetic".into(),
+        status: CommitmentStatus::NeedsWork,
+        due_at: None,
+        due_date: None,
+        follow_up_at: None,
+        evidence_mail_ids: Vec::new(),
+        project_id: None,
+        revision: 0,
+        updated_at: 0,
+        history: Vec::new(),
+        source_unavailable: None,
+    };
+    fixture
+        .store
+        .save_commitment(&base_commitment("foreign-commitment", "b", "b:1:1"), None)
+        .unwrap();
+    let mut bad_evidence = base_commitment("bad-evidence", "a", "a:1:1");
+    bad_evidence.evidence_mail_ids = vec!["b:1:1".into()];
+    fixture.store.save_commitment(&bad_evidence, None).unwrap();
+    let mut missing_project = base_commitment("missing-project", "a", "a:1:1");
+    missing_project.project_id = Some("missing".into());
+    fixture
+        .store
+        .save_commitment(&missing_project, None)
+        .unwrap();
+
+    let projects = decode_tool(
+        &tool(
+            &endpoint,
+            "work-token",
+            "list_projects",
+            json!({"accountId":"a"}),
+        )
+        .await,
+    );
+    let project_ids: Vec<_> = projects["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(project_ids, vec![project["id"].as_str().unwrap()]);
+    let commitments = decode_tool(
+        &tool(
+            &endpoint,
+            "work-token",
+            "list_commitments",
+            json!({"accountId":"a"}),
+        )
+        .await,
+    );
+    let commitment_ids: Vec<_> = commitments["commitments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(commitment_ids, vec![commitment["id"].as_str().unwrap()]);
+    let denied = tool(
+        &endpoint,
+        "work-token",
+        "list_projects",
+        json!({"accountId":"b"}),
+    )
+    .await;
+    assert_eq!(decode_tool(&denied)["code"], "MCP_PERMISSION_REQUIRED");
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn redaction_reply_recipients_and_mark_read_match_review_contracts() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-read",
+            "read-token",
+            vec![
+                AgentTool::ListAccounts,
+                AgentTool::ListEmails,
+                AgentTool::ReadEmail,
+                AgentTool::GetThread,
+                AgentTool::ReplyToEmail,
+                AgentTool::MarkRead,
+            ],
+        ))
+        .unwrap();
+    let mut original = mail("a");
+    original.sender = "Alice".into();
+    original.address = "alice@example.com".into();
+    original.to = "\"Me\" <a@example.com>, Bob <bob@example.com>".into();
+    original.cc = Some("Carol <carol@example.com>".into());
+    original.reply_to = Some("reply@example.com".into());
+    original.subject = "Dave Participant asked Alice".into();
+    original.date = 100;
+    original.unread = true;
+    original.message_id = Some("<message@example.com>".into());
+    original.thread_id = Some("thread".into());
+    original.references = Some(vec!["<missing-parent@example.com>".into()]);
+    fixture.store.save_mail(&original).unwrap();
+    let mut reply = original.clone();
+    reply.id = "a:thread-reply".into();
+    reply.remote_id = "reply".into();
+    reply.sender = "Dave Participant".into();
+    reply.address = "dave@example.com".into();
+    reply.date = 1;
+    reply.in_reply_to = original.message_id.clone();
+    reply.references = original.message_id.clone().map(|id| vec![id]);
+    fixture.store.save_mail(&reply).unwrap();
+
+    let endpoint = fixture.server.endpoint();
+    let accounts = decode_tool(
+        &tool(
+            &endpoint,
+            "read-token",
+            "list_accounts",
+            json!({"redact":true}),
+        )
+        .await,
+    );
+    assert_eq!(accounts[0]["email"], "••••••••");
+    let page = decode_tool(
+        &tool(
+            &endpoint,
+            "read-token",
+            "list_emails",
+            json!({"accountId":"a","limit":1,"redact":true}),
+        )
+        .await,
+    );
+    let subject = page["emails"][0]["subject"].as_str().unwrap();
+    assert!(!subject.contains("Dave Participant"), "{subject}");
+    assert!(subject.contains("••••••••"), "{subject}");
+
+    let read = decode_tool(
+        &tool(
+            &endpoint,
+            "read-token",
+            "read_email",
+            json!({"id":"a:1:1","redact":true}),
+        )
+        .await,
+    );
+    assert_eq!(read["messageId"], "<••••••••>");
+    assert_eq!(read["references"], json!(["<••••••••>"]));
+    assert!(read.get("rawHeaders").is_none());
+    let raw_read =
+        decode_tool(&tool(&endpoint, "read-token", "read_email", json!({"id":"a:1:1"})).await);
+    assert!(raw_read.get("rawHeaders").is_none());
+    let thread = decode_tool(
+        &tool(
+            &endpoint,
+            "read-token",
+            "get_thread",
+            json!({"id":"a:1:1","redact":true}),
+        )
+        .await,
+    );
+    assert!(
+        thread["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| gap == "Referenced message unavailable: <••••••••>"),
+        "{thread}"
+    );
+
+    let mark = decode_tool(
+        &tool(
+            &endpoint,
+            "read-token",
+            "read_email",
+            json!({"id":"a:1:1","markRead":true,"redact":true}),
+        )
+        .await,
+    );
+    assert_eq!(mark["action"], "read");
+    assert_eq!(mark["status"], "pending");
+    assert!(fixture.store.get_mail("a:1:1").unwrap().unwrap().unread);
+
+    let mut sent = original.clone();
+    sent.id = "a:sent".into();
+    sent.remote_id = "sent".into();
+    sent.direction = Some(MailDirection::Sent);
+    sent.address = "a@example.com".into();
+    sent.to = "Bob <bob@example.com>, Other <other@example.com>".into();
+    sent.cc = Some("Carol <carol@example.com>, Me <a@example.com>".into());
+    fixture.store.save_mail(&sent).unwrap();
+    let proposal = decode_tool(
+        &tool(
+            &endpoint,
+            "read-token",
+            "reply_to_email",
+            json!({"id":"a:sent","body":"Follow up","replyAll":true}),
+        )
+        .await,
+    );
+    assert_eq!(proposal["payload"]["to"], json!(["bob@example.com"]));
+    assert_eq!(
+        proposal["payload"]["cc"],
+        json!(["other@example.com", "carol@example.com"])
+    );
+    assert!(fixture.transport.calls().is_empty());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn proposal_approval_requires_exact_digest_and_current_conversation() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-approval",
+            "approval-token",
+            vec![AgentTool::ReplyToEmail],
+        ))
+        .unwrap();
+    let endpoint = fixture.server.endpoint();
+    let response = tool(
+        &endpoint,
+        "approval-token",
+        "reply_to_email",
+        json!({"id":"a:1:1","body":"Synthetic reply"}),
+    )
+    .await;
+    assert!(
+        !response["result"]["isError"].as_bool().unwrap_or(false),
+        "{response}"
+    );
+    let proposal = decode_tool(&response);
+    let id = proposal["id"].as_str().unwrap();
+    let digest = proposal["digest"].as_str().unwrap();
+
+    let wrong = emc2_mail::agent::approve_agent_proposal(
+        &fixture.store,
+        &fixture.service,
+        id,
+        "wrong-digest",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(wrong, emc2_mail::MailError::Conflict(_)),
+        "{wrong}"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .list_agent_proposals()
+            .unwrap()
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+            .status,
+        emc2_core::AgentProposalStatus::Pending
+    );
+
+    let mut changed = fixture.store.get_mail("a:1:1").unwrap().unwrap();
+    changed.body.push_str("changed after approval");
+    fixture.store.save_mail(&changed).unwrap();
+    let stale =
+        emc2_mail::agent::approve_agent_proposal(&fixture.store, &fixture.service, id, digest)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(stale, emc2_mail::MailError::Conflict(_)),
+        "{stale}"
+    );
+    assert!(fixture.store.list_drafts("a").unwrap().is_empty());
+    assert!(fixture.transport.calls().is_empty());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn propose_draft_preserves_review_shape_and_rejects_non_plain_or_unknown_content() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-draft",
+            "draft-token",
+            vec![AgentTool::ProposeDraft],
+        ))
+        .unwrap();
+    let endpoint = fixture.server.endpoint();
+    let proposed = tool(
+        &endpoint,
+        "draft-token",
+        "propose_draft",
+        json!({
+            "accountId":"a",
+            "sourceMailId":"a:1:1",
+            "content":{
+                "to":["one@example.test","two@example.test"],
+                "bcc":["hidden@example.test"],
+                "subject":"Synthetic draft",
+                "body":"Review first"
+            }
+        }),
+    )
+    .await;
+    assert!(
+        !proposed["result"]["isError"].as_bool().unwrap_or(false),
+        "{proposed}"
+    );
+    let decoded = decode_tool(&proposed);
+    assert_eq!(decoded["action"], "draft");
+    assert_eq!(decoded["status"], "pending");
+    assert_eq!(
+        decoded["payload"]["to"],
+        json!(["one@example.test", "two@example.test"])
+    );
+    assert_eq!(decoded["payload"]["bcc"], json!(["hidden@example.test"]));
+    assert!(fixture.store.list_drafts("a").unwrap().is_empty());
+    assert!(fixture.transport.calls().is_empty());
+    for content in [
+        json!({"to":["one@example.test"],"subject":"x","body":"x","html":"<b>x</b>"}),
+        json!({"to":["one@example.test"],"subject":"x","body":"x","unexpected":true}),
+    ] {
+        let rejected = tool(
+            &endpoint,
+            "draft-token",
+            "propose_draft",
+            json!({"accountId":"a","content":content}),
+        )
+        .await;
+        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    }
+    assert!(fixture.store.list_drafts("a").unwrap().is_empty());
     assert!(fixture.transport.calls().is_empty());
     fixture.server.shutdown().await;
 }
