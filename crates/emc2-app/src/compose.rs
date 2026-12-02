@@ -1,13 +1,18 @@
-use chrono::{Datelike, TimeZone, Timelike, Utc};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use chrono::{Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
 use emc2_core::{Draft, DraftAttachment, OutboxState};
-use rune::{Color, El, FileDialogOptions, col, row, text};
+use rune::{Align, Color, Current, El, FileDialogOptions, Side, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, State, TextArea,
-    TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
+    State, TextArea, TextInput,
 };
 
 use crate::icons;
-use crate::state::{AppState, AppToast, BackendCommand, ComposeMode, ComposeState, ToastKind};
+use crate::state::{
+    AppState, AppToast, BackendCommand, ComposeMode, ComposeState, RecipientField, ToastKind,
+};
 use crate::theme::{Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE, RADIUS_PRIMARY};
 
 fn title_for(mode: ComposeMode) -> &'static str {
@@ -28,6 +33,7 @@ fn mark_unsaved(s: &mut AppState) {
 fn close_composer(s: &mut AppState) {
     s.save_current_draft();
     s.compose = None;
+    compose_interaction_update(|interaction| interaction.draft_delete = None);
 }
 
 fn discard_composer(s: &mut AppState) {
@@ -43,6 +49,117 @@ fn discard_composer(s: &mut AppState) {
             .push(BackendCommand::DeleteDraft(draft_id));
     }
     s.compose = None;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PendingDraftDelete {
+    Composer {
+        draft_id: Option<String>,
+        to: String,
+        subject: String,
+    },
+    Draft(String),
+}
+
+#[derive(Default)]
+struct ComposeInteraction {
+    draft_delete: Option<PendingDraftDelete>,
+}
+
+thread_local! {
+    static COMPOSE_INTERACTION: RefCell<ComposeInteraction> =
+        RefCell::new(ComposeInteraction::default());
+}
+
+fn compose_interaction<T>(f: impl FnOnce(&ComposeInteraction) -> T) -> T {
+    COMPOSE_INTERACTION.with(|state| f(&state.borrow()))
+}
+
+fn compose_interaction_update(f: impl FnOnce(&mut ComposeInteraction)) {
+    COMPOSE_INTERACTION.with(|state| f(&mut state.borrow_mut()));
+}
+
+fn composer_has_content(s: &AppState) -> bool {
+    s.compose.as_ref().is_some_and(|compose| {
+        compose.draft_id.is_some()
+            || !compose.to.text.trim().is_empty()
+            || !compose.cc.text.trim().is_empty()
+            || !compose.bcc.text.trim().is_empty()
+            || !compose.subject.text.trim().is_empty()
+            || !compose.body.text.trim().is_empty()
+    })
+}
+
+fn request_composer_draft_delete(s: &mut AppState) {
+    if !composer_has_content(s) {
+        discard_composer(s);
+        return;
+    }
+    if let Some(compose) = s.compose.as_ref()
+        && let Some(draft_id) = &compose.draft_id
+        && outbox_entry_blocks_draft(s, draft_id)
+    {
+        set_compose_status(s, "Review this draft in the Outbox before deleting it.");
+        return;
+    }
+    let pending = s
+        .compose
+        .as_ref()
+        .map(|compose| PendingDraftDelete::Composer {
+            draft_id: compose.draft_id.clone(),
+            to: compose.to.text.clone(),
+            subject: compose.subject.text.clone(),
+        });
+    if let Some(pending) = pending {
+        compose_interaction_update(|interaction| interaction.draft_delete = Some(pending));
+    }
+}
+
+fn request_draft_delete(s: &mut AppState, draft_id: String) {
+    if outbox_entry_blocks_draft(s, &draft_id) {
+        compose_toast(
+            s,
+            "Draft is in the outbox. Review the existing send attempt before deleting it.",
+            ToastKind::Warning,
+        );
+        return;
+    }
+    compose_interaction_update(|interaction| {
+        interaction.draft_delete = Some(PendingDraftDelete::Draft(draft_id))
+    });
+}
+
+fn pending_delete_still_valid(state: &AppState, pending: &PendingDraftDelete) -> bool {
+    match pending {
+        PendingDraftDelete::Composer {
+            draft_id,
+            to,
+            subject,
+        } => state.compose.as_ref().is_some_and(|compose| {
+            &compose.draft_id == draft_id
+                && &compose.to.text == to
+                && &compose.subject.text == subject
+        }),
+        PendingDraftDelete::Draft(draft_id) => {
+            state.drafts.iter().any(|draft| &draft.id == draft_id)
+        }
+    }
+}
+
+fn confirm_draft_delete(s: &mut AppState) {
+    let pending = compose_interaction(|interaction| interaction.draft_delete.clone());
+    match pending {
+        Some(pending) if pending_delete_still_valid(s, &pending) => match pending {
+            PendingDraftDelete::Composer { .. } => discard_composer(s),
+            PendingDraftDelete::Draft(draft_id) => delete_draft_guarded(s, draft_id),
+        },
+        _ => {}
+    }
+    compose_interaction_update(|interaction| interaction.draft_delete = None);
+}
+
+fn cancel_draft_delete(_: &mut AppState) {
+    compose_interaction_update(|interaction| interaction.draft_delete = None);
 }
 
 fn text_button(
@@ -139,6 +256,8 @@ const ATTACHMENT_TOTAL_LIMIT: u64 = 25 * 1024 * 1024;
 const INLINE_ATTACHMENT_LIMIT: u64 = 512 * 1024;
 const INLINE_ATTACHMENT_TOTAL_LIMIT: u64 = 1024 * 1024;
 const SCHEDULE_HORIZON_MS: i64 = 366 * 24 * 60 * 60 * 1000;
+const MIN_SCHEDULE_AHEAD_MS: i64 = 60 * 1000;
+const MAX_SUGGESTIONS: usize = 8;
 
 fn has_controls(value: &str, multiline: bool) -> bool {
     value.chars().any(|ch| {
@@ -224,6 +343,438 @@ fn parse_recipients(value: &str, label: &str) -> Result<Vec<String>, String> {
         parsed.push(address);
     }
     Ok(parsed)
+}
+
+// Recipient completion mirrors src/compose/recipients.ts and the server's
+// suggestContacts: the query is the segment after the last top-level comma or
+// semicolon, listed addresses are excluded, and ranking prefers the sending
+// account, saved contacts, then prefix matches.
+
+fn active_recipient_range(value: &str) -> (usize, usize) {
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut angle_depth = 0usize;
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle_depth += 1,
+            '>' if !quoted => angle_depth = angle_depth.saturating_sub(1),
+            ',' | ';' if !quoted && angle_depth == 0 => start = index + ch.len_utf8(),
+            _ => {}
+        }
+    }
+    (start, value.len())
+}
+
+fn active_recipient_query(value: &str) -> &str {
+    let (start, _) = active_recipient_range(value);
+    value[start..].trim()
+}
+
+fn replace_active_recipient(value: &str, address: &str) -> String {
+    let (start, _) = active_recipient_range(value);
+    let head = value[..start].trim_end();
+    if head.is_empty() {
+        address.to_string()
+    } else {
+        format!("{head} {address}")
+    }
+}
+
+fn listed_recipient_addresses(value: &str) -> BTreeSet<String> {
+    let mut items = split_recipient_input(value);
+    items.pop();
+    items.into_iter().map(|item| item.to_lowercase()).collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RecipientSuggestion {
+    id: String,
+    account_id: String,
+    email: String,
+    name: Option<String>,
+    saved: bool,
+}
+
+fn contact_sort_name(contact: &emc2_core::SavedContact) -> &str {
+    if contact.name.is_empty() {
+        &contact.email
+    } else {
+        &contact.name
+    }
+}
+
+fn recipient_suggestions(
+    state: &AppState,
+    compose: &ComposeState,
+    field: RecipientField,
+) -> Vec<RecipientSuggestion> {
+    let edit = recipient_edit(compose, field);
+    let needle = active_recipient_query(&edit.text).to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut saved: Vec<&emc2_core::SavedContact> = state.contacts.iter().collect();
+    saved.sort_by(|left, right| {
+        contact_sort_name(left)
+            .to_lowercase()
+            .cmp(&contact_sort_name(right).to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let mut recent: Vec<&emc2_core::RecentRecipient> = state.recent_recipients.iter().collect();
+    recent.sort_by(|left, right| {
+        right
+            .last_sent_at
+            .cmp(&left.last_sent_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let mut ranked: Vec<(RecipientSuggestion, (u8, u8, u8))> = Vec::new();
+    let push = |id: &str,
+                account_id: &str,
+                email: &str,
+                name: Option<&str>,
+                saved_kind: bool,
+                ranked: &mut Vec<(RecipientSuggestion, (u8, u8, u8))>| {
+        let email_lower = email.to_lowercase();
+        let name_lower = name.map(str::to_lowercase);
+        let matched = email_lower.contains(&needle)
+            || name_lower
+                .as_deref()
+                .is_some_and(|name| name.contains(&needle));
+        if !matched {
+            return;
+        }
+        let starts_with = email_lower.starts_with(&needle)
+            || name_lower.as_deref().is_some_and(|name| {
+                name.split_whitespace()
+                    .any(|word| word.starts_with(&needle))
+            });
+        let rank = (
+            u8::from(account_id != compose.account_id),
+            u8::from(!saved_kind),
+            u8::from(!starts_with),
+        );
+        ranked.push((
+            RecipientSuggestion {
+                id: id.to_string(),
+                account_id: account_id.to_string(),
+                email: email.to_string(),
+                name: name.map(str::to_string),
+                saved: saved_kind,
+            },
+            rank,
+        ));
+    };
+    for contact in saved {
+        push(
+            &contact.id,
+            &contact.account_id,
+            &contact.email,
+            Some(contact.name.as_str()).filter(|name| !name.is_empty()),
+            true,
+            &mut ranked,
+        );
+    }
+    for recipient in recent {
+        push(
+            &recipient.id,
+            &recipient.account_id,
+            &recipient.email,
+            None,
+            false,
+            &mut ranked,
+        );
+    }
+    ranked.sort_by(|left, right| left.1.cmp(&right.1));
+    let listed = listed_recipient_addresses(&edit.text);
+    let mut seen = BTreeSet::new();
+    ranked
+        .into_iter()
+        .filter_map(|(suggestion, _)| {
+            let key = suggestion.email.to_lowercase();
+            if seen.contains(&key) {
+                return None;
+            }
+            seen.insert(key);
+            Some(suggestion)
+        })
+        .take(MAX_SUGGESTIONS)
+        .filter(|suggestion| !listed.contains(&suggestion.email.to_lowercase()))
+        .collect()
+}
+
+fn recipient_edit<'a>(compose: &'a ComposeState, field: RecipientField) -> &'a rune::TextEdit {
+    match field {
+        RecipientField::To => &compose.to,
+        RecipientField::Cc => &compose.cc,
+        RecipientField::Bcc => &compose.bcc,
+    }
+}
+
+fn recipient_edit_mut<'a>(
+    compose: &'a mut ComposeState,
+    field: RecipientField,
+) -> &'a mut rune::TextEdit {
+    match field {
+        RecipientField::To => &mut compose.to,
+        RecipientField::Cc => &mut compose.cc,
+        RecipientField::Bcc => &mut compose.bcc,
+    }
+}
+
+fn completing_recipient_field(compose: &ComposeState) -> Option<RecipientField> {
+    let completion = &compose.recipient_completion;
+    if completion.dismissed {
+        return None;
+    }
+    let field = completion.field?;
+    let focused = match field {
+        RecipientField::To => compose.to.focused,
+        RecipientField::Cc => compose.cc.focused,
+        RecipientField::Bcc => compose.bcc.focused,
+    };
+    focused.then_some(field)
+}
+
+fn recipient_field_changed(s: &mut AppState, field: RecipientField) {
+    mark_unsaved(s);
+    if let Some(compose) = &mut s.compose {
+        compose.recipient_completion.field = Some(field);
+        compose.recipient_completion.active = None;
+        compose.recipient_completion.dismissed = false;
+    }
+}
+
+fn recipient_field_key(s: &mut AppState, field: RecipientField, ev: &rune::KeyEvent) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+        return false;
+    }
+    let belongs = s
+        .compose
+        .as_ref()
+        .is_some_and(|compose| compose.recipient_completion.field == Some(field));
+    if !belongs {
+        return false;
+    }
+    let suggestions = s
+        .compose
+        .as_ref()
+        .map(|compose| recipient_suggestions(s, compose, field))
+        .unwrap_or_default();
+    if suggestions.is_empty() {
+        return false;
+    }
+    match &ev.key {
+        rune::Key::Down | rune::Key::Up => {
+            let down = ev.key == rune::Key::Down;
+            if let Some(compose) = &mut s.compose {
+                let completion = &mut compose.recipient_completion;
+                completion.dismissed = false;
+                let last = suggestions.len() - 1;
+                completion.active = Some(match completion.active {
+                    None => {
+                        if down {
+                            0
+                        } else {
+                            last
+                        }
+                    }
+                    Some(index) => {
+                        if down {
+                            (index + 1).min(last)
+                        } else {
+                            index.saturating_sub(1)
+                        }
+                    }
+                });
+            }
+            true
+        }
+        rune::Key::Enter => {
+            let open = s
+                .compose
+                .as_ref()
+                .is_some_and(|compose| !compose.recipient_completion.dismissed);
+            let index = s
+                .compose
+                .as_ref()
+                .and_then(|compose| compose.recipient_completion.active);
+            let Some(index) = index.filter(|_| open) else {
+                return false;
+            };
+            let Some(email) = suggestions.get(index).map(|item| item.email.clone()) else {
+                return false;
+            };
+            pick_recipient_email(s, field, &email);
+            true
+        }
+        rune::Key::Escape => {
+            let dismissed = s
+                .compose
+                .as_ref()
+                .is_some_and(|compose| compose.recipient_completion.dismissed);
+            if dismissed {
+                return false;
+            }
+            if let Some(compose) = &mut s.compose {
+                compose.recipient_completion.dismissed = true;
+                compose.recipient_completion.active = None;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn pick_recipient_email(s: &mut AppState, field: RecipientField, email: &str) {
+    if let Some(compose) = &mut s.compose
+        && let Some(edit) = recipient_edit_mut(compose, field)
+    {
+        edit.replace_text(replace_active_recipient(&edit.text, email));
+    }
+    if let Some(compose) = &mut s.compose {
+        compose.recipient_completion.dismissed = true;
+        compose.recipient_completion.active = None;
+    }
+    mark_unsaved(s);
+}
+
+fn recipient_option_key(index: usize) -> String {
+    format!("compose-recipient-option-{index}")
+}
+
+fn active_option_key(
+    state: &AppState,
+    compose: &ComposeState,
+    field: RecipientField,
+) -> Option<String> {
+    if completing_recipient_field(compose) != Some(field) {
+        return None;
+    }
+    let active = compose.recipient_completion.active?;
+    let suggestions = recipient_suggestions(state, compose, field);
+    (active < suggestions.len()).then(|| recipient_option_key(active))
+}
+
+fn recipient_text_input(
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: &'static str,
+    key: &'static str,
+    field: RecipientField,
+    active_descendant: Option<String>,
+    kit: &Kit,
+    select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    TextInput::new(edit)
+        .width(None)
+        .label(label)
+        .placeholder(placeholder)
+        .auto_complete(rune::AutoComplete::List)
+        .active_descendant(active_descendant)
+        .on_edit(select)
+        .on_change(move |s: &mut AppState, _| recipient_field_changed(s, field))
+        .on_key(move |s: &mut AppState, ev: &rune::KeyEvent, _| recipient_field_key(s, field, ev))
+        .build(kit)
+        .key(key)
+}
+
+fn recipient_suggestion_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
+    let compose = state.compose.as_ref()?;
+    if compose.minimized {
+        return None;
+    }
+    let field = completing_recipient_field(compose)?;
+    let suggestions = recipient_suggestions(state, compose, field);
+    if suggestions.is_empty() {
+        return None;
+    }
+    let anchor = match field {
+        RecipientField::To => "compose-to",
+        RecipientField::Cc => "compose-cc",
+        RecipientField::Bcc => "compose-bcc",
+    };
+    let active = compose.recipient_completion.active;
+    let mut list = col()
+        .key("compose-recipient-suggestions")
+        .role("listbox")
+        .label(format!(
+            "{} {} suggestions",
+            suggestions.len(),
+            if suggestions.len() == 1 {
+                "recipient"
+            } else {
+                "recipients"
+            }
+        ))
+        .w(300.0)
+        .max_h(360.0)
+        .padding(4.0)
+        .gap(2.0)
+        .fill(theme.raised)
+        .border(1.0, theme.line)
+        .radius(RADIUS_CONTROL)
+        .shadow(
+            10.0,
+            28.0,
+            Color::BLACK.alpha(if theme.is_dark { 0.4 } else { 0.18 }),
+        )
+        .preserve_focus_on_press(true)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
+    for (index, suggestion) in suggestions.iter().enumerate() {
+        let highlighted = active == Some(index);
+        let email = suggestion.email.clone();
+        let name = suggestion.name.clone();
+        let account = account_label(state, &suggestion.account_id);
+        let primary = name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| suggestion.email.clone());
+        let secondary = if name.is_some() && primary != suggestion.email {
+            format!("{} · {}", suggestion.email, account)
+        } else {
+            account
+        };
+        let mut option = el()
+            .key(recipient_option_key(index))
+            .role("option")
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .radius(4.0)
+            .on_press_tx(move |s: &mut AppState, _| pick_recipient_email(s, field, &email))
+            .child(
+                col()
+                    .w_full()
+                    .gap(1.0)
+                    .child(
+                        text(state.display_text(&primary, None))
+                            .key("suggestion-name")
+                            .font(kit.ty.ui)
+                            .color(theme.text)
+                            .truncate()
+                            .w_full(),
+                    )
+                    .child(
+                        text(state.display_text(&secondary, None))
+                            .key("suggestion-detail")
+                            .font(kit.ty.text_xsmall)
+                            .color(theme.text_faint)
+                            .truncate()
+                            .w_full(),
+                    ),
+            );
+        option = if highlighted {
+            option.fill(theme.hover).current(Current::True)
+        } else {
+            option.hover(theme.hover)
+        };
+        list = list.child(option);
+    }
+    Some(list.anchored_fit(anchor, Side::Bottom, Align::Start, 4.0))
 }
 
 fn attachment_size(attachment: &DraftAttachment) -> u64 {
@@ -421,6 +972,79 @@ fn send_current_compose_validated(s: &mut AppState, schedule_at: Option<i64>) {
         return;
     }
     s.send_current_compose(schedule_at);
+}
+
+fn parse_schedule_edit_ms(text: &str) -> Option<i64> {
+    NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M")
+        .ok()
+        .map(|naive| Utc.from_utc_datetime(&naive).timestamp_millis())
+}
+
+fn toggle_schedule_open(s: &mut AppState) {
+    let opening = s
+        .compose
+        .as_ref()
+        .is_some_and(|compose| !compose.schedule_open);
+    if let Some(compose) = &mut s.compose {
+        compose.schedule_open = !compose.schedule_open;
+    }
+    if !opening {
+        return;
+    }
+    let default = Utc
+        .timestamp_millis_opt(s.now_ms() + 60 * 60 * 1_000)
+        .single()
+        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default();
+    if let Some(compose) = &mut s.compose {
+        compose.schedule_edit.replace_text(default);
+    }
+}
+
+fn schedule_send_now(s: &mut AppState) {
+    let Some(compose) = s.compose.clone() else {
+        return;
+    };
+    let Some(at) = parse_schedule_edit_ms(&compose.schedule_edit.text) else {
+        set_compose_status(s, "Enter the send time as YYYY-MM-DD HH:MM (UTC).");
+        return;
+    };
+    let now = s.now_ms();
+    if at < now + MIN_SCHEDULE_AHEAD_MS {
+        set_compose_status(
+            s,
+            "Scheduled send must be at least one minute in the future.",
+        );
+        return;
+    }
+    if at > now + SCHEDULE_HORIZON_MS {
+        set_compose_status(s, "Scheduled send must be within 366 days.");
+        return;
+    }
+    send_current_compose_validated(s, Some(at));
+}
+
+fn undo_delay_index(state: &AppState) -> usize {
+    match state
+        .compose_prefs
+        .undo_send_seconds
+        .unwrap_or(state.undo_send_delay_secs as u8)
+    {
+        0 => 0,
+        5 => 1,
+        10 => 2,
+        _ => 3,
+    }
+}
+
+fn set_compose_undo_delay(s: &mut AppState, index: usize) {
+    let seconds = [0_u8, 5, 10, 30][index.min(3)];
+    s.undo_send_delay_secs = u64::from(seconds);
+    s.compose_prefs.undo_send_seconds = Some(seconds);
+    s.pending_commands
+        .push(BackendCommand::SaveComposePreferences(
+            s.compose_prefs.clone(),
+        ));
 }
 
 fn signature_text(state: &AppState, account_id: &str) -> Option<String> {
@@ -778,6 +1402,160 @@ fn cancel_outbox_from_ui(s: &mut AppState, outbox_id: String) {
     }
 }
 
+fn pending_delete_message(state: &AppState, pending: &PendingDraftDelete) -> &'static str {
+    let send_unknown = match pending {
+        PendingDraftDelete::Composer { draft_id, .. } => draft_id
+            .as_ref()
+            .and_then(|id| state.drafts.iter().find(|draft| &draft.id == id))
+            .is_some_and(|draft| draft.send_unknown),
+        PendingDraftDelete::Draft(draft_id) => state
+            .drafts
+            .iter()
+            .find(|draft| &draft.id == draft_id)
+            .is_some_and(|draft| draft.send_unknown),
+    };
+    if send_unknown {
+        "Discard this saved draft? This message may already have been sent."
+    } else {
+        "Discard this draft from this device?"
+    }
+}
+
+fn draft_delete_actions(kit: &Kit) -> El {
+    row()
+        .key("compose-delete-confirmation-actions")
+        .gap(6.0)
+        .center_y()
+        .shrink()
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(cancel_draft_delete)
+                .build(kit)
+                .key("compose-delete-cancel"),
+        )
+        .child(
+            Button::new("Discard draft")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press(confirm_draft_delete)
+                .build(kit)
+                .key("compose-delete-confirm"),
+        )
+}
+
+fn draft_delete_panel(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    pending: &PendingDraftDelete,
+    anchor_key: &str,
+) -> El {
+    col()
+        .key("compose-delete-confirmation")
+        .role("alertdialog")
+        .label("Discard draft")
+        .w(300.0)
+        .padding(10.0)
+        .gap(8.0)
+        .fill(theme.raised)
+        .border(1.0, theme.line)
+        .radius(RADIUS_CONTROL)
+        .shadow(
+            10.0,
+            28.0,
+            Color::BLACK.alpha(if theme.is_dark { 0.4 } else { 0.18 }),
+        )
+        .anchored_fit(anchor_key, Side::Top, Align::End, 6.0)
+        .child(
+            text(pending_delete_message(state, pending))
+                .key("compose-delete-confirmation-copy")
+                .font(kit.ty.small_medium)
+                .color(theme.text)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            row()
+                .key("compose-delete-confirmation-actions-row")
+                .w_full()
+                .justify_end()
+                .child(draft_delete_actions(kit)),
+        )
+}
+
+fn composer_pending_visible(state: &AppState, pending: &PendingDraftDelete) -> bool {
+    matches!(pending, PendingDraftDelete::Composer { .. })
+        && pending_delete_still_valid(state, pending)
+        && !state
+            .compose
+            .as_ref()
+            .is_some_and(|compose| compose.minimized)
+}
+
+fn draft_delete_banner(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
+    let pending = compose_interaction(|interaction| interaction.draft_delete.clone())?;
+    if !composer_pending_visible(state, &pending) {
+        return None;
+    }
+    Some(
+        row()
+            .key("inline-delete-confirmation")
+            .role("alertdialog")
+            .label("Discard draft")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .center_y()
+            .gap(8.0)
+            .fill(theme.raised)
+            .border(1.0, theme.line)
+            .radius(RADIUS_CONTROL)
+            .child(
+                text(pending_delete_message(state, &pending))
+                    .key("inline-delete-confirmation-copy")
+                    .font(kit.ty.small_medium)
+                    .color(theme.text)
+                    .wrap()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(draft_delete_actions(kit)),
+    )
+}
+
+fn composer_delete_confirmation(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    anchor_key: &'static str,
+) -> Option<El> {
+    let pending = compose_interaction(|interaction| interaction.draft_delete.clone())?;
+    if !composer_pending_visible(state, &pending) {
+        return None;
+    }
+    Some(draft_delete_panel(state, theme, kit, &pending, anchor_key))
+}
+
+fn drafts_delete_confirmation(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
+    let pending = compose_interaction(|interaction| interaction.draft_delete.clone())?;
+    let PendingDraftDelete::Draft(draft_id) = &pending else {
+        return None;
+    };
+    if !pending_delete_still_valid(state, &pending) {
+        return None;
+    }
+    Some(draft_delete_panel(
+        state,
+        theme,
+        kit,
+        &pending,
+        &format!("draft-delete-{draft_id}"),
+    ))
+}
+
 fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> El {
     let save_status = if compose.save_status.trim().is_empty() {
         "Not saved"
@@ -838,7 +1616,7 @@ fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> E
             "Delete draft",
             "composer-delete-draft",
             kit,
-            discard_composer,
+            request_composer_draft_delete,
         ))
         .child(composer_icon_button(
             &icons::CLOSE,
@@ -849,16 +1627,80 @@ fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> E
         ))
 }
 
+fn schedule_row(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    key_prefix: &'static str,
+) -> Option<El> {
+    let compose = state.compose.as_ref()?;
+    if !compose.schedule_open {
+        return None;
+    }
+    Some(
+        row()
+            .key(format!("{key_prefix}-schedule-row"))
+            .w_full()
+            .min_h(36.0)
+            .px(10.0)
+            .py(4.0)
+            .center_y()
+            .gap(6.0)
+            .flex_wrap()
+            .child(
+                text("Send at (UTC)")
+                    .key(format!("{key_prefix}-schedule-label"))
+                    .font(kit.ty.text_xsmall)
+                    .color(theme.text_faint),
+            )
+            .child(
+                TextInput::new(&compose.schedule_edit)
+                    .width(Some(150.0))
+                    .label("Scheduled send time (UTC)")
+                    .placeholder("YYYY-MM-DD HH:MM")
+                    .on_edit(|s: &mut AppState| {
+                        &mut s.compose.as_mut().expect("composer is open").schedule_edit
+                    })
+                    .build(kit)
+                    .key(format!("{key_prefix}-schedule-edit")),
+            )
+            .child(
+                text("At least 1 minute ahead, within 366 days.")
+                    .key(format!("{key_prefix}-schedule-hint"))
+                    .font(kit.ty.text_xsmall)
+                    .color(theme.text_faint)
+                    .truncate(),
+            )
+            .child(text_button(
+                "Schedule send",
+                format!("{key_prefix}-schedule-send"),
+                kit,
+                ButtonVariant::Submit,
+                schedule_send_now,
+            ))
+            .child(text_button(
+                "Cancel",
+                format!("{key_prefix}-schedule-cancel"),
+                kit,
+                ButtonVariant::GhostMuted,
+                |s: &mut AppState| {
+                    if let Some(compose) = &mut s.compose {
+                        compose.schedule_open = false;
+                    }
+                },
+            )),
+    )
+}
+
 fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let now = state.now_ms();
     let tomorrow_8 = tomorrow_morning(now);
     let monday_8 = next_monday_morning(now);
     let plus_two_hours = now + 2 * 60 * 60 * 1_000;
-    let undo_hint = if state.undo_send_delay_secs > 0 {
-        format!("Undo window: {}s", state.undo_send_delay_secs)
-    } else {
-        "Undo send off".to_string()
-    };
+    let schedule_open = state
+        .compose
+        .as_ref()
+        .is_some_and(|compose| compose.schedule_open);
     let save_status = state
         .compose
         .as_ref()
@@ -866,77 +1708,101 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .filter(|status| !status.trim().is_empty())
         .unwrap_or_else(|| "Not saved".into());
 
-    row()
-        .key("composer-footer")
+    let mut footer = col()
+        .key("composer-footer-column")
         .w_full()
-        .min_h(FOOTER_HEIGHT)
-        .px(10.0)
-        .py(6.0)
-        .center_y()
-        .gap(6.0)
-        .flex_wrap()
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
         .child(
-            Button::new("Send")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::SEND)
-                .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
-                .build(kit)
-                .key("compose-send")
-                .radius(RADIUS_PRIMARY)
-                .fill(theme.accent),
-        )
-        .child(text_button(
-            "Tomorrow 8am",
-            "compose-send-tomorrow",
-            kit,
-            ButtonVariant::Outline,
-            move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_8)),
-        ))
-        .child(text_button(
-            "+2 hours",
-            "compose-send-plus-two",
-            kit,
-            ButtonVariant::Outline,
-            move |s: &mut AppState| send_current_compose_validated(s, Some(plus_two_hours)),
-        ))
-        .child(text_button(
-            "Monday 8am",
-            "compose-send-monday",
-            kit,
-            ButtonVariant::Outline,
-            move |s: &mut AppState| send_current_compose_validated(s, Some(monday_8)),
-        ))
-        .child(text_button(
-            "Save draft",
-            "compose-save-draft",
-            kit,
-            ButtonVariant::GhostMuted,
-            |s: &mut AppState| s.save_current_draft(),
-        ))
-        .child(row().grow(1.0).min_w(8.0))
-        .child(
-            text("Scheduled mail requires the app to be running and online.")
-                .key("compose-schedule-warning")
-                .font(kit.ty.text_xsmall)
-                .color(theme.text_faint)
-                .truncate(),
-        )
-        .child(
-            text(undo_hint)
-                .key("compose-undo-hint")
-                .font(kit.ty.text_xsmall)
-                .color(theme.text_faint)
-                .truncate(),
-        )
-        .child(
-            text(save_status)
-                .key("compose-footer-save-status")
-                .font(kit.ty.text_xsmall)
-                .color(theme.text_muted)
-                .truncate(),
-        )
+            row()
+                .key("composer-footer")
+                .w_full()
+                .min_h(FOOTER_HEIGHT)
+                .px(10.0)
+                .py(6.0)
+                .center_y()
+                .gap(6.0)
+                .flex_wrap()
+                .child(
+                    Button::new("Send")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::SEND)
+                        .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
+                        .build(kit)
+                        .key("compose-send")
+                        .radius(RADIUS_PRIMARY)
+                        .fill(theme.accent),
+                )
+                .child(text_button(
+                    "Tomorrow 8am",
+                    "compose-send-tomorrow",
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_8)),
+                ))
+                .child(text_button(
+                    "+2 hours",
+                    "compose-send-plus-two",
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(plus_two_hours)),
+                ))
+                .child(text_button(
+                    "Monday 8am",
+                    "compose-send-monday",
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(monday_8)),
+                ))
+                .child(text_button(
+                    "Send later",
+                    "compose-send-later",
+                    kit,
+                    if schedule_open {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                    toggle_schedule_open,
+                ))
+                .child(text_button(
+                    "Save draft",
+                    "compose-save-draft",
+                    kit,
+                    ButtonVariant::GhostMuted,
+                    |s: &mut AppState| s.save_current_draft(),
+                ))
+                .child(row().grow(1.0).min_w(8.0))
+                .child(
+                    text("Scheduled mail requires the app to be running and online.")
+                        .key("compose-schedule-warning")
+                        .font(kit.ty.text_xsmall)
+                        .color(theme.text_faint)
+                        .truncate(),
+                )
+                .child(
+                    SegmentedControl::new(
+                        &["Off", "5s", "10s", "30s"],
+                        Some(undo_delay_index(state)),
+                    )
+                    .label("Undo send delay")
+                    .fit()
+                    .on_pick(|s: &mut AppState, index, _| set_compose_undo_delay(s, index))
+                    .build(kit)
+                    .key("compose-undo-delay"),
+                )
+                .child(
+                    text(save_status)
+                        .key("compose-footer-save-status")
+                        .font(kit.ty.text_xsmall)
+                        .color(theme.text_muted)
+                        .truncate(),
+                ),
+        );
+    if let Some(row) = schedule_row(state, theme, kit, "compose") {
+        footer = footer.child(row);
+    }
+    footer
 }
 
 fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -1005,11 +1871,13 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         .child(labeled_row("From", account_button, theme, kit))
         .child(labeled_row(
             "To",
-            compose_text_input(
+            recipient_text_input(
                 &compose.to,
                 "To",
                 "Recipients",
                 "compose-to",
+                RecipientField::To,
+                active_option_key(state, compose, RecipientField::To),
                 kit,
                 |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").to,
             ),
@@ -1044,11 +1912,13 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         fields = fields
             .child(labeled_row(
                 "Cc",
-                compose_text_input(
+                recipient_text_input(
                     &compose.cc,
                     "Cc",
                     "Cc recipients",
                     "compose-cc",
+                    RecipientField::Cc,
+                    active_option_key(state, compose, RecipientField::Cc),
                     kit,
                     |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").cc,
                 ),
@@ -1057,11 +1927,13 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             ))
             .child(labeled_row(
                 "Bcc",
-                compose_text_input(
+                recipient_text_input(
                     &compose.bcc,
                     "Bcc",
                     "Bcc recipients",
                     "compose-bcc",
+                    RecipientField::Bcc,
+                    active_option_key(state, compose, RecipientField::Bcc),
                     kit,
                     |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").bcc,
                 ),
@@ -1259,7 +2131,17 @@ pub fn view_composer_overlay(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> 
     } else {
         layout.items_end().justify_end()
     };
-    Some(el_overlay_root("composer-overlay", compose.expanded, theme).child(layout.child(panel)))
+    let mut root =
+        el_overlay_root("composer-overlay", compose.expanded, theme).child(layout.child(panel));
+    if let Some(suggestions) = recipient_suggestion_panel(state, theme, kit) {
+        root = root.child(suggestions);
+    }
+    if let Some(confirmation) =
+        composer_delete_confirmation(state, theme, kit, "composer-delete-draft")
+    {
+        root = root.child(confirmation);
+    }
+    Some(root)
 }
 
 fn el_overlay_root(key: &'static str, dimmed: bool, theme: &Emc2Theme) -> El {
@@ -1284,114 +2166,127 @@ pub fn view_inline_reply(
     let now = state.now_ms();
     let tomorrow_8 = tomorrow_morning(now);
     let plus_two_hours = now + 2 * 60 * 60 * 1_000;
-    Some(
-        col()
-            .key(format!("inline-reply-{under_mail_id}"))
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .radius(RADIUS_CONTROL)
-            .fill(theme.raised)
-            .border(1.0, theme.control_border)
-            .child(
-                row()
-                    .key("inline-reply-head")
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        text(format!("To {}", compose.to.text))
-                            .key("inline-reply-to")
-                            .font(kit.ty.small_medium)
-                            .color(theme.text_secondary)
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                    )
-                    .child(text_button(
-                        "Pop out",
-                        "inline-reply-pop-out",
-                        kit,
-                        ButtonVariant::Outline,
-                        |s: &mut AppState| {
-                            if let Some(compose) = &mut s.compose {
-                                compose.inline_under_mail_id = None;
-                            }
-                        },
-                    )),
-            )
-            .child(compose_text_input(
-                &compose.subject,
-                "Subject",
-                "Subject",
-                "inline-reply-subject",
-                kit,
-                |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").subject,
-            ))
-            .child(
-                TextArea::new(&compose.body)
-                    .width(None)
-                    .rows(5)
-                    .label("Reply body")
-                    .placeholder("Write your reply")
-                    .on_edit(|s: &mut AppState| {
-                        &mut s.compose.as_mut().expect("composer is open").body
-                    })
-                    .on_change(|s: &mut AppState, _| mark_unsaved(s))
-                    .build(kit)
-                    .key("inline-reply-body"),
-            )
-            .child(
-                row()
-                    .key("inline-reply-actions")
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .flex_wrap()
-                    .child(
-                        Button::new("Send")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Regular)
-                            .icon(&icons::SEND)
-                            .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
-                            .build(kit)
-                            .key("inline-reply-send")
-                            .radius(RADIUS_PRIMARY)
-                            .fill(theme.accent),
-                    )
-                    .child(text_button(
-                        "Tomorrow 8am",
-                        "inline-send-tomorrow",
-                        kit,
-                        ButtonVariant::Outline,
-                        move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_8)),
-                    ))
-                    .child(text_button(
-                        "+2 hours",
-                        "inline-send-plus-two",
-                        kit,
-                        ButtonVariant::Outline,
-                        move |s: &mut AppState| {
-                            send_current_compose_validated(s, Some(plus_two_hours))
-                        },
-                    ))
-                    .child(text_button(
-                        "Save draft",
-                        "inline-save-draft",
-                        kit,
-                        ButtonVariant::GhostMuted,
-                        |s: &mut AppState| s.save_current_draft(),
-                    ))
-                    .child(row().grow(1.0).min_w(8.0))
-                    .child(text_button(
-                        "Discard",
-                        "inline-reply-discard",
-                        kit,
-                        ButtonVariant::GhostMuted,
-                        discard_composer,
-                    )),
-            ),
-    )
+    let schedule_open = compose.schedule_open;
+    let mut reply = col()
+        .key(format!("inline-reply-{under_mail_id}"))
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .border(1.0, theme.control_border)
+        .child(
+            row()
+                .key("inline-reply-head")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!("To {}", compose.to.text))
+                        .key("inline-reply-to")
+                        .font(kit.ty.small_medium)
+                        .color(theme.text_secondary)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(text_button(
+                    "Pop out",
+                    "inline-reply-pop-out",
+                    kit,
+                    ButtonVariant::Outline,
+                    |s: &mut AppState| {
+                        if let Some(compose) = &mut s.compose {
+                            compose.inline_under_mail_id = None;
+                        }
+                    },
+                )),
+        )
+        .child(compose_text_input(
+            &compose.subject,
+            "Subject",
+            "Subject",
+            "inline-reply-subject",
+            kit,
+            |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").subject,
+        ))
+        .child(
+            TextArea::new(&compose.body)
+                .width(None)
+                .rows(5)
+                .label("Reply body")
+                .placeholder("Write your reply")
+                .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").body)
+                .on_change(|s: &mut AppState, _| mark_unsaved(s))
+                .build(kit)
+                .key("inline-reply-body"),
+        )
+        .child(
+            row()
+                .key("inline-reply-actions")
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .flex_wrap()
+                .child(
+                    Button::new("Send")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::SEND)
+                        .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
+                        .build(kit)
+                        .key("inline-reply-send")
+                        .radius(RADIUS_PRIMARY)
+                        .fill(theme.accent),
+                )
+                .child(text_button(
+                    "Tomorrow 8am",
+                    "inline-send-tomorrow",
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_8)),
+                ))
+                .child(text_button(
+                    "+2 hours",
+                    "inline-send-plus-two",
+                    kit,
+                    ButtonVariant::Outline,
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(plus_two_hours)),
+                ))
+                .child(text_button(
+                    "Send later",
+                    "inline-send-later",
+                    kit,
+                    if schedule_open {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                    toggle_schedule_open,
+                ))
+                .child(text_button(
+                    "Save draft",
+                    "inline-save-draft",
+                    kit,
+                    ButtonVariant::GhostMuted,
+                    |s: &mut AppState| s.save_current_draft(),
+                ))
+                .child(row().grow(1.0).min_w(8.0))
+                .child(text_button(
+                    "Discard",
+                    "inline-reply-discard",
+                    kit,
+                    ButtonVariant::GhostMuted,
+                    request_composer_draft_delete,
+                )),
+        );
+    if let Some(row) = schedule_row(state, theme, kit, "inline") {
+        reply = reply.child(row);
+    }
+    if let Some(confirmation) = draft_delete_banner(state, theme, kit) {
+        reply = reply.child(confirmation);
+    }
+    Some(reply)
 }
 
 pub fn view_drafts_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -1475,7 +2370,7 @@ pub fn view_drafts_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         ));
     }
 
-    page.child(
+    let mut page = page.child(
         col()
             .key("draft-list")
             .w_full()
@@ -1490,7 +2385,11 @@ pub fn view_drafts_page(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     .into_iter()
                     .map(|draft| draft_row(draft, state, theme, kit)),
             ),
-    )
+    );
+    if let Some(confirmation) = drafts_delete_confirmation(state, theme, kit) {
+        page = page.child(confirmation);
+    }
+    page
 }
 
 fn draft_row(draft: &Draft, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -1605,7 +2504,7 @@ fn draft_row(draft: &Draft, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> E
             format!("draft-delete-{delete_id}"),
             kit,
             ButtonVariant::GhostMuted,
-            move |s: &mut AppState| delete_draft_guarded(s, delete_id.clone()),
+            move |s: &mut AppState| request_draft_delete(s, delete_id.clone()),
         ))
         .on_press(move |s: &mut AppState| resume_draft_guarded(s, resume_id.clone()))
 }
@@ -2246,5 +3145,286 @@ subject",
             content: base64_encode(b"hello"),
         };
         assert!(validate_attachments(&[unsafe_name]).is_err());
+    }
+
+    #[test]
+    fn recipient_segment_helpers_match_electron_semantics() {
+        assert_eq!(active_recipient_query("maya"), "maya");
+        assert_eq!(active_recipient_query("a@b.c, pri"), "pri");
+        assert_eq!(active_recipient_query("a@b.c;"), "");
+        assert_eq!(active_recipient_query("\"Doe, Jane\" <jane@x.y>, bo"), "bo");
+        assert_eq!(
+            replace_active_recipient("a@b.c, pri", "priya@x.y"),
+            "a@b.c, priya@x.y"
+        );
+        assert_eq!(replace_active_recipient("  ", "a@b.c"), "a@b.c");
+        let listed = listed_recipient_addresses("a@b.c, d@e.f, g@");
+        assert!(listed.contains("a@b.c"));
+        assert!(listed.contains("d@e.f"));
+        assert!(!listed.contains("g@"));
+    }
+
+    #[test]
+    fn recipient_suggestions_rank_dedupe_and_exclude_listed() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer");
+            compose.to.replace_text("maya");
+        }
+        let compose = state.compose.as_ref().expect("composer");
+        let suggestions = recipient_suggestions(&state, compose, RecipientField::To);
+        // maya.chen exists as both a saved contact and a recent recipient: deduped to one,
+        // and the saved entry wins the rank.
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].email, "maya.chen@example.org");
+        assert!(suggestions[0].saved);
+
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .to
+            .replace_text("maya.chen@example.org, r");
+        let compose = state.compose.as_ref().expect("composer");
+        let suggestions = recipient_suggestions(&state, compose, RecipientField::To);
+        assert!(
+            suggestions
+                .iter()
+                .all(|item| item.email != "maya.chen@example.org")
+        );
+        assert!(
+            suggestions
+                .iter()
+                .any(|item| item.email == "riley@example.com")
+        );
+    }
+
+    #[test]
+    fn recipient_completion_keys_cycle_pick_and_dismiss() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer");
+            compose.to.replace_text("maya");
+            compose.recipient_completion.field = Some(RecipientField::To);
+        }
+        let down = rune::KeyEvent::from(rune::Key::Down);
+        let up = rune::KeyEvent::from(rune::Key::Up);
+        let enter = rune::KeyEvent::from(rune::Key::Enter);
+        let escape = rune::KeyEvent::from(rune::Key::Escape);
+
+        assert!(recipient_field_key(&mut state, RecipientField::To, &down));
+        assert_eq!(
+            state
+                .compose
+                .as_ref()
+                .expect("composer")
+                .recipient_completion
+                .active,
+            Some(0)
+        );
+        assert!(recipient_field_key(&mut state, RecipientField::To, &up));
+        assert_eq!(
+            state
+                .compose
+                .as_ref()
+                .expect("composer")
+                .recipient_completion
+                .active,
+            Some(0)
+        );
+        assert!(recipient_field_key(&mut state, RecipientField::To, &enter));
+        assert_eq!(
+            state.compose.as_ref().expect("composer").to.text,
+            "maya.chen@example.org"
+        );
+
+        // A dismissed list stays closed for Enter until the text changes again.
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .to
+            .replace_text("riley");
+        recipient_field_changed(&mut state, RecipientField::To);
+        assert!(recipient_field_key(&mut state, RecipientField::To, &escape));
+        assert!(
+            state
+                .compose
+                .as_ref()
+                .expect("composer")
+                .recipient_completion
+                .dismissed
+        );
+        assert!(!recipient_field_key(&mut state, RecipientField::To, &enter));
+    }
+
+    #[test]
+    fn suggestion_panel_renders_only_for_focused_completing_field() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        let theme = Emc2Theme::resolve(&state.theme, false);
+        let kit = theme.to_kit();
+        assert!(recipient_suggestion_panel(&state, &theme, &kit).is_none());
+
+        {
+            let compose = state.compose.as_mut().expect("composer");
+            compose.to.replace_text("maya");
+            compose.to.focused = true;
+            compose.recipient_completion.field = Some(RecipientField::To);
+        }
+        assert!(recipient_suggestion_panel(&state, &theme, &kit).is_some());
+
+        {
+            let compose = state.compose.as_mut().expect("composer");
+            compose.recipient_completion.dismissed = true;
+        }
+        assert!(recipient_suggestion_panel(&state, &theme, &kit).is_none());
+    }
+
+    #[test]
+    fn schedule_edit_parses_utc_and_validates_window() {
+        assert_eq!(parse_schedule_edit_ms("not a date"), None);
+        let at = parse_schedule_edit_ms("2030-01-02 03:04").expect("valid UTC time");
+        assert_eq!(
+            Utc.timestamp_millis_opt(at).single().map(|t| t.to_string()),
+            Some("2030-01-02 03:04:00 UTC".to_string())
+        );
+
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer");
+            compose.to.replace_text("maya@example.org");
+            compose.subject.replace_text("Scheduled");
+            compose.body.replace_text("Body");
+            compose.schedule_edit.replace_text("2000-01-01 00:00");
+        }
+        let outbox_count = state.outbox.len();
+        schedule_send_now(&mut state);
+        assert_eq!(state.outbox.len(), outbox_count);
+        assert!(
+            state
+                .compose
+                .as_ref()
+                .expect("composer")
+                .save_status
+                .contains("at least one minute")
+        );
+
+        let future = Utc
+            .timestamp_millis_opt(state.now_ms() + 2 * 60 * 60 * 1_000)
+            .single()
+            .expect("time")
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .schedule_edit
+            .replace_text(future);
+        schedule_send_now(&mut state);
+        let entry = state.outbox.last().expect("outbox entry");
+        assert_eq!(entry.scheduled_for, Some(entry.due_at));
+        assert!(entry.scheduled_for.is_some());
+        assert!(state.compose.is_none());
+    }
+
+    #[test]
+    fn composer_delete_asks_confirmation_then_discards() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .to
+            .replace_text("maya@example.org");
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "composer-delete-draft");
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("compose-delete-confirmation"))
+        );
+
+        click(&mut rt, "compose-delete-cancel");
+        rt.frame(0.0);
+        rt.update(|state, _| assert!(state.compose.is_some()));
+
+        click(&mut rt, "composer-delete-draft");
+        rt.frame(0.0);
+        click(&mut rt, "compose-delete-confirm");
+        rt.frame(0.0);
+        rt.update(|state, _| assert!(state.compose.is_none()));
+    }
+
+    #[test]
+    fn drafts_page_delete_confirms_and_send_unknown_changes_copy() {
+        let mut state = AppState::demo();
+        let draft_id = state
+            .drafts
+            .iter()
+            .find(|draft| {
+                !state
+                    .outbox
+                    .iter()
+                    .any(|entry| entry.source_draft_id == draft.id)
+            })
+            .expect("fixture has an editable draft")
+            .id
+            .clone();
+        state
+            .drafts
+            .iter_mut()
+            .find(|draft| draft.id == draft_id)
+            .expect("draft")
+            .send_unknown = true;
+        let pending = PendingDraftDelete::Draft(draft_id.clone());
+        assert!(pending_delete_message(&state, &pending).contains("may already have been sent"));
+
+        let mut rt = Runtime::new(state, drafts_view, (1000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, &format!("draft-delete-{draft_id}"));
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("compose-delete-confirmation"))
+        );
+        click(&mut rt, "compose-delete-confirm");
+        rt.frame(0.0);
+        rt.update(|state, _| {
+            assert!(!state.drafts.iter().any(|draft| draft.id == draft_id));
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::DeleteDraft(id) if id == &draft_id
+            )));
+        });
+    }
+
+    #[test]
+    fn undo_delay_choice_updates_state_and_persists_preferences() {
+        let mut state = AppState::demo();
+        assert_eq!(undo_delay_index(&state), 2);
+        set_compose_undo_delay(&mut state, 0);
+        assert_eq!(state.undo_send_delay_secs, 0);
+        assert_eq!(state.compose_prefs.undo_send_seconds, Some(0));
+        assert_eq!(undo_delay_index(&state), 0);
+        set_compose_undo_delay(&mut state, 3);
+        assert_eq!(state.undo_send_delay_secs, 30);
+        assert_eq!(state.compose_prefs.undo_send_seconds, Some(30));
+        assert_eq!(undo_delay_index(&state), 3);
+        assert!(
+            state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(command, BackendCommand::SaveComposePreferences(_)))
+        );
     }
 }

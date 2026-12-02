@@ -630,6 +630,24 @@ pub enum ComposeMode {
     Forward,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RecipientField {
+    #[default]
+    To,
+    Cc,
+    Bcc,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecipientCompletion {
+    /// The recipient field whose last edit produced the open suggestion list.
+    pub field: Option<RecipientField>,
+    /// Highlighted suggestion index; `None` until arrow keys move it.
+    pub active: Option<usize>,
+    /// Escape hides the list until the field's text changes again.
+    pub dismissed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposeState {
     pub draft_id: Option<String>,
@@ -647,6 +665,10 @@ pub struct ComposeState {
     pub expanded: bool,
     pub inline_under_mail_id: Option<String>,
     pub save_status: String,
+    /// "Send later" mode: when open, `schedule_edit` holds a UTC `YYYY-MM-DD HH:MM` value.
+    pub schedule_open: bool,
+    pub schedule_edit: TextEdit,
+    pub recipient_completion: RecipientCompletion,
 }
 
 impl ComposeState {
@@ -667,6 +689,9 @@ impl ComposeState {
             expanded: false,
             inline_under_mail_id: None,
             save_status: String::new(),
+            schedule_open: false,
+            schedule_edit: TextEdit::new(""),
+            recipient_completion: RecipientCompletion::default(),
         }
     }
 
@@ -3221,6 +3246,7 @@ impl AppState {
                     || compose.bcc.focused
                     || compose.subject.focused
                     || compose.body.focused
+                    || compose.schedule_edit.focused
             })
     }
 
