@@ -17,10 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use backend::{BackendBridge, BackendEvent, ProfileConfig, StateSnapshot, default_profile_dir};
+use emc2_core::Provider;
 use rune::{AppSpec, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use state::{
-    AppState, AppToast, DialogKind, MailView, NavRoute, ReadingLayout, SettingsSection,
-    ShellPreferenceStore, ToastKind, WorkView,
+    AppState, AppToast, BackendCommand, DialogKind, MailView, NavRoute, ReadingLayout,
+    SettingsSection, ShellPreferenceStore, ToastKind, WorkView,
 };
 use theme::{AppearanceMode, Emc2Theme};
 
@@ -440,6 +441,20 @@ fn app_key(state: &mut AppState, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     handled
 }
 
+const GMAIL_BROWSER_OPEN_ERROR: &str = "Could not open the browser for Google sign-in.";
+
+fn gmail_oauth_browser_open_failed(state: &mut AppState, error: impl std::fmt::Display) {
+    state.status_note = Some(GMAIL_BROWSER_OPEN_ERROR.into());
+    push_backend_toast(
+        state,
+        ToastKind::Error,
+        format!("Could not open the system browser: {error}"),
+    );
+    state
+        .pending_commands
+        .push(BackendCommand::CancelGmailOAuth);
+}
+
 fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
     let mut shell_changed = state.poll_shell(time as f32);
     shell_changed |= state.persist_shell_preferences_if_changed();
@@ -464,14 +479,13 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
         match event {
             BackendEvent::GmailOAuthStarted { url } => {
                 changed = true;
-                if let Err(error) = tx.open_url(&url) {
-                    state.status_note =
-                        Some("Could not open the browser for Google sign-in.".into());
-                    push_backend_toast(
-                        state,
-                        ToastKind::Error,
-                        format!("Could not open the system browser: {error}"),
-                    );
+                let open = tx.open_url_then(&url, |state: &mut AppState, result, _| {
+                    if let Err(error) = result {
+                        gmail_oauth_browser_open_failed(state, error);
+                    }
+                });
+                if let Err(error) = open {
+                    gmail_oauth_browser_open_failed(state, error);
                 } else {
                     state.status_note = Some("Finish Google sign-in in the browser.".into());
                 }
@@ -506,6 +520,15 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                         state.dialog = None;
                     }
                     state.status_note = Some("Account connected. Syncing mail…".into());
+                }
+            }
+        }
+        BackendEvent::GmailOAuthCancelled => {
+            if state.connect_form.provider == Provider::Gmail {
+                state.connect_form.pending = false;
+                state.connect_form.error = None;
+                if state.status_note.as_deref() != Some(GMAIL_BROWSER_OPEN_ERROR) {
+                    state.status_note = Some("Google sign-in was cancelled.".into());
                 }
             }
         }
@@ -832,5 +855,42 @@ mod tests {
             Some("authentication failed")
         );
         assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn gmail_browser_open_failure_preserves_error_and_queues_cancellation() {
+        let mut state = AppState::empty();
+
+        gmail_oauth_browser_open_failed(&mut state, "synthetic browser failure");
+
+        assert_eq!(
+            state.status_note.as_deref(),
+            Some("Could not open the browser for Google sign-in.")
+        );
+        assert!(
+            state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(command, BackendCommand::CancelGmailOAuth))
+        );
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("synthetic browser failure"))
+        );
+    }
+
+    #[test]
+    fn gmail_cancellation_resets_pending_without_replacing_browser_error() {
+        let mut state = AppState::empty();
+        state.connect_form.pending = true;
+        state.status_note = Some(GMAIL_BROWSER_OPEN_ERROR.into());
+
+        apply_backend_event(&mut state, BackendEvent::GmailOAuthCancelled);
+
+        assert!(!state.connect_form.pending);
+        assert_eq!(state.connect_form.error, None);
+        assert_eq!(state.status_note.as_deref(), Some(GMAIL_BROWSER_OPEN_ERROR));
     }
 }

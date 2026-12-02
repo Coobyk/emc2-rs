@@ -897,6 +897,7 @@ pub enum BackendCommand {
         smtp_port: Option<u16>,
         oauth: Option<OAuthClientInput>,
     },
+    CancelGmailOAuth,
     RemoveAccount(String),
     SyncAccount(String),
     RenameAccount {

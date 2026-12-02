@@ -1773,7 +1773,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     if form.pending {
         body = body.child(
             text(if form.provider == Provider::Gmail {
-                "Finish Google sign-in in the browser. You can close this dialog while the connection continues."
+                "Finish Google sign-in in the browser. Close this dialog to let it continue, or stop the sign-in."
             } else {
                 "Checking the account. You can close this dialog while the check continues."
             })
@@ -1796,6 +1796,27 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         );
     }
 
+    let cancel_button = if form.pending && form.provider == Provider::Gmail {
+        text_button(
+            "Stop sign-in",
+            "connect-cancel",
+            kit,
+            ButtonVariant::GhostMuted,
+            |s: &mut AppState| {
+                s.pending_commands.push(BackendCommand::CancelGmailOAuth);
+                s.connect_form.error = None;
+                s.status_note = Some("Cancelling Google sign-in…".into());
+            },
+        )
+    } else {
+        text_button(
+            "Cancel",
+            "connect-cancel",
+            kit,
+            ButtonVariant::GhostMuted,
+            close_dialog,
+        )
+    };
     body = body.child(
         row()
             .key("connect-actions")
@@ -1813,13 +1834,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow_mut() = false);
                 },
             ))
-            .child(text_button(
-                "Cancel",
-                "connect-cancel",
-                kit,
-                ButtonVariant::GhostMuted,
-                close_dialog,
-            ))
+            .child(cancel_button)
             .child(text_button(
                 if form.pending {
                     "Connecting…"
@@ -2921,6 +2936,34 @@ mod tests {
                 })
                 .count();
             assert_eq!(connect_commands, 1);
+        });
+    }
+
+    #[test]
+    fn pending_gmail_connect_cancel_queues_oauth_cancellation() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::ConnectAccount);
+        let mut rt = runtime(state);
+        click(&mut rt, "connect-choice-gmail-oauth");
+        rt.update(|state, _| {
+            state.connect_form.pending = true;
+        });
+        rt.frame(0.0);
+
+        click(&mut rt, "connect-cancel");
+
+        rt.update(|state, _| {
+            assert!(
+                state
+                    .pending_commands
+                    .iter()
+                    .any(|command| matches!(command, BackendCommand::CancelGmailOAuth))
+            );
+            assert_eq!(
+                state.status_note.as_deref(),
+                Some("Cancelling Google sign-in…")
+            );
+            assert_eq!(state.dialog, Some(DialogKind::ConnectAccount));
         });
     }
 
