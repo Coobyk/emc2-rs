@@ -1,0 +1,943 @@
+mod about;
+mod accounts;
+mod agents;
+mod appearance;
+mod backup;
+mod compose;
+mod interaction;
+mod mcp;
+mod privacy;
+mod sorting;
+
+use std::cell::RefCell;
+
+use rune::{Color, El, ScrollSpec, TextStyle, col, el, row, text};
+use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
+
+use self::about::about_section;
+use self::accounts::accounts_section;
+use self::agents::agents_section;
+use self::appearance::appearance_section;
+use self::backup::backup_section;
+use self::compose::compose_section;
+use self::interaction::interaction_section;
+use self::mcp::mcp_section;
+use self::privacy::privacy_section;
+use self::sorting::sorting_section;
+use crate::icons;
+use crate::state::{AppState, InteractionAction, NavRoute, SettingsSection};
+use crate::theme::{Emc2Theme, RADIUS_CONTROL};
+
+#[derive(Clone, Debug, Default)]
+struct ShortcutCapture {
+    action: Option<InteractionAction>,
+    sequence: bool,
+    prefix: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct SettingsUiState {
+    capture: ShortcutCapture,
+    disconnect_confirm: Option<String>,
+    renaming_account: Option<String>,
+    rename_revealed: bool,
+    selected_template: Option<String>,
+    selected_signature_account: Option<String>,
+    compose_feedback: Option<String>,
+    compose_private_revealed: bool,
+    privacy_feedback: Option<String>,
+}
+
+thread_local! {
+    static SETTINGS_UI: RefCell<SettingsUiState> = RefCell::new(SettingsUiState::default());
+}
+
+fn settings_ui<R>(f: impl FnOnce(&SettingsUiState) -> R) -> R {
+    SETTINGS_UI.with(|ui| f(&ui.borrow()))
+}
+
+fn settings_ui_mut<R>(f: impl FnOnce(&mut SettingsUiState) -> R) -> R {
+    SETTINGS_UI.with(|ui| f(&mut ui.borrow_mut()))
+}
+
+pub fn view_settings(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    section: SettingsSection,
+) -> El {
+    row()
+        .key("settings")
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+        .child(section_rail(state, theme, kit, section))
+        .child(settings_content(state, theme, kit, section))
+}
+
+fn title_text(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    text(value)
+        .font(TextStyle::new(20.0, 600.0).lh(25.0))
+        .color(theme.text)
+}
+
+fn section_description(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    text(value)
+        .font(TextStyle::new(12.5, 400.0).lh(17.0))
+        .color(theme.text_secondary)
+        .wrap()
+}
+
+fn group_heading(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    text(value)
+        .font(TextStyle::new(12.0, 600.0).lh(15.0))
+        .color(theme.text_secondary)
+}
+
+fn label_text(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    text(value)
+        .font(TextStyle::new(13.0, 550.0).lh(17.0))
+        .color(theme.text)
+        .wrap()
+}
+
+fn description_text(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    text(value)
+        .font(TextStyle::new(11.5, 400.0).lh(15.0))
+        .color(theme.text_secondary)
+        .wrap()
+}
+
+fn warning_text(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    text(value)
+        .font(TextStyle::new(11.5, 550.0).lh(15.0))
+        .color(theme.warning)
+        .wrap()
+}
+
+fn error_text(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    text(value)
+        .font(TextStyle::new(11.5, 550.0).lh(15.0))
+        .color(theme.danger)
+        .wrap()
+}
+
+fn provider_badge(value: impl Into<String>, theme: &Emc2Theme) -> El {
+    let value = value.into();
+    el().key(format!("provider-badge-{value}"))
+        .h(20.0)
+        .px(7.0)
+        .center()
+        .radius(10.0)
+        .fill(theme.accent_soft)
+        .label(value.clone())
+        .child(
+            text(value)
+                .font(TextStyle::new(10.5, 650.0).lh(12.0))
+                .color(theme.accent_ink)
+                .a11y_hidden(),
+        )
+}
+
+fn card(
+    key: &'static str,
+    theme: &Emc2Theme,
+    heading: &str,
+    description: &str,
+    rows: Vec<El>,
+) -> El {
+    let mut content = col()
+        .key(key)
+        .w_full()
+        .max_w(780.0)
+        .padding(14.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(theme.surface)
+        .border(1.0, theme.line)
+        .child(group_heading(heading, theme).key("card-heading"));
+    if !description.is_empty() {
+        content = content.child(description_text(description, theme).key("card-description"));
+    }
+    for (index, row_el) in rows.into_iter().enumerate() {
+        if index > 0 {
+            content = content.child(
+                el().key(format!("separator-{index}"))
+                    .h(1.0)
+                    .w_full()
+                    .fill(theme.line_subtle)
+                    .a11y_hidden(),
+            );
+        }
+        content = content.child(row_el);
+    }
+    content
+}
+
+fn setting_row(
+    key: impl Into<String>,
+    theme: &Emc2Theme,
+    label: &str,
+    description: &str,
+    control: El,
+) -> El {
+    row()
+        .key(key.into())
+        .w_full()
+        .min_h(44.0)
+        .center_y()
+        .gap(16.0)
+        .child(
+            col()
+                .key("setting-copy")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label_text(label, theme))
+                .child(description_text(description, theme)),
+        )
+        .child(control)
+}
+
+fn plain_row(
+    key: impl Into<String>,
+    theme: &Emc2Theme,
+    label: &str,
+    value: impl Into<String>,
+) -> El {
+    row()
+        .key(key.into())
+        .w_full()
+        .min_h(34.0)
+        .center_y()
+        .justify_between()
+        .gap(16.0)
+        .child(label_text(label, theme))
+        .child(
+            text(value)
+                .font(TextStyle::new(12.0, 450.0).lh(15.0).mono())
+                .color(theme.text_secondary)
+                .wrap(),
+        )
+}
+
+fn switch_control(
+    kit: &Kit,
+    key: impl Into<String>,
+    label: &'static str,
+    checked: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    Switch::new(checked)
+        .label(label)
+        .hide_label()
+        .on_toggle(action)
+        .build(kit)
+        .key(key)
+}
+
+fn segmented(
+    kit: &Kit,
+    key: &'static str,
+    label: &'static str,
+    items: &'static [&'static str],
+    selected: usize,
+    action: impl Fn(&mut AppState, usize) + Clone + 'static,
+) -> El {
+    SegmentedControl::new(items, Some(selected))
+        .label(label)
+        .fit()
+        .on_pick(move |s: &mut AppState, index, _| action(s, index))
+        .build(kit)
+        .key(key)
+}
+
+fn integration_note(key: &'static str, theme: &Emc2Theme, text_value: &str) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .padding(10.0)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(theme.warning_soft)
+        .border(1.0, theme.warning)
+        .child(warning_text("Integration boundary", theme))
+        .child(description_text(text_value, theme))
+}
+
+fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
+    match section {
+        SettingsSection::Appearance => (
+            "Appearance",
+            "Theme, materials, reading layout and text presentation.",
+        ),
+        SettingsSection::Accounts => (
+            "Accounts",
+            "Connected mail accounts, synchronization health and irreversible removal.",
+        ),
+        SettingsSection::Sorting => ("Sorting", "Teach rules and local/AI sorting behavior."),
+        SettingsSection::Compose => (
+            "Compose",
+            "Undo send, signatures and reusable plain-text templates.",
+        ),
+        SettingsSection::Privacy => (
+            "Privacy",
+            "Privacy mode, remote images and exact name redaction rules.",
+        ),
+        SettingsSection::Interaction => (
+            "Interaction",
+            "Pointer behavior, gestures and every mail keyboard shortcut.",
+        ),
+        SettingsSection::AiAgents => (
+            "AI and agents",
+            "Local agent review, provider access and automation boundaries.",
+        ),
+        SettingsSection::Mcp => (
+            "MCP",
+            "Local loopback MCP access and its explicit permissions.",
+        ),
+        SettingsSection::Backup => (
+            "Backup",
+            "User-passphrase encrypted export, preview and restore.",
+        ),
+        SettingsSection::About => (
+            "About",
+            "Version, update, storage and local behavior facts.",
+        ),
+    }
+}
+
+#[cfg(test)]
+fn all_sections() -> [SettingsSection; 10] {
+    [
+        SettingsSection::Appearance,
+        SettingsSection::Accounts,
+        SettingsSection::Sorting,
+        SettingsSection::Compose,
+        SettingsSection::Privacy,
+        SettingsSection::Interaction,
+        SettingsSection::AiAgents,
+        SettingsSection::Mcp,
+        SettingsSection::Backup,
+        SettingsSection::About,
+    ]
+}
+fn rail_section_button(
+    theme: &Emc2Theme,
+    section: SettingsSection,
+    selected: SettingsSection,
+) -> El {
+    let (label, _) = section_meta(section);
+    let active = section == selected;
+    row()
+        .key(format!("settings-section-{label}"))
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .radius(RADIUS_CONTROL)
+        .fill(if active {
+            theme.selected_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(theme.hover)
+        .press(theme.selected)
+        .focusable(true)
+        .role("button")
+        .label(format!("Open {label} settings"))
+        .on_press(move |s: &mut AppState| s.route = NavRoute::Settings(section))
+        .child(
+            text(label)
+                .font(TextStyle::new(12.5, if active { 600.0 } else { 450.0 }).lh(16.0))
+                .color(if active {
+                    theme.text
+                } else {
+                    theme.text_secondary
+                }),
+        )
+}
+
+fn rail_group(
+    theme: &Emc2Theme,
+    title: &'static str,
+    sections: &[SettingsSection],
+    selected: SettingsSection,
+    query: &str,
+) -> Option<El> {
+    let visible: Vec<SettingsSection> = sections
+        .iter()
+        .copied()
+        .filter(|section| {
+            query.is_empty() || section_meta(*section).0.to_lowercase().contains(query)
+        })
+        .collect();
+    if visible.is_empty() {
+        return None;
+    }
+    let mut group = col()
+        .key(format!("settings-group-{}", title.replace(' ', "-")))
+        .w_full()
+        .gap(3.0)
+        .child(
+            text(title)
+                .font(TextStyle::new(12.0, 600.0).lh(15.0))
+                .color(theme.text_faint)
+                .px(10.0),
+        );
+    for section in visible {
+        group = group.child(rail_section_button(theme, section, selected));
+    }
+    Some(group)
+}
+
+fn section_rail(state: &AppState, theme: &Emc2Theme, kit: &Kit, selected: SettingsSection) -> El {
+    let query = state.settings_filter_edit.text.trim().to_lowercase();
+    let mut groups = col().key("settings-section-groups").w_full().gap(14.0);
+    let mut visible = 0;
+    for group in [
+        rail_group(
+            theme,
+            "Connections",
+            &[SettingsSection::Accounts],
+            selected,
+            &query,
+        ),
+        rail_group(
+            theme,
+            "Mail",
+            &[SettingsSection::Sorting, SettingsSection::Compose],
+            selected,
+            &query,
+        ),
+        rail_group(
+            theme,
+            "Assistants",
+            &[SettingsSection::AiAgents, SettingsSection::Mcp],
+            selected,
+            &query,
+        ),
+        rail_group(
+            theme,
+            "Preferences",
+            &[
+                SettingsSection::Interaction,
+                SettingsSection::Privacy,
+                SettingsSection::Appearance,
+            ],
+            selected,
+            &query,
+        ),
+        rail_group(
+            theme,
+            "System",
+            &[SettingsSection::Backup, SettingsSection::About],
+            selected,
+            &query,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visible += 1;
+        groups = groups.child(group);
+    }
+    if visible == 0 {
+        groups = groups.child(
+            col()
+                .key("settings-filter-empty")
+                .w_full()
+                .padding(12.0)
+                .gap(3.0)
+                .child(label_text("No matching settings", theme))
+                .child(description_text("Try a different filter.", theme)),
+        );
+    }
+    col()
+        .key("settings-section-rail")
+        .w(216.0)
+        .h_full()
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme.line)
+        .child(
+            col()
+                .key("settings-section-rail-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .padding(12.0)
+                .gap(14.0)
+                .child(
+                    TextInput::new(&state.settings_filter_edit)
+                        .placeholder("Filter settings…")
+                        .label("Filter settings")
+                        .leading_icon(&icons::SEARCH)
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.settings_filter_edit)
+                        .build(kit)
+                        .key("settings-filter-input")
+                        .w_full(),
+                )
+                .child(groups),
+        )
+}
+
+fn settings_content(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    section: SettingsSection,
+) -> El {
+    let (title, description) = section_meta(section);
+    let body = match section {
+        SettingsSection::Appearance => appearance_section(state, theme, kit),
+        SettingsSection::Accounts => accounts_section(state, theme, kit),
+        SettingsSection::Sorting => sorting_section(state, theme, kit),
+        SettingsSection::Compose => compose_section(state, theme, kit),
+        SettingsSection::Privacy => privacy_section(state, theme, kit),
+        SettingsSection::Interaction => interaction_section(state, theme, kit),
+        SettingsSection::AiAgents => agents_section(state, theme, kit),
+        SettingsSection::Mcp => mcp_section(state, theme, kit),
+        SettingsSection::Backup => backup_section(state, theme, kit),
+        SettingsSection::About => about_section(state, theme),
+    };
+    col()
+        .key("settings-content-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(
+            col()
+                .key("settings-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .px(24.0)
+                .py(20.0)
+                .gap(16.0)
+                .items_center()
+                .child(
+                    col()
+                        .key(format!("settings-heading-{}", title.replace(' ', "-")))
+                        .w_full()
+                        .max_w(780.0)
+                        .gap(4.0)
+                        .child(title_text(title, theme))
+                        .child(section_description(description, theme)),
+                )
+                .child(body),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backup::{BACKUP_PASSPHRASE_MAX, validate_backup_passphrase};
+    use super::compose::{
+        SIGNATURE_MAX, TEMPLATE_BODY_MAX, set_undo_send_choice, validate_signature,
+        validate_template,
+    };
+    use super::privacy::{add_privacy_word, normalize_privacy_word};
+    use super::*;
+    use crate::state::BackendCommand;
+    use crate::theme::ThemeConfig;
+    use emc2_core::{PRIVACY_WORD_LENGTH_MAX, PRIVACY_WORDS_HIDDEN_MAX};
+    use rune::{Cx, Key, KeyEvent};
+
+    fn settings_test_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
+        let theme = Emc2Theme::resolve(&ThemeConfig::default(), true);
+        let kit = theme.to_kit();
+        let section = match state.route {
+            NavRoute::Settings(section) => section,
+            _ => SettingsSection::Appearance,
+        };
+        view_settings(state, &theme, &kit, section)
+    }
+
+    fn runtime_for(section: SettingsSection) -> rune::Runtime<AppState> {
+        settings_ui_mut(|ui| *ui = SettingsUiState::default());
+        let mut state = AppState::demo();
+        state.route = NavRoute::Settings(section);
+        rune::Runtime::new(
+            state,
+            settings_test_view,
+            (1120.0, 760.0),
+            rune::Env::new(true, 1.0),
+        )
+    }
+
+    fn assert_key(rt: &mut rune::Runtime<AppState>, key: &str) {
+        assert!(rt.find(key).is_some(), "missing landmark {key}");
+    }
+
+    fn click_key(rt: &mut rune::Runtime<AppState>, key: &str) {
+        let element = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing clickable element {key}"));
+        let x = element.rect[0] + element.rect[2] * 0.5;
+        let y = element.rect[1] + element.rect[3] * 0.5;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn settings_rail_renders_original_groups_and_filter() {
+        let mut rt = runtime_for(SettingsSection::Appearance);
+        rt.frame(0.0);
+        for key in [
+            "settings-section-rail",
+            "settings-filter-input",
+            "settings-group-Connections",
+            "settings-group-Mail",
+            "settings-group-Assistants",
+            "settings-group-Preferences",
+            "settings-group-System",
+            "settings-section-Appearance",
+            "settings-section-AI and agents",
+            "settings-section-MCP",
+            "settings-section-About",
+        ] {
+            assert_key(&mut rt, key);
+        }
+    }
+
+    #[test]
+    fn settings_filter_visibly_narrows_sections() {
+        let mut rt = runtime_for(SettingsSection::Appearance);
+        rt.update(|state, _| state.settings_filter_edit.replace_text("mcp"));
+        rt.frame(0.0);
+        assert_key(&mut rt, "settings-section-MCP");
+        assert!(rt.find("settings-section-Appearance").is_none());
+        rt.update(|state, _| state.settings_filter_edit.replace_text("zzzz-no-match"));
+        rt.frame(0.0);
+        assert_key(&mut rt, "settings-filter-empty");
+    }
+
+    #[test]
+    fn appearance_section_renders_exact_theme_reading_material_and_text_controls() {
+        let mut rt = runtime_for(SettingsSection::Appearance);
+        rt.frame(0.0);
+        for key in [
+            "settings-appearance",
+            "appearance-mode",
+            "appearance-preset",
+            "accent-swatch-Energy",
+            "accent-swatch-Blue",
+            "accent-swatch-Graphite",
+            "reading-layout-control",
+            "density-control",
+            "frame-inset-control",
+            "backdrop-control",
+            "window-opacity",
+            "font-scale",
+            "reduced-motion-switch",
+            "reader-toolbar-mode",
+            "appearance-custom-theme-gap",
+        ] {
+            assert_key(&mut rt, key);
+        }
+    }
+
+    #[test]
+    fn privacy_word_validation_matches_server_contract() {
+        assert_eq!(
+            normalize_privacy_word("  Ada   Example  ").unwrap(),
+            "Ada Example"
+        );
+        assert_eq!(normalize_privacy_word("José").unwrap(), "José");
+        assert!(normalize_privacy_word("   ").is_err());
+        assert!(normalize_privacy_word("12345").is_err());
+        assert!(normalize_privacy_word("one two three four five six seven").is_err());
+        assert!(normalize_privacy_word(&"a".repeat(PRIVACY_WORD_LENGTH_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn privacy_add_validation_dedupes_conflicts_caps_and_preserves_invalid_input() {
+        settings_ui_mut(|ui| *ui = SettingsUiState::default());
+        let mut state = AppState::demo();
+        state.privacy_words.hidden.clear();
+        state.privacy_words.visible.clear();
+        state.privacy_hidden_edit.replace_text("Ada Example");
+        add_privacy_word(&mut state, true);
+        assert_eq!(state.privacy_words.hidden, vec!["Ada Example"]);
+        assert_eq!(state.privacy_hidden_edit.text, "");
+
+        state.privacy_visible_edit.replace_text("ADA EXAMPLE");
+        add_privacy_word(&mut state, false);
+        assert!(state.privacy_words.visible.is_empty());
+        assert_eq!(state.privacy_visible_edit.text, "ADA EXAMPLE");
+        assert!(settings_ui(|ui| ui.privacy_feedback.clone()).is_some());
+
+        for index in 1..PRIVACY_WORDS_HIDDEN_MAX {
+            state.privacy_words.hidden.push(format!("Person {index}"));
+        }
+        state.privacy_hidden_edit.replace_text("Overflow Person");
+        add_privacy_word(&mut state, true);
+        assert_eq!(state.privacy_words.hidden.len(), PRIVACY_WORDS_HIDDEN_MAX);
+        assert!(
+            !state
+                .privacy_words
+                .hidden
+                .iter()
+                .any(|item| item == "Overflow Person")
+        );
+    }
+
+    #[test]
+    fn backup_passphrase_validation_enforces_length_and_confirmation() {
+        assert!(validate_backup_passphrase("short", None).is_err());
+        assert!(validate_backup_passphrase("a-valid-passphrase", Some("different")).is_err());
+        assert!(
+            validate_backup_passphrase("a-valid-passphrase", Some("a-valid-passphrase")).is_ok()
+        );
+        assert!(validate_backup_passphrase(&"a".repeat(BACKUP_PASSPHRASE_MAX + 1), None).is_err());
+    }
+
+    #[test]
+    fn undo_send_off_is_literal_zero_not_server_default() {
+        let mut state = AppState::demo();
+        set_undo_send_choice(&mut state, 0);
+        assert_eq!(state.compose_prefs.undo_send_seconds, Some(0));
+        assert_eq!(state.undo_send_delay_secs, 0);
+        set_undo_send_choice(&mut state, 3);
+        assert_eq!(state.compose_prefs.undo_send_seconds, Some(30));
+    }
+
+    #[test]
+    fn template_and_signature_validation_enforce_original_caps() {
+        assert!(validate_template("id", "Name", "Subject", "Body").is_ok());
+        assert!(validate_template("", "Name", "Subject", "Body").is_err());
+        assert!(validate_template("id", "", "Subject", "Body").is_err());
+        assert!(validate_template("id", "Name", "bad\nsubject", "Body").is_err());
+        assert!(
+            validate_template("id", "Name", "Subject", &"x".repeat(TEMPLATE_BODY_MAX + 1)).is_err()
+        );
+        assert!(validate_signature(&"x".repeat(SIGNATURE_MAX + 1)).is_err());
+        assert!(validate_signature("plain signature").is_ok());
+    }
+
+    #[test]
+    fn accounts_sorting_compose_privacy_sections_render_contract_landmarks() {
+        for (section, keys) in [
+            (
+                SettingsSection::Accounts,
+                vec![
+                    "settings-accounts",
+                    "accounts-card",
+                    "connect-account-button",
+                    "accounts-backend-gap",
+                ],
+            ),
+            (
+                SettingsSection::Sorting,
+                vec![
+                    "settings-sorting",
+                    "sorting-rules-card",
+                    "sorting-delete-gap",
+                ],
+            ),
+            (
+                SettingsSection::Compose,
+                vec![
+                    "settings-compose",
+                    "undo-send-delay",
+                    "signature-editor-input",
+                    "apply-signature-button",
+                    "template-name-input",
+                    "template-body-input",
+                    "add-template-button",
+                    "compose-persistence-gap",
+                    "template-subject-gap",
+                ],
+            ),
+            (
+                SettingsSection::Privacy,
+                vec![
+                    "settings-privacy",
+                    "privacy-mode-switch",
+                    "remote-images-switch",
+                    "privacy-hidden-input",
+                    "add-privacy-hidden-button",
+                    "privacy-visible-input",
+                    "add-privacy-visible-button",
+                    "privacy-learned-card",
+                    "privacy-persistence-gap",
+                ],
+            ),
+        ] {
+            let mut rt = runtime_for(section);
+            rt.frame(0.0);
+            for key in keys {
+                assert_key(&mut rt, key);
+            }
+        }
+    }
+
+    #[test]
+    fn interaction_section_renders_toggles_reset_and_all_shortcut_groups() {
+        let mut rt = runtime_for(SettingsSection::Interaction);
+        rt.frame(0.0);
+        for key in [
+            "settings-interaction",
+            "keyboard-shortcuts-switch",
+            "open-message-behavior",
+            "mouse-history-switch",
+            "touch-navigation-switch",
+            "mail-gestures-switch",
+            "reset-interaction-defaults-button",
+            "shortcut-group-navigation",
+            "shortcut-group-mail-actions",
+            "shortcut-group-app",
+            "shortcut-row-Next",
+            "shortcut-row-GoInbox",
+            "shortcut-row-Help",
+        ] {
+            assert_key(&mut rt, key);
+        }
+    }
+
+    #[test]
+    fn shortcut_capture_commits_valid_binding_and_rejects_conflict() {
+        let mut rt = runtime_for(SettingsSection::Interaction);
+        rt.frame(0.0);
+        click_key(&mut rt, "shortcut-capture-Next");
+        rt.key(KeyEvent::from(Key::Text("z".into())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.interaction.binding(InteractionAction::Next).key,
+            "z"
+        );
+
+        click_key(&mut rt, "shortcut-capture-Previous");
+        rt.key(KeyEvent::from(Key::Text("z".into())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .interaction
+                .binding(InteractionAction::Previous)
+                .key,
+            "k"
+        );
+        assert!(settings_ui(|ui| ui.capture.error.clone()).is_some());
+    }
+
+    #[test]
+    fn shortcut_sequence_capture_commits_two_letter_sequence() {
+        let mut rt = runtime_for(SettingsSection::Interaction);
+        rt.frame(0.0);
+        click_key(&mut rt, "shortcut-sequence-Next");
+        rt.key(KeyEvent::from(Key::Text("z".into())));
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::Text("q".into())));
+        rt.frame(0.0);
+        let binding = rt.state.interaction.binding(InteractionAction::Next);
+        assert_eq!(binding.prefix.as_deref(), Some("z"));
+        assert_eq!(binding.key, "q");
+    }
+
+    #[test]
+    fn disconnect_requires_explicit_confirmation_and_does_not_remove_optimistically() {
+        let mut rt = runtime_for(SettingsSection::Accounts);
+        rt.frame(0.0);
+        assert!(!rt.state.accounts.is_empty(), "demo accounts required");
+        let id = rt.state.accounts[0].id.clone();
+        click_key(&mut rt, &format!("disconnect-account-{id}"));
+        assert_key(&mut rt, &format!("confirm-disconnect-account-{id}"));
+        assert!(rt.state.accounts.iter().any(|account| account.id == id));
+        click_key(&mut rt, &format!("confirm-remove-account-{id}"));
+        assert!(rt.state.accounts.iter().any(|account| account.id == id));
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::RemoveAccount(command_id) if command_id == &id
+        )));
+    }
+
+    #[test]
+    fn mcp_backup_about_and_agents_render_honest_backend_boundaries() {
+        for (section, keys) in [
+            (
+                SettingsSection::AiAgents,
+                vec![
+                    "settings-ai-agents",
+                    "open-agent-review-button",
+                    "ai-management-gap",
+                ],
+            ),
+            (
+                SettingsSection::Mcp,
+                vec![
+                    "settings-mcp",
+                    "mcp-enabled-switch",
+                    "mcp-allow-sending-switch",
+                    "mcp-endpoint-row",
+                    "mcp-token-row",
+                    "regenerate-mcp-token-button",
+                    "mcp-security-note",
+                    "mcp-backend-gap",
+                ],
+            ),
+            (
+                SettingsSection::Backup,
+                vec![
+                    "settings-backup",
+                    "export-backup-button",
+                    "import-backup-button",
+                    "backup-critical-gap",
+                    "backup-excluded-secrets-row",
+                ],
+            ),
+            (
+                SettingsSection::About,
+                vec![
+                    "settings-about",
+                    "about-version-row",
+                    "about-updates-row",
+                    "about-storage-row",
+                    "about-disconnect-row",
+                    "missing-sections-gap",
+                ],
+            ),
+        ] {
+            let mut rt = runtime_for(section);
+            rt.frame(0.0);
+            for key in keys {
+                assert_key(&mut rt, key);
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_defaults_off_and_token_is_not_rendered_as_text() {
+        let mut rt = runtime_for(SettingsSection::Mcp);
+        rt.frame(0.0);
+        assert!(!rt.state.mcp.enabled);
+        assert!(!rt.state.mcp.allow_sending);
+        assert!(rt.state.mcp.token.is_none());
+    }
+
+    #[test]
+    fn all_ten_settings_sections_render_without_panic() {
+        for (section, key) in all_sections().into_iter().map(|section| {
+            let key = match section {
+                SettingsSection::Appearance => "settings-appearance",
+                SettingsSection::Accounts => "settings-accounts",
+                SettingsSection::Sorting => "settings-sorting",
+                SettingsSection::Compose => "settings-compose",
+                SettingsSection::Privacy => "settings-privacy",
+                SettingsSection::Interaction => "settings-interaction",
+                SettingsSection::AiAgents => "settings-ai-agents",
+                SettingsSection::Mcp => "settings-mcp",
+                SettingsSection::Backup => "settings-backup",
+                SettingsSection::About => "settings-about",
+            };
+            (section, key)
+        }) {
+            let mut rt = runtime_for(section);
+            rt.frame(0.0);
+            assert_key(&mut rt, key);
+        }
+    }
+}
