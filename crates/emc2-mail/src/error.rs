@@ -54,3 +54,17 @@ impl MailError {
 }
 
 pub type MailResult<T> = Result<T, MailError>;
+
+#[cfg(test)]
+mod tests {
+    use super::MailError;
+
+    #[test]
+    fn only_explicit_rejection_is_a_definite_pre_acceptance_failure() {
+        assert!(MailError::rejected("SMTP 550 recipient rejected").rejected_before_acceptance());
+        assert!(!MailError::transport("connection dropped").rejected_before_acceptance());
+        assert!(
+            !MailError::Unavailable("provider unavailable".into()).rejected_before_acceptance()
+        );
+    }
+}

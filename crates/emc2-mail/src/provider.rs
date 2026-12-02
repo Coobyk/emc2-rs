@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, ToSocketAddrs};
@@ -747,56 +747,55 @@ fn imap_session(
         .map_err(|error| MailError::transport(error.0))
 }
 
-fn folder_attribute(name: &imap::types::Name) -> String {
-    name.attributes()
-        .iter()
-        .map(|attribute| format!("{attribute:?}").to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ")
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MailboxInfo {
+    name: String,
+    attributes: Vec<String>,
+}
+
+impl MailboxInfo {
+    fn from_imap(name: &imap::types::Name) -> Self {
+        Self {
+            name: name.name().to_string(),
+            attributes: name.attributes().iter().map(mailbox_attribute).collect(),
+        }
+    }
+
+    fn has_attribute(&self, attribute: &str) -> bool {
+        self.attributes.iter().any(|item| item == attribute)
+    }
+
+    fn selectable(&self) -> bool {
+        !self.has_attribute("\\noselect") && !self.has_attribute("\\nonexistent")
+    }
+}
+
+fn mailbox_attribute(attribute: &imap::types::NameAttribute<'_>) -> String {
+    match attribute {
+        imap::types::NameAttribute::NoInferiors => "\\noinferiors".into(),
+        imap::types::NameAttribute::NoSelect => "\\noselect".into(),
+        imap::types::NameAttribute::Marked => "\\marked".into(),
+        imap::types::NameAttribute::Unmarked => "\\unmarked".into(),
+        imap::types::NameAttribute::Custom(value) => value.to_ascii_lowercase(),
+    }
+}
+
+fn mailbox_infos(
+    session: &mut imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
+) -> MailResult<Vec<MailboxInfo>> {
+    let names = session
+        .list(Some(""), Some("*"))
+        .map_err(MailError::transport)?;
+    Ok(names.iter().map(MailboxInfo::from_imap).collect())
 }
 
 fn mailbox_names(
     session: &mut imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
 ) -> MailResult<Vec<String>> {
-    let names = session
-        .list(Some(""), Some("*"))
-        .map_err(MailError::transport)?;
-    let mut exact: BTreeMap<String, String> = BTreeMap::new();
-    let mut special: HashMap<String, String> = HashMap::new();
-    let mut all = Vec::new();
-    for name in names.iter() {
-        let normalized = name.name().trim().to_ascii_lowercase();
-        all.push(name.name().to_string());
-        exact
-            .entry(normalized)
-            .or_insert_with(|| name.name().to_string());
-        for attribute in name.attributes() {
-            special.insert(
-                format!("{attribute:?}").to_ascii_lowercase(),
-                name.name().to_string(),
-            );
-        }
-    }
-    for key in [
-        "sent",
-        "junk",
-        "spam",
-        "trash",
-        "bin",
-        "archive",
-        "allmail",
-        "all mail",
-        "[gmail]/sent mail",
-        "[gmail]/trash",
-        "[gmail]/spam",
-        "[gmail]/all mail",
-    ] {
-        if let Some(value) = exact.get(key) {
-            special.insert(format!("exact:{key}"), value.clone());
-        }
-    }
-    let _ = folder_attribute;
-    Ok(all)
+    Ok(mailbox_infos(session)?
+        .into_iter()
+        .map(|mailbox| mailbox.name)
+        .collect())
 }
 
 fn special_mailbox(names: &[String], candidates: &[&str], contains: &[&str]) -> Option<String> {
@@ -982,22 +981,68 @@ fn build_message(account: &StoredAccount, draft: &DraftContent) -> MailResult<Pr
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SentFolderResolution {
+    Existing(String),
+    Create(String),
+}
+
+fn resolve_sent_folder(folders: &[MailboxInfo]) -> SentFolderResolution {
+    if let Some(folder) = folders
+        .iter()
+        .find(|folder| folder.selectable() && folder.has_attribute("\\sent"))
+    {
+        return SentFolderResolution::Existing(folder.name.clone());
+    }
+    for candidate in ["sent", "sent items", "[gmail]/sent mail"] {
+        if let Some(folder) = folders
+            .iter()
+            .find(|folder| folder.selectable() && folder.name.eq_ignore_ascii_case(candidate))
+        {
+            return SentFolderResolution::Existing(folder.name.clone());
+        }
+    }
+    if let Some(folder) = folders
+        .iter()
+        .find(|folder| folder.selectable() && folder.name.to_ascii_lowercase().contains("sent"))
+    {
+        return SentFolderResolution::Existing(folder.name.clone());
+    }
+    SentFolderResolution::Create("Sent".into())
+}
+
 fn append_sent_copy(account: &StoredAccount, raw: &[u8]) -> MailResult<()> {
     let mut session = imap_session(account)?;
-    let names = mailbox_names(&mut session)?;
-    let folder = special_mailbox(
-        &names,
-        &["[gmail]/sent mail", "sent", "sent items"],
-        &["sent"],
-    )
-    .ok_or_else(|| MailError::Unavailable("Sent folder not found".into()))?;
-    session.append(folder, raw).map_err(MailError::transport)?;
+    let folders = mailbox_infos(&mut session)?;
+    let folder = match resolve_sent_folder(&folders) {
+        SentFolderResolution::Existing(folder) => folder,
+        SentFolderResolution::Create(folder) => {
+            session.create(&folder).map_err(MailError::transport)?;
+            folder
+        }
+    };
+    session
+        .append_with_flags(&folder, raw, &[imap::types::Flag::Seen])
+        .map_err(MailError::transport)?;
     let _ = session.logout();
     Ok(())
 }
 
+fn should_append_sent_copy(provider: Provider) -> bool {
+    // Gmail SMTP already files accepted mail in Sent; an IMAP append duplicates it.
+    !matches!(provider, Provider::GmailImap)
+}
+
+fn smtp_response_is_rejection(status: Option<u16>) -> bool {
+    matches!(status, Some(400..=599))
+}
+
 fn smtp_error(error: lettre::transport::smtp::Error) -> MailError {
-    if error.is_permanent() {
+    // lettre does not expose nodemailer's EAUTH/EENVELOPE labels. Its explicit
+    // negative SMTP replies are the protocol rejections those labels wrap, so
+    // every 4xx/5xx response is definite; client, network, TLS and timeout
+    // failures remain uncertain transport outcomes.
+    if smtp_response_is_rejection(error.status().map(|code| u16::from(code))) {
         MailError::rejected(error)
     } else {
         MailError::transport(error)
@@ -1024,6 +1069,11 @@ fn smtp_transport(account: &StoredAccount) -> MailResult<AsyncSmtpTransport<Toki
     Ok(builder
         .port(port)
         .credentials(Credentials::new(username, password))
+        // Match nodemailer's partial-recipient acceptance. lettre can tolerate
+        // rejected RCPTs, but its final DATA Response carries no accepted or
+        // rejected recipient breakdown, so Emc² cannot surface the TypeScript
+        // path's partial-rejection warning without inventing data.
+        .allow_partial_recipients(true)
         .timeout(Some(Duration::from_secs(20)))
         .build())
 }
@@ -1119,7 +1169,7 @@ impl MailTransport for ImapSmtpTransport {
                     .collect::<Vec<_>>()
                     .join(",");
                 let fetched = session
-                    .uid_fetch(uid_set.as_str(), "(UID FLAGS RFC822)")
+                    .uid_fetch(uid_set.as_str(), "(UID FLAGS BODY.PEEK[])")
                     .map_err(MailError::transport)?;
                 let mut fetched_rows: Vec<_> = fetched
                     .iter()
@@ -1254,16 +1304,19 @@ impl MailTransport for ImapSmtpTransport {
                 .send_raw(&prepared.envelope, &prepared.smtp_raw)
                 .await
                 .map_err(smtp_error)?;
-            let account_copy = account.clone();
-            let raw = prepared.smtp_raw.clone();
-            let warning =
+            let warning = if should_append_sent_copy(account.account.provider) {
+                let account_copy = account.clone();
+                let raw = prepared.smtp_raw.clone();
                 match tokio::task::spawn_blocking(move || append_sent_copy(&account_copy, &raw))
                     .await
                 {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(error.to_string()),
                     Err(_) => Some("Sent-copy append task did not finish".into()),
-                };
+                }
+            } else {
+                None
+            };
             Ok(SendResult {
                 message_id,
                 sent_copy_warning: warning,
@@ -1295,6 +1348,20 @@ struct GmailMessage {
     raw: Option<String>,
 }
 
+fn gmail_send_body(draft: &DraftContent, raw: &[u8]) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "raw".into(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(raw)
+            .into(),
+    );
+    if let Some(thread_id) = &draft.thread_id {
+        body.insert("threadId".into(), thread_id.clone().into());
+    }
+    serde_json::Value::Object(body)
+}
+
 pub struct GmailTransport {
     client: reqwest::Client,
     oauth_config: Option<GoogleOAuthConfig>,
@@ -1314,7 +1381,7 @@ impl GmailTransport {
         }
     }
     fn api_error(status: reqwest::StatusCode, action: &str) -> MailError {
-        if status.is_client_error() {
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 429) {
             MailError::rejected(format!("Gmail {action} rejected with HTTP {status}"))
         } else {
             MailError::Transport(format!("Gmail {action} failed with HTTP {status}"))
@@ -1479,7 +1546,14 @@ impl MailTransport for GmailTransport {
         Box::pin(async move {
             let prepared = build_message(account, draft)?;
             let token = self.access_token(account).await?;
-            let response = self.client.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send").bearer_auth(token).json(&serde_json::json!({"raw":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(prepared.gmail_raw)})).send().await.map_err(MailError::transport)?;
+            let response = self
+                .client
+                .post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send")
+                .bearer_auth(token)
+                .json(&gmail_send_body(draft, &prepared.gmail_raw))
+                .send()
+                .await
+                .map_err(MailError::transport)?;
             if !response.status().is_success() {
                 return Err(Self::api_error(response.status(), "send"));
             }
@@ -1911,5 +1985,123 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("\nbcc: hidden@example.com")
         );
+    }
+
+    fn mailbox(name: &str, attributes: &[&str]) -> MailboxInfo {
+        MailboxInfo {
+            name: name.into(),
+            attributes: attributes
+                .iter()
+                .map(|attribute| attribute.to_ascii_lowercase())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn mailbox_attributes_are_case_normalized_for_special_use_checks() {
+        assert_eq!(
+            mailbox_attribute(&imap::types::NameAttribute::from("\\Sent")),
+            "\\sent"
+        );
+        assert_eq!(
+            mailbox_attribute(&imap::types::NameAttribute::from("\\NoSelect")),
+            "\\noselect"
+        );
+    }
+
+    #[test]
+    fn sent_folder_resolution_prefers_special_use_over_name_heuristics() {
+        let folders = vec![mailbox("Sent", &[]), mailbox("Mail/Envoyés", &["\\Sent"])];
+        assert_eq!(
+            resolve_sent_folder(&folders),
+            SentFolderResolution::Existing("Mail/Envoyés".into())
+        );
+    }
+
+    #[test]
+    fn sent_folder_resolution_uses_selectable_name_heuristic() {
+        let folders = vec![mailbox("Sent Items", &[])];
+        assert_eq!(
+            resolve_sent_folder(&folders),
+            SentFolderResolution::Existing("Sent Items".into())
+        );
+    }
+
+    #[test]
+    fn sent_folder_resolution_creates_sent_when_no_selectable_folder_matches() {
+        let folders = vec![
+            mailbox("Archive", &[]),
+            mailbox("Sent Items", &["\\NoSelect"]),
+        ];
+        assert_eq!(
+            resolve_sent_folder(&folders),
+            SentFolderResolution::Create("Sent".into())
+        );
+    }
+
+    #[test]
+    fn gmail_imap_does_not_append_a_duplicate_sent_copy() {
+        assert!(!should_append_sent_copy(Provider::GmailImap));
+        for provider in [
+            Provider::Icloud,
+            Provider::Fastmail,
+            Provider::Yahoo,
+            Provider::Imap,
+        ] {
+            assert!(should_append_sent_copy(provider));
+        }
+    }
+
+    #[test]
+    fn gmail_send_body_includes_thread_id_only_when_present() {
+        let mut threaded = draft();
+        threaded.thread_id = Some("thread-1".into());
+        let body = gmail_send_body(&threaded, b"raw");
+        assert_eq!(
+            body.get("threadId").and_then(serde_json::Value::as_str),
+            Some("thread-1")
+        );
+        assert_eq!(
+            body.get("raw").and_then(serde_json::Value::as_str),
+            Some("cmF3")
+        );
+
+        let unthreaded = gmail_send_body(&draft(), b"raw");
+        assert!(unthreaded.get("threadId").is_none());
+    }
+
+    #[test]
+    fn gmail_rejected_statuses_match_the_typescript_send_set() {
+        for status in [400, 401, 403, 404, 413, 429] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            assert!(
+                matches!(
+                    GmailTransport::api_error(status, "send"),
+                    MailError::Rejected(_)
+                ),
+                "HTTP {status} must be a definite rejection"
+            );
+        }
+        for status in [402, 408, 422, 451, 500, 503] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            assert!(
+                matches!(
+                    GmailTransport::api_error(status, "send"),
+                    MailError::Transport(_)
+                ),
+                "HTTP {status} must remain uncertain"
+            );
+        }
+    }
+
+    #[test]
+    fn smtp_rejection_classification_is_limited_to_explicit_4xx_and_5xx_codes() {
+        for status in [400, 450, 550, 599] {
+            assert!(smtp_response_is_rejection(Some(status)));
+        }
+        for status in [399, 600] {
+            assert!(!smtp_response_is_rejection(Some(status)));
+        }
+        assert!(!smtp_response_is_rejection(None));
     }
 }
