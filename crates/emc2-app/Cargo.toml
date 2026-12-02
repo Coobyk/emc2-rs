@@ -22,5 +22,8 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [lints]
 workspace = true

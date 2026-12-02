@@ -284,9 +284,17 @@ fn settings_overlay(
 }
 
 pub fn run() {
+    install_app_icon();
     let profile = command_line_profile();
     let _ = PROFILE.set(profile);
     rune::run(app_spec());
+}
+
+fn install_app_icon() {
+    const ICON_PNG: &[u8] = include_bytes!("../../../build/icon.png");
+    if let Err(error) = rune::set_app_icon(ICON_PNG.to_vec()) {
+        tracing::warn!("Unable to install the Emc² application icon: {error}");
+    }
 }
 
 fn app_spec() -> AppSpec<AppState> {
