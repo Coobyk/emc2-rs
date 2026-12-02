@@ -17,8 +17,9 @@ use subtle::ConstantTimeEq;
 
 use crate::actions::MailService;
 use crate::agent::{
-    conversation, conversation_members, list_agent_rules, parse_draft_attachments_input,
-    propose_agent_action, remove_agent_rule, set_agent_rule, valid_zod_email,
+    conversation, conversation_members, joined_utf16_len, list_agent_rules,
+    parse_draft_attachments_input, propose_agent_action, remove_agent_rule, set_agent_rule,
+    valid_zod_email,
 };
 use crate::agent_work::{
     AgentCommitmentInput, AgentProjectInput, create_agent_project, list_agent_commitments,
@@ -1241,11 +1242,7 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
                 .ok_or_else(|| invalid_input("Recipients are invalid."))?;
             if to.len() > 100
                 || to.iter().any(|recipient| recipient.chars().count() > 10000)
-                || to
-                    .iter()
-                    .map(|recipient| recipient.len() + 1)
-                    .sum::<usize>()
-                    > 10001
+                || joined_utf16_len(&to) > 10000
             {
                 return Err(invalid_input("Recipients are invalid."));
             }
@@ -1460,11 +1457,7 @@ pub(crate) async fn handle_mcp(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let mark_read_proposal = name == "read_email"
-                && args
-                    .get("markRead")
-                    .or_else(|| args.get("mark_read"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
+                && arg(&args, "mark_read", "markRead").and_then(Value::as_bool) == Some(true);
             match call_tool(&state, &auth, name, args) {
                 Ok(value) => tool_text(id, value),
                 Err(error) => {

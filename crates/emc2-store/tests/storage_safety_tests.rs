@@ -208,6 +208,46 @@ fn upload_chunks_validate_identity_holds_and_cleanup() {
 }
 
 #[test]
+fn create_draft_validates_stored_attachment_refs_before_writing() {
+    let profile = TempProfile::new("draft-attachment-validation");
+    let store = open_store(&profile);
+    save_account(&store, "a");
+    let stored = store
+        .store_upload_bytes("a", "file.txt", "text/plain", vec![b"bytes".to_vec()], 1024)
+        .unwrap();
+    let content = |attachment: DraftAttachment| emc2_core::DraftContent {
+        html: None,
+        invitation: None,
+        cc: None,
+        bcc: None,
+        attachments: Some(vec![attachment]),
+        to: vec!["person@example.com".into()],
+        subject: "Stored attachment".into(),
+        body: "Draft body".into(),
+        in_reply_to: None,
+        thread_id: None,
+        references: None,
+        send_unknown: Some(false),
+    };
+
+    store.create_draft("a", content(stored.clone())).unwrap();
+    assert_eq!(store.list_drafts("a").unwrap().len(), 1);
+
+    let mut mismatched = stored.clone();
+    let DraftAttachment::Stored { id, size, .. } = &mut mismatched else {
+        panic!("stored upload")
+    };
+    let upload_id = id.clone();
+    *size += 1;
+    assert!(store.create_draft("a", content(mismatched)).is_err());
+    assert_eq!(store.list_drafts("a").unwrap().len(), 1);
+
+    store.erase_upload(&upload_id).unwrap();
+    assert!(store.create_draft("a", content(stored)).is_err());
+    assert_eq!(store.list_drafts("a").unwrap().len(), 1);
+}
+
+#[test]
 fn backup_restores_stored_attachment_bytes_as_fresh_account_bound_uploads() {
     let profile = TempProfile::new("backup-attachments");
     let store = open_store(&profile);

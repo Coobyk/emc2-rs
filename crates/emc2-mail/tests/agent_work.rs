@@ -655,4 +655,59 @@ fn conversation_fingerprint_matches_typescript_json_stringify_vectors() {
         conversation_fingerprint(&store, "m3").unwrap(),
         "ce3943dedc56dc0cf15981f00fa66fe72c2cd3edab2e5ff47ebe4236c28274ae"
     );
+    store.delete_mail("m3").unwrap();
+
+    let mut imap = vector_mail("m4");
+    imap.remote_id = "r4".into();
+    imap.to = "user@example.com".into();
+    imap.address = "sender@example.com".into();
+    imap.subject = "IMAP".into();
+    imap.body = "attachment".into();
+    imap.attachments = Some(vec![MailAttachment {
+        id: "imap-file".into(),
+        filename: "report.pdf".into(),
+        content_type: "application/pdf".into(),
+        size: 1024,
+        unavailable: Some(true),
+        content_id: None,
+        upload_id: None,
+        source_index: None,
+        remote_part: Some("2".into()),
+        size_is_estimate: Some(true),
+        content: None,
+    }]);
+    store.save_mail(&imap).unwrap();
+    assert_eq!(
+        conversation_fingerprint(&store, "m4").unwrap(),
+        "1ce00704ec79d1b56da6f22ccc9bc276641e3677d8b3528d0fe07dbe5483b8e5"
+    );
+
+    let downloaded = imap.attachments.as_mut().unwrap().first_mut().unwrap();
+    downloaded.unavailable = Some(false);
+    downloaded.upload_id = Some("upload-1".into());
+    downloaded.size_is_estimate = Some(false);
+    store.save_mail(&imap).unwrap();
+    assert_eq!(
+        conversation_fingerprint(&store, "m4").unwrap(),
+        "28309d5f2c77421e839a551c18f55991fb7728ed70a0b574c669ae5cb6fbf63f"
+    );
+
+    imap.attachments = Some(vec![MailAttachment {
+        id: "gmail-file".into(),
+        filename: "report.pdf".into(),
+        content_type: "application/pdf".into(),
+        size: 1024,
+        unavailable: Some(false),
+        content_id: None,
+        upload_id: Some("upload-1".into()),
+        source_index: None,
+        remote_part: Some("part".into()),
+        size_is_estimate: Some(false),
+        content: None,
+    }]);
+    store.save_mail(&imap).unwrap();
+    assert_eq!(
+        conversation_fingerprint(&store, "m4").unwrap(),
+        "4f31b6fd0338888d8d651099e5b3112a6af7440187e77d06a6776915d850019b"
+    );
 }

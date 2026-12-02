@@ -730,6 +730,14 @@ impl MailStore {
         validate_draft_content(&content, true)?;
         self.with_transaction(|session| {
             require_account_tx(session.tx, session.key, account_id)?;
+            if let Some(attachments) = content.attachments.as_deref() {
+                crate::attachments::validate_attachment_refs_tx(
+                    session.tx,
+                    session.key,
+                    account_id,
+                    attachments,
+                )?;
+            }
             let existing: Vec<Draft> = list_records_tx(session.tx, session.key, KIND_DRAFT)?;
             if existing
                 .iter()

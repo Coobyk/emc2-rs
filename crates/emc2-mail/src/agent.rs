@@ -89,10 +89,31 @@ fn push_string_array_field(out: &mut String, first: &mut bool, key: &str, values
     push_string_array(out, values);
 }
 
+fn imap_remote_part_shape(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+// TypeScript fingerprints retain object insertion order. IMAP metadata creates
+// sizeIsEstimate before remotePart, and the download update appends uploadId.
+// Typed fields cannot distinguish that history from a producer that first
+// introduced sizeIsEstimate during the same update, so only numeric MIME part
+// syntax uses the IMAP ordering here; other shapes keep their existing order.
+// A non-IMAP opaque remotePart consisting only of that syntax remains
+// indistinguishable without persisting producer key-order metadata.
 fn mail_attachment_json(file: &MailAttachment) -> String {
     let mut out = String::from("{");
     let mut first = true;
     let parsed_import_shape = file.source_index.is_some() || file.content_id.is_some();
+    let size_estimate_before_remote = !parsed_import_shape
+        && file.size_is_estimate.is_some()
+        && (file.upload_id.is_none()
+            || file
+                .remote_part
+                .as_deref()
+                .is_some_and(imap_remote_part_shape));
     if parsed_import_shape {
         push_string_field(&mut out, &mut first, "id", &file.id);
         if let Some(source_index) = file.source_index {
@@ -113,14 +134,11 @@ fn mail_attachment_json(file: &MailAttachment) -> String {
         push_string_field(&mut out, &mut first, "filename", &file.filename);
         push_string_field(&mut out, &mut first, "contentType", &file.content_type);
         push_u64_field(&mut out, &mut first, "size", file.size);
-        if file.size_is_estimate.is_some()
-            && file.upload_id.is_none()
-            && let Some(size_is_estimate) = file.size_is_estimate
-        {
+        if size_estimate_before_remote && let Some(size_is_estimate) = file.size_is_estimate {
             push_bool_field(&mut out, &mut first, "sizeIsEstimate", size_is_estimate);
         }
     }
-    if !parsed_import_shape && file.size_is_estimate.is_some() && file.upload_id.is_none() {
+    if size_estimate_before_remote {
         if let Some(remote_part) = &file.remote_part {
             push_string_field(&mut out, &mut first, "remotePart", remote_part);
         }
@@ -148,6 +166,7 @@ fn mail_attachment_json(file: &MailAttachment) -> String {
         push_string_field(&mut out, &mut first, "uploadId", upload_id);
     }
     if (parsed_import_shape || file.upload_id.is_some())
+        && !size_estimate_before_remote
         && let Some(size_is_estimate) = file.size_is_estimate
     {
         push_bool_field(&mut out, &mut first, "sizeIsEstimate", size_is_estimate);
@@ -356,9 +375,8 @@ fn valid_zod_uuid(value: &str) -> bool {
     {
         return false;
     }
-    let lowercase = value.to_ascii_lowercase();
-    if lowercase == "00000000-0000-0000-0000-000000000000"
-        || lowercase == "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    if value == "00000000-0000-0000-0000-000000000000"
+        || value == "ffffffff-ffff-ffff-ffff-ffffffffffff"
     {
         return true;
     }
@@ -472,19 +490,25 @@ pub(crate) fn parse_draft_attachments_input(value: &Value) -> MailResult<Vec<Dra
     Ok(files)
 }
 
+fn validate_attachment_content(attachments: Option<&[DraftAttachment]>) -> MailResult<()> {
+    if let Some(attachments) = attachments {
+        validate_attachment_bounds(attachments)?;
+    }
+    Ok(())
+}
+
 fn validate_attachment_references(
     store: &MailStore,
     account_id: &str,
     attachments: Option<&[DraftAttachment]>,
 ) -> MailResult<()> {
     if let Some(attachments) = attachments {
-        validate_attachment_bounds(attachments)?;
         store.validate_attachment_refs(account_id, attachments)?;
     }
     Ok(())
 }
 
-fn joined_utf16_len(values: &[String]) -> usize {
+pub(crate) fn joined_utf16_len(values: &[String]) -> usize {
     if values.is_empty() {
         0
     } else {
@@ -492,7 +516,7 @@ fn joined_utf16_len(values: &[String]) -> usize {
     }
 }
 
-fn validate_draft_payload(store: &MailStore, payload: &AgentPayload) -> MailResult<()> {
+fn validate_draft_payload_content(payload: &AgentPayload) -> MailResult<()> {
     let invalid = || invalid_input("Draft content is invalid.");
     if payload.html.is_some() || payload.invitation.is_some() {
         return Err(invalid_input("MCP drafts are plain text only."));
@@ -522,6 +546,11 @@ fn validate_draft_payload(store: &MailStore, payload: &AgentPayload) -> MailResu
     {
         return Err(invalid());
     }
+    validate_attachment_content(payload.attachments.as_deref())
+}
+
+fn validate_draft_payload(store: &MailStore, payload: &AgentPayload) -> MailResult<()> {
+    validate_draft_payload_content(payload)?;
     validate_attachment_references(store, &payload.account_id, payload.attachments.as_deref())
 }
 
@@ -572,7 +601,7 @@ fn validate_email_list(values: &[String], max: usize) -> bool {
     values.len() <= max && values.iter().all(|value| valid_zod_email(value))
 }
 
-fn validate_send_payload(store: &MailStore, payload: &AgentPayload) -> MailResult<()> {
+fn validate_send_payload_content(payload: &AgentPayload) -> MailResult<()> {
     let invalid = || invalid_input("Plain send input is invalid.");
     if payload.html.is_some() || payload.invitation.is_some() || payload.send_unknown.is_some() {
         return Err(invalid());
@@ -608,11 +637,16 @@ fn validate_send_payload(store: &MailStore, payload: &AgentPayload) -> MailResul
     {
         return Err(invalid());
     }
-    validate_attachment_references(store, &payload.account_id, payload.attachments.as_deref())?;
+    validate_attachment_content(payload.attachments.as_deref())?;
     if plain_send_payload_json(payload).len() > PLAIN_SEND_SERIALIZED_BYTES {
         return Err(invalid());
     }
     Ok(())
+}
+
+fn validate_send_payload(store: &MailStore, payload: &AgentPayload) -> MailResult<()> {
+    validate_send_payload_content(payload)?;
+    validate_attachment_references(store, &payload.account_id, payload.attachments.as_deref())
 }
 
 fn reference_keys(mail: &Mail) -> HashSet<String> {
@@ -919,9 +953,9 @@ pub async fn approve_agent_proposal(
         match (&executing.action, &executing.payload) {
             (AgentAction::Draft | AgentAction::Send, AgentProposalPayload::Draft(payload)) => {
                 if executing.action == AgentAction::Draft {
-                    validate_draft_payload(store, payload)?;
+                    validate_draft_payload_content(payload)?;
                 } else {
-                    validate_send_payload(store, payload)?;
+                    validate_send_payload_content(payload)?;
                 }
                 let draft = store.create_draft(&payload.account_id, payload_content(payload))?;
                 draft_id = Some(draft.id);
@@ -1250,5 +1284,16 @@ mod tests {
         let members = conversation_members(std::slice::from_ref(&a), &[a.clone(), b]);
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].account_id, "a");
+    }
+
+    #[test]
+    fn zod_uuid_matches_sentinel_and_uppercase_contract() {
+        assert!(valid_zod_uuid("123e4567-e89b-42d3-a456-426614174000"));
+        assert!(valid_zod_uuid("123E4567-E89B-42D3-A456-426614174000"));
+        assert!(valid_zod_uuid("00000000-0000-0000-0000-000000000000"));
+        assert!(valid_zod_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"));
+        assert!(!valid_zod_uuid("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"));
+        assert!(!valid_zod_uuid("Ffffffff-ffff-ffff-ffff-ffffffffffff"));
+        assert!(!valid_zod_uuid("00000000-0000-0000-0000-00000000000g"));
     }
 }

@@ -1269,6 +1269,55 @@ async fn propose_draft_preserves_review_shape_and_rejects_non_plain_or_unknown_c
 }
 
 #[tokio::test]
+async fn propose_draft_uses_utf16_joined_recipient_limit() {
+    let fixture = make_fixture(true, false).await;
+    fixture
+        .store
+        .save_agent_grant(&grant(
+            "agent-utf16-recipients",
+            "utf16-recipient-token",
+            vec![AgentTool::ProposeDraft],
+        ))
+        .unwrap();
+    let endpoint = fixture.server.endpoint();
+    let accepted = tool(
+        &endpoint,
+        "utf16-recipient-token",
+        "propose_draft",
+        json!({
+            "accountId":"a",
+            "content":{
+                "to":["é".repeat(5000),"é".repeat(4999)],
+                "subject":"Synthetic",
+                "body":"Review"
+            }
+        }),
+    )
+    .await;
+    assert!(
+        !accepted["result"]["isError"].as_bool().unwrap_or(false),
+        "{accepted}"
+    );
+    let rejected = tool(
+        &endpoint,
+        "utf16-recipient-token",
+        "propose_draft",
+        json!({
+            "accountId":"a",
+            "content":{
+                "to":["é".repeat(5000),"é".repeat(5000)],
+                "subject":"Synthetic",
+                "body":"Review"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    assert_eq!(fixture.store.list_agent_proposals().unwrap().len(), 1);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn propose_draft_enforces_attachment_contract_before_and_at_approval() {
     let fixture = make_fixture(true, false).await;
     fixture
@@ -1527,5 +1576,35 @@ async fn read_email_mark_read_permission_names_mark_read() {
             .contains("does not allow mark_read"),
         "{decoded}"
     );
+
+    let conflicting = tool(
+        &fixture.server.endpoint(),
+        "read-only-token",
+        "read_email",
+        json!({"id":"a:1:1","mark_read":true,"markRead":false}),
+    )
+    .await;
+    assert_eq!(conflicting["result"]["isError"], true);
+    let decoded = decode_tool(&conflicting);
+    assert!(
+        decoded["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not allow mark_read"),
+        "{decoded}"
+    );
+
+    let snake_false = tool(
+        &fixture.server.endpoint(),
+        "read-only-token",
+        "read_email",
+        json!({"id":"a:1:1","mark_read":false,"markRead":true}),
+    )
+    .await;
+    assert!(
+        !snake_false["result"]["isError"].as_bool().unwrap_or(false),
+        "{snake_false}"
+    );
+    assert!(fixture.store.list_agent_proposals().unwrap().is_empty());
     fixture.server.shutdown().await;
 }
