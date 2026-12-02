@@ -628,9 +628,8 @@ fn recipient_field_key(s: &mut AppState, field: RecipientField, ev: &rune::KeyEv
 }
 
 fn pick_recipient_email(s: &mut AppState, field: RecipientField, email: &str) {
-    if let Some(compose) = &mut s.compose
-        && let Some(edit) = recipient_edit_mut(compose, field)
-    {
+    if let Some(compose) = &mut s.compose {
+        let edit = recipient_edit_mut(compose, field);
         edit.replace_text(replace_active_recipient(&edit.text, email));
     }
     if let Some(compose) = &mut s.compose {
