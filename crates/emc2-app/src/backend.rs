@@ -36,9 +36,26 @@ const KIND_OUTBOX: &str = "outbox";
 const KIND_COMMITMENT: &str = "commitment";
 const KIND_PROJECT: &str = "project";
 const KIND_PROPOSAL: &str = "proposal";
-const KIND_ACCOUNT: &str = "account";
 const KIND_COMPOSE: &str = "compose";
 const DAY_MS: i64 = 86_400_000;
+
+type OnlineCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn outbox_tick_gap_requires_review(previous: i64, now: i64) -> bool {
+    now < previous || now - previous > 2_000
+}
+
+fn default_online_check() -> OnlineCheck {
+    Arc::new(os_connectivity_online)
+}
+
+fn os_connectivity_online() -> bool {
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)))
+        .is_ok()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ProfileConfig {
@@ -256,13 +273,15 @@ pub(crate) struct StateSnapshot {
 /// therefore stable even when MCP work is outside the worker command queue.
 struct SerializingTransport {
     inner: Arc<dyn MailTransport>,
+    store: Arc<MailStore>,
     gate: tokio::sync::Mutex<()>,
 }
 
 impl SerializingTransport {
-    fn new(inner: Arc<dyn MailTransport>) -> Self {
+    fn new(inner: Arc<dyn MailTransport>, store: Arc<MailStore>) -> Self {
         Self {
             inner,
+            store,
             gate: tokio::sync::Mutex::new(()),
         }
     }
@@ -331,7 +350,37 @@ impl MailTransport for SerializingTransport {
     ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::SendResult>> {
         Box::pin(async move {
             let _permit = self.gate.lock().await;
-            self.inner.send_message(account, draft).await
+            let (materialized, hold) =
+                materialize_draft_attachments(self.store.as_ref(), &account.account.id, draft)
+                    .map_err(|error| MailError::rejected(error.to_string()))?;
+            match self.inner.send_message(account, &materialized).await {
+                Ok(mut send) => {
+                    let mut warnings = Vec::new();
+                    if let Some(warning) = send.sent_copy_warning.take() {
+                        warnings.push(warning);
+                    }
+                    if let Some(hold_id) = &hold
+                        && let Err(error) = self.store.release_attachment_hold(Some(hold_id))
+                    {
+                        warnings.push(format!(
+                            "Sent copy completed, but attachment hold cleanup failed: {error}"
+                        ));
+                    }
+                    if let Err(error) = self.store.cleanup_uploads(now_ms()) {
+                        warnings.push(format!("Attachment cleanup failed: {error}"));
+                    }
+                    send.sent_copy_warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+                    Ok(send)
+                }
+                Err(error) if error.rejected_before_acceptance() => {
+                    if let Some(hold_id) = &hold {
+                        let _ = self.store.release_attachment_hold(Some(hold_id));
+                    }
+                    let _ = self.store.cleanup_uploads(now_ms());
+                    Err(error)
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 }
@@ -401,6 +450,7 @@ impl BackendBridge {
             transport,
             Some(key_source),
             Arc::new(LoopbackGmailOAuth::new()),
+            default_online_check(),
         )))
     }
 
@@ -424,6 +474,7 @@ impl BackendBridge {
             transport,
             key_source,
             Arc::new(LoopbackGmailOAuth::new()),
+            default_online_check(),
         )
     }
 
@@ -446,7 +497,14 @@ impl BackendBridge {
         transport: Arc<dyn MailTransport>,
         gmail_oauth: Arc<dyn GmailOAuthConnector>,
     ) -> Self {
-        Self::with_shared_store_parts(store, profile_dir, transport, None, gmail_oauth)
+        Self::with_shared_store_parts(
+            store,
+            profile_dir,
+            transport,
+            None,
+            gmail_oauth,
+            default_online_check(),
+        )
     }
 
     fn with_shared_store_parts(
@@ -455,8 +513,10 @@ impl BackendBridge {
         transport: Arc<dyn MailTransport>,
         key_source: Option<KeySource>,
         gmail_oauth: Arc<dyn GmailOAuthConnector>,
+        online_check: OnlineCheck,
     ) -> Self {
-        let transport: Arc<dyn MailTransport> = Arc::new(SerializingTransport::new(transport));
+        let transport: Arc<dyn MailTransport> =
+            Arc::new(SerializingTransport::new(transport, Arc::clone(&store)));
         let (commands, mut command_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
         let (events, event_rx) = mpsc::channel::<BackendEvent>();
         let waker = Arc::new(Mutex::new(None::<Waker>));
@@ -496,6 +556,10 @@ impl BackendBridge {
                         previous_outbox_tick: now_ms(),
                         gmail_oauth,
                         gmail_oauth_active: Arc::new(AtomicBool::new(false)),
+                        legacy_draft_aliases: BTreeMap::new(),
+                        legacy_outbox_aliases: BTreeMap::new(),
+                        online_check,
+                        online: false,
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -512,6 +576,7 @@ impl BackendBridge {
                     if !unsynced_accounts.is_empty() {
                         worker.sync_accounts(unsynced_accounts).await;
                     }
+                    worker.previous_outbox_tick = now_ms();
                     let mut outbox_tick = tokio::time::interval(Duration::from_millis(250));
                     loop {
                         tokio::select! {
@@ -877,6 +942,10 @@ struct BackendWorker {
     previous_outbox_tick: i64,
     gmail_oauth: Arc<dyn GmailOAuthConnector>,
     gmail_oauth_active: Arc<AtomicBool>,
+    legacy_draft_aliases: BTreeMap<(String, String), String>,
+    legacy_outbox_aliases: BTreeMap<String, String>,
+    online_check: OnlineCheck,
+    online: bool,
 }
 
 impl BackendWorker {
@@ -908,13 +977,48 @@ impl BackendWorker {
                 .map_err(BackendError::from),
             BackendCommand::SaveDraft(draft) => self.save_draft(draft),
             BackendCommand::DeleteDraft(id) => self.delete_draft(&id),
+            BackendCommand::SaveDraftChecked {
+                account_id,
+                draft_id,
+                content,
+                expected_revision,
+            } => self.save_draft_checked(&account_id, &draft_id, content, expected_revision),
+            BackendCommand::DeleteDraftChecked {
+                account_id,
+                draft_id,
+                expected_revision,
+                confirm_unknown,
+            } => self.delete_draft_checked(
+                &account_id,
+                &draft_id,
+                expected_revision,
+                confirm_unknown,
+            ),
             BackendCommand::SendMail {
                 outbox_id,
                 account_id,
                 content,
-                due_at,
-            } => self.enqueue_outbox(outbox_id, account_id, content, due_at),
+                source_draft_id,
+                source_revision,
+                schedule_at,
+                ..
+            } => self.enqueue_outbox(
+                &outbox_id,
+                account_id,
+                content,
+                source_draft_id,
+                source_revision,
+                schedule_at,
+            ),
             BackendCommand::CancelOutbox(id) => self.cancel_outbox(&id),
+            BackendCommand::RescheduleOutbox { id, schedule_at } => {
+                self.reschedule_outbox(&id, schedule_at)
+            }
+            BackendCommand::DiscardOutbox {
+                id,
+                confirm_unknown,
+            } => self.discard_outbox(&id, confirm_unknown),
+            BackendCommand::SendOutboxNow(id) => self.send_outbox_now(&id).await,
             BackendCommand::ConnectAccount {
                 provider,
                 email,
@@ -1167,35 +1271,87 @@ impl BackendWorker {
             .emit(BackendEvent::RemoteImageLoaded { src: key, result });
     }
 
-    fn save_draft(&self, draft: Draft) -> Result<(), BackendError> {
-        if self.store.get_account(&draft.account_id)?.is_none() {
-            return Err(BackendError("Draft account not found.".into()));
+    fn canonical_draft_id(&self, account_id: &str, id: &str) -> String {
+        self.legacy_draft_aliases
+            .get(&(account_id.to_string(), id.to_string()))
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn save_draft(&mut self, draft: Draft) -> Result<(), BackendError> {
+        let content = draft.content();
+        let canonical_id = self.canonical_draft_id(&draft.account_id, &draft.id);
+        if let Some(current) = self.store.get_draft(&draft.account_id, &canonical_id)? {
+            if current.revision == draft.revision && current.content() == content {
+                return Ok(());
+            }
+            let expected_revision = draft
+                .revision
+                .checked_sub(1)
+                .ok_or_else(|| BackendError("Draft revision is invalid.".into()))?;
+            self.store
+                .save_draft(&draft.account_id, &canonical_id, content, expected_revision)?;
+            return Ok(());
         }
-        self.ensure_draft_editable(&draft.id)?;
-        self.store
-            .put_record(KIND_DRAFT, &draft.id, &draft)
-            .map_err(BackendError::from)
-    }
-
-    fn delete_draft(&self, id: &str) -> Result<(), BackendError> {
-        self.ensure_draft_editable(id)?;
-        self.store
-            .delete_record(KIND_DRAFT, id)
-            .map(|_| ())
-            .map_err(BackendError::from)
-    }
-
-    fn ensure_draft_editable(&self, id: &str) -> Result<(), BackendError> {
-        if self
-            .store
-            .list_outbox()?
-            .iter()
-            .any(|entry| entry.status.source_draft_id == id)
-        {
+        if draft.revision != 1 {
             return Err(BackendError(
-                "Review this draft in the Outbox before editing or deleting it.".into(),
+                "Draft not found. Refresh before saving.".into(),
             ));
         }
+        let created = self.store.create_draft(&draft.account_id, content)?;
+        if created.id != draft.id {
+            self.legacy_draft_aliases
+                .insert((draft.account_id.clone(), draft.id.clone()), created.id);
+        }
+        Ok(())
+    }
+
+    fn save_draft_checked(
+        &self,
+        account_id: &str,
+        draft_id: &str,
+        content: DraftContent,
+        expected_revision: u32,
+    ) -> Result<(), BackendError> {
+        self.store
+            .save_draft(account_id, draft_id, content, expected_revision)?;
+        Ok(())
+    }
+
+    fn delete_draft(&mut self, id: &str) -> Result<(), BackendError> {
+        let canonical_id = self
+            .legacy_draft_aliases
+            .iter()
+            .find_map(|((_account, client), canonical)| {
+                if client.as_str() == id || canonical.as_str() == id {
+                    Some(canonical.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| id.to_string());
+        let current: Draft = self
+            .store
+            .get_record(KIND_DRAFT, &canonical_id)?
+            .ok_or_else(|| BackendError("Draft not found.".into()))?;
+        self.store
+            .delete_draft(&current.account_id, &canonical_id, current.revision, false)?;
+        self.legacy_draft_aliases
+            .retain(|_, canonical| canonical.as_str() != canonical_id.as_str());
+        Ok(())
+    }
+
+    fn delete_draft_checked(
+        &mut self,
+        account_id: &str,
+        draft_id: &str,
+        expected_revision: u32,
+        confirm_unknown: bool,
+    ) -> Result<(), BackendError> {
+        self.store
+            .delete_draft(account_id, draft_id, expected_revision, confirm_unknown)?;
+        self.legacy_draft_aliases
+            .retain(|_, canonical| canonical.as_str() != draft_id);
         Ok(())
     }
 
@@ -1443,8 +1599,16 @@ impl BackendWorker {
         });
     }
 
+    fn canonical_outbox_id(&self, id: &str) -> String {
+        self.legacy_outbox_aliases
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    }
+
     fn cancel_outbox(&self, id: &str) -> Result<(), BackendError> {
-        self.store.cancel_outbox_to_draft(id)?;
+        let canonical_id = self.canonical_outbox_id(id);
+        self.store.cancel_outbox_to_draft(&canonical_id)?;
         self.emit_outbox();
         Ok(())
     }
@@ -1549,16 +1713,17 @@ impl BackendWorker {
     }
 
     fn enqueue_outbox(
-        &self,
-        outbox_id: String,
+        &mut self,
+        client_outbox_id: &str,
         account_id: String,
         content: DraftContent,
-        due_at: i64,
+        source_draft_id: String,
+        source_revision: u32,
+        schedule_at: Option<i64>,
     ) -> Result<(), BackendError> {
-        self.store
-            .validate_attachment_refs(&account_id, content.attachments.as_deref().unwrap_or(&[]))?;
+        let source_draft_id = self.canonical_draft_id(&account_id, &source_draft_id);
         let payload = SendPayload {
-            account_id: account_id.clone(),
+            account_id,
             html: content.html,
             invitation: content.invitation,
             cc: content.cc,
@@ -1572,110 +1737,36 @@ impl BackendWorker {
             references: content.references,
             send_unknown: content.send_unknown,
         };
-        self.store.with_transaction(|session| {
-            if session
-                .get_record::<StoredAccount>(KIND_ACCOUNT, &account_id)?
-                .is_none()
-            {
-                return Err(StoreError::NotFound("Outbox account not found.".into()));
-            }
-            let existing: Vec<OutboxRecord> = session.list_records(KIND_OUTBOX)?;
-            if existing.iter().any(|entry| entry.status.id == outbox_id) {
-                return Err(StoreError::Conflict("Outbox entry already exists.".into()));
-            }
-            if existing
-                .iter()
-                .filter(|entry| entry.status.account_id == account_id)
-                .count()
-                >= 100
-            {
-                return Err(StoreError::Conflict(
-                    "Outbox limit reached. Review and dismiss old entries before sending.".into(),
-                ));
-            }
-            let drafts: Vec<Draft> = session.list_records(KIND_DRAFT)?;
-            let mut source_is_new = false;
-            let mut source = drafts
-                .into_iter()
-                .filter(|draft| {
-                    draft.account_id == account_id && draft.content() == payload_content(&payload)
-                })
-                .max_by(|left, right| {
-                    left.updated_at
-                        .cmp(&right.updated_at)
-                        .then_with(|| left.id.cmp(&right.id))
-                });
-            if source.is_none() {
-                source_is_new = true;
-                let now = now_ms();
-                source = Some(Draft {
-                    calendar_context: None,
-                    id: format!("{outbox_id}-draft"),
-                    account_id: account_id.clone(),
-                    revision: 1,
-                    updated_at: now,
-                    send_unknown: payload.send_unknown == Some(true),
-                    html: payload.html.clone(),
-                    invitation: payload.invitation.clone(),
-                    cc: payload.cc.clone(),
-                    bcc: payload.bcc.clone(),
-                    attachments: payload.attachments.clone(),
-                    to: payload.to.clone(),
-                    subject: payload.subject.clone(),
-                    body: payload.body.clone(),
-                    in_reply_to: payload.in_reply_to.clone(),
-                    thread_id: payload.thread_id.clone(),
-                    references: payload.references.clone(),
-                });
-            }
-            let source = source.expect("source draft present");
-            if existing
-                .iter()
-                .any(|entry| entry.status.source_draft_id == source.id)
-            {
-                return Err(StoreError::Conflict(
-                    "Review this draft's existing outbox entry first.".into(),
-                ));
-            }
-            if source_is_new {
-                session.put_record(KIND_DRAFT, &source.id, &source)?;
-            }
-            let now = now_ms();
-            let undo_window = i64::from(
-                session
-                    .get_record::<ComposePreferences>(KIND_COMPOSE, "preferences")?
-                    .and_then(|preferences| preferences.undo_send_seconds)
-                    .unwrap_or(10),
-            ) * 1000;
-            let scheduled_for = (due_at > now + undo_window + 5_000).then_some(due_at);
-            if let Some(at) = scheduled_for
-                && (at <= now || at > now + 366 * DAY_MS)
-            {
-                return Err(StoreError::InvalidInput(
-                    "Scheduled sends must be in the future and within one year.".into(),
-                ));
-            }
-            let status = OutboxStatus {
-                id: outbox_id.clone(),
-                account_id,
-                source_draft_id: source.id.clone(),
-                source_revision: source.revision,
-                state: OutboxState::Pending,
-                created_at: now,
-                updated_at: now,
-                due_at,
-                scheduled_for,
-                review: false,
-                warning: None,
-            };
-            let record = OutboxRecord {
-                status,
-                payload,
-                draft: source,
-            };
-            session.put_record(KIND_OUTBOX, &outbox_id, &record)
-        })?;
+        let status =
+            self.store
+                .enqueue_outbox(payload, &source_draft_id, source_revision, schedule_at)?;
+        if status.id != client_outbox_id {
+            self.legacy_outbox_aliases
+                .insert(client_outbox_id.to_string(), status.id);
+        }
         self.emit_outbox();
+        Ok(())
+    }
+
+    fn reschedule_outbox(&self, id: &str, schedule_at: i64) -> Result<(), BackendError> {
+        let canonical_id = self.canonical_outbox_id(id);
+        self.store.reschedule_outbox(&canonical_id, schedule_at)?;
+        self.emit_outbox();
+        Ok(())
+    }
+
+    fn discard_outbox(&self, id: &str, confirm_unknown: bool) -> Result<(), BackendError> {
+        let canonical_id = self.canonical_outbox_id(id);
+        self.store.discard_outbox(&canonical_id, confirm_unknown)?;
+        self.emit_outbox();
+        Ok(())
+    }
+
+    async fn send_outbox_now(&self, id: &str) -> Result<(), BackendError> {
+        let canonical_id = self.canonical_outbox_id(id);
+        let result = self.service.send_outbox_item(&canonical_id).await;
+        self.emit_outbox();
+        result.map(|_| ())?;
         Ok(())
     }
 
@@ -1863,7 +1954,7 @@ impl BackendWorker {
 
     async fn process_outbox_tick(&mut self) {
         let now = now_ms();
-        if now < self.previous_outbox_tick || now - self.previous_outbox_tick > 2_000 {
+        if outbox_tick_gap_requires_review(self.previous_outbox_tick, now) {
             match self.hold_pending_outbox_for_review() {
                 Ok(0) => {}
                 Ok(count) => {
@@ -1877,21 +1968,52 @@ impl BackendWorker {
             }
         }
         self.previous_outbox_tick = now;
-        let due = self.store.list_outbox().map_or_else(
-            |_| Vec::new(),
-            |entries| {
-                entries
-                    .into_iter()
-                    .filter(|entry| {
-                        entry.status.state == OutboxState::Pending
-                            && !entry.status.review
-                            && entry.status.due_at <= now
-                    })
-                    .collect::<Vec<_>>()
-            },
-        );
+        self.online = (self.online_check)();
+        let due = match self.store.list_outbox() {
+            Ok(entries) => entries
+                .into_iter()
+                .filter(|entry| {
+                    entry.status.state == OutboxState::Pending
+                        && !entry.status.review
+                        && entry.status.due_at <= now
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                self.sink.error(error);
+                Vec::new()
+            }
+        };
         for entry in due {
-            if let Err(error) = self.dispatch_outbox_entry(&entry).await {
+            let id = entry.status.id.clone();
+            let latest = match self.store.get_outbox(&id) {
+                Ok(Some(latest)) => latest,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.sink.error(error);
+                    continue;
+                }
+            };
+            if latest.status.state != OutboxState::Pending
+                || latest.status.review
+                || latest.status.due_at > now
+            {
+                continue;
+            }
+            if latest.status.scheduled_for.is_some() && !self.online {
+                match self.hold_outbox_for_review(&id) {
+                    Ok(true) => {
+                        self.sink.notice(
+                            ToastKind::Warning,
+                            "Scheduled mail was held because connectivity is unavailable.",
+                        );
+                        self.emit_outbox();
+                    }
+                    Ok(false) => {}
+                    Err(error) => self.sink.error(error),
+                }
+                continue;
+            }
+            if let Err(error) = self.service.send_outbox_item(&id).await {
                 self.sink.error(error);
             }
             self.emit_outbox();
@@ -1915,90 +2037,21 @@ impl BackendWorker {
             .map_err(BackendError::from)
     }
 
-    async fn dispatch_outbox_entry(&self, entry: &OutboxRecord) -> Result<(), BackendError> {
-        // Persisting Submitting before provider work is the duplicate-send
-        // guard. A later crash therefore becomes Unknown instead of retrying.
-        self.store.mark_outbox_submitting(&entry.status.id)?;
-        let account = self
-            .store
-            .get_account(&entry.status.account_id)?
-            .ok_or_else(|| BackendError("Outbox account not found.".into()))?;
-        let frozen = payload_content(&entry.payload);
-        let (materialized, hold) = match materialize_draft_attachments(
-            self.store.as_ref(),
-            &entry.status.account_id,
-            &frozen,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                let warning = error.to_string();
-                self.store
-                    .mark_outbox_failed(&entry.status.id, Some(warning))?;
-                return Ok(());
-            }
-        };
-        let result = self
-            .service
-            .transport()
-            .send_message(&account, &materialized)
-            .await;
-        match result {
-            Ok(send) => {
-                let mut warnings = Vec::new();
-                if let Some(warning) = send.sent_copy_warning {
-                    warnings.push(warning);
+    fn hold_outbox_for_review(&self, id: &str) -> Result<bool, BackendError> {
+        self.store
+            .with_transaction(|session| {
+                let Some(mut entry) = session.get_record::<OutboxRecord>(KIND_OUTBOX, id)? else {
+                    return Ok(false);
+                };
+                if entry.status.state != OutboxState::Pending || entry.status.review {
+                    return Ok(false);
                 }
-                if let Some(hold_id) = &hold
-                    && let Err(error) = self.store.release_attachment_hold(Some(hold_id))
-                {
-                    warnings.push(format!(
-                        "Sent copy completed, but attachment hold cleanup failed: {error}"
-                    ));
-                }
-                if let Err(error) = self.store.cleanup_uploads(now_ms()) {
-                    warnings.push(format!("Attachment cleanup failed: {error}"));
-                }
-                for address in entry
-                    .payload
-                    .to
-                    .iter()
-                    .flat_map(|value| value.split(','))
-                    .chain(
-                        entry
-                            .payload
-                            .cc
-                            .as_deref()
-                            .unwrap_or(&[])
-                            .iter()
-                            .flat_map(|value| value.split(',')),
-                    )
-                    .map(str::trim)
-                    .filter(|address| !address.is_empty())
-                {
-                    self.store
-                        .record_recent_recipient(&entry.status.account_id, address)?;
-                }
-                self.store.mark_outbox_sent(
-                    &entry.status.id,
-                    (!warnings.is_empty()).then(|| warnings.join(" ")),
-                )?;
-            }
-            Err(error) if error.rejected_before_acceptance() => {
-                if let Some(hold_id) = &hold {
-                    let _ = self.store.release_attachment_hold(Some(hold_id));
-                }
-                let _ = self.store.cleanup_uploads(now_ms());
-                self.store
-                    .mark_outbox_failed(&entry.status.id, Some(error.to_string()))?;
-            }
-            Err(error) => {
-                // Ambiguous transport outcomes deliberately retain the
-                // attachment hold. Automatic retry/recall would risk a duplicate.
-                self.store
-                    .mark_outbox_unknown(&entry.status.id, Some(error.to_string()))?;
-            }
-        }
-        Ok(())
+                entry.status.review = true;
+                entry.status.updated_at = now_ms();
+                session.put_record(KIND_OUTBOX, id, &entry)?;
+                Ok(true)
+            })
+            .map_err(BackendError::from)
     }
 
     fn emit_outbox(&self) {
@@ -2200,23 +2253,6 @@ fn failure_code_name(kind: SyncFailureKind) -> &'static str {
     }
 }
 
-fn payload_content(payload: &SendPayload) -> DraftContent {
-    DraftContent {
-        html: payload.html.clone(),
-        invitation: payload.invitation.clone(),
-        cc: payload.cc.clone(),
-        bcc: payload.bcc.clone(),
-        attachments: payload.attachments.clone(),
-        to: payload.to.clone(),
-        subject: payload.subject.clone(),
-        body: payload.body.clone(),
-        in_reply_to: payload.in_reply_to.clone(),
-        thread_id: payload.thread_id.clone(),
-        references: payload.references.clone(),
-        send_unknown: payload.send_unknown,
-    }
-}
-
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -2409,12 +2445,34 @@ mod tests {
                 account_id: draft.account_id.clone(),
                 content: draft.content(),
                 due_at: 0,
+                source_draft_id: draft.id.clone(),
+                source_revision: draft.revision,
+                schedule_at: None,
             })
             .expect("send command accepted");
+        let queue_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let outbox_id = loop {
+            if let Some(entry) = store
+                .list_outbox()
+                .expect("read outbox")
+                .into_iter()
+                .find(|entry| entry.status.source_draft_id == draft.id)
+            {
+                break entry.status.id;
+            }
+            assert!(
+                std::time::Instant::now() < queue_deadline,
+                "outbox entry was not queued"
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+        bridge
+            .send(BackendCommand::SendOutboxNow(outbox_id.clone()))
+            .expect("send-now command accepted");
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         loop {
             let state = store
-                .get_outbox("bridge-outbox-test")
+                .get_outbox(&outbox_id)
                 .expect("read outbox")
                 .map(|entry| entry.status.state);
             if state == Some(OutboxState::Sent) {
@@ -2425,7 +2483,7 @@ mod tests {
         }
         assert_eq!(
             store
-                .get_outbox("bridge-outbox-test")
+                .get_outbox(&outbox_id)
                 .expect("read outbox")
                 .expect("outbox exists")
                 .status
@@ -2758,6 +2816,619 @@ mod tests {
             store.save_account(&account).expect("mark account synced");
         }
         (store, dir)
+    }
+
+    fn backend_draft_content(subject: &str) -> DraftContent {
+        DraftContent {
+            html: None,
+            invitation: None,
+            cc: Some(vec!["cc@example.test".into()]),
+            bcc: Some(vec!["hidden@example.test".into()]),
+            attachments: None,
+            to: vec!["person@example.test".into()],
+            subject: subject.into(),
+            body: "Synthetic body".into(),
+            in_reply_to: None,
+            thread_id: None,
+            references: None,
+            send_unknown: None,
+        }
+    }
+
+    fn first_account_id(store: &MailStore) -> String {
+        store
+            .list_accounts()
+            .expect("accounts")
+            .first()
+            .expect("account")
+            .account
+            .id
+            .clone()
+    }
+
+    fn wait_until(mut check: impl FnMut() -> bool, message: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !check() {
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn expect_backend_error(bridge: &BackendBridge, needle: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "backend error was not reported: {needle}"
+            );
+            let Some(event) = bridge.recv_event(remaining) else {
+                continue;
+            };
+            if let BackendEvent::Notice {
+                kind: ToastKind::Error,
+                message,
+            } = event
+                && message.contains(needle)
+            {
+                return;
+            }
+        }
+    }
+
+    fn send_command(account_id: &str, draft: &Draft, schedule_at: Option<i64>) -> BackendCommand {
+        BackendCommand::SendMail {
+            outbox_id: format!("client-outbox-{}", uuid::Uuid::new_v4()),
+            account_id: account_id.into(),
+            content: draft.content(),
+            due_at: schedule_at.unwrap_or(0),
+            source_draft_id: draft.id.clone(),
+            source_revision: draft.revision,
+            schedule_at,
+        }
+    }
+
+    #[test]
+    fn checked_draft_save_enforces_revision_and_content_validation() {
+        let (store, dir) = synthetic_store("checked-draft-save");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let draft = store
+            .create_draft(&account_id, backend_draft_content("Checked draft"))
+            .expect("create draft");
+        let mut updated = draft.content();
+        updated.subject = "Checked draft updated".into();
+
+        bridge
+            .send(BackendCommand::SaveDraftChecked {
+                account_id: account_id.clone(),
+                draft_id: draft.id.clone(),
+                content: updated.clone(),
+                expected_revision: draft.revision + 9,
+            })
+            .expect("stale save command accepted");
+        expect_backend_error(&bridge, "changed before the write");
+        assert_eq!(
+            store
+                .get_draft(&account_id, &draft.id)
+                .expect("read draft")
+                .expect("draft exists")
+                .revision,
+            draft.revision
+        );
+
+        bridge
+            .send(BackendCommand::SaveDraftChecked {
+                account_id: account_id.clone(),
+                draft_id: draft.id.clone(),
+                content: updated,
+                expected_revision: draft.revision,
+            })
+            .expect("valid save command accepted");
+        wait_until(
+            || {
+                store
+                    .get_draft(&account_id, &draft.id)
+                    .expect("read draft")
+                    .is_some_and(|saved| saved.revision == draft.revision + 1)
+            },
+            "checked draft save was not committed",
+        );
+
+        let saved = store
+            .get_draft(&account_id, &draft.id)
+            .expect("read draft")
+            .expect("draft exists");
+        let mut invalid = saved.content();
+        invalid.subject = "x".repeat(999);
+        bridge
+            .send(BackendCommand::SaveDraftChecked {
+                account_id: account_id.clone(),
+                draft_id: draft.id.clone(),
+                content: invalid,
+                expected_revision: saved.revision,
+            })
+            .expect("invalid save command accepted");
+        expect_backend_error(&bridge, "Invalid draft request");
+        assert_eq!(
+            store
+                .get_draft(&account_id, &draft.id)
+                .expect("read draft")
+                .expect("draft exists")
+                .subject,
+            "Checked draft updated"
+        );
+    }
+
+    #[test]
+    fn checked_draft_delete_requires_unknown_confirmation() {
+        let (store, dir) = synthetic_store("checked-draft-delete");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let mut content = backend_draft_content("Unknown send");
+        content.send_unknown = Some(true);
+        let draft = store
+            .create_draft(&account_id, content)
+            .expect("create draft");
+
+        bridge
+            .send(BackendCommand::DeleteDraftChecked {
+                account_id: account_id.clone(),
+                draft_id: draft.id.clone(),
+                expected_revision: draft.revision,
+                confirm_unknown: false,
+            })
+            .expect("unconfirmed delete command accepted");
+        expect_backend_error(&bridge, "Confirm discarding");
+        assert!(
+            store
+                .get_draft(&account_id, &draft.id)
+                .expect("read draft")
+                .is_some()
+        );
+
+        bridge
+            .send(BackendCommand::DeleteDraftChecked {
+                account_id: account_id.clone(),
+                draft_id: draft.id.clone(),
+                expected_revision: draft.revision,
+                confirm_unknown: true,
+            })
+            .expect("confirmed delete command accepted");
+        wait_until(
+            || {
+                store
+                    .get_draft(&account_id, &draft.id)
+                    .expect("read draft")
+                    .is_none()
+            },
+            "confirmed draft delete was not committed",
+        );
+    }
+
+    #[test]
+    fn send_mail_binds_saved_source_revision_and_reuses_idempotent_entry() {
+        let (store, dir) = synthetic_store("outbox-idempotent");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let draft = store
+            .create_draft(&account_id, backend_draft_content("Idempotent send"))
+            .expect("create draft");
+        let command = send_command(&account_id, &draft, None);
+        bridge
+            .send(command.clone())
+            .expect("queue command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").len() == 1,
+            "outbox entry was not queued",
+        );
+        let queued = store.list_outbox().expect("read outbox")[0].status.clone();
+        assert_eq!(queued.source_draft_id, draft.id);
+        assert_eq!(queued.source_revision, draft.revision);
+        assert_eq!(queued.account_id, account_id);
+
+        bridge
+            .send(command)
+            .expect("duplicate queue command accepted");
+        let mut stale = send_command(&account_id, &draft, None);
+        if let BackendCommand::SendMail {
+            source_revision, ..
+        } = &mut stale
+        {
+            *source_revision += 1;
+        }
+        bridge.send(stale).expect("stale queue command accepted");
+        expect_backend_error(&bridge, "changed before the write");
+        let entries = store.list_outbox().expect("read outbox");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status.id, queued.id);
+    }
+
+    #[test]
+    fn send_outbox_now_uses_service_and_records_bcc_recipients() {
+        let (store, dir) = synthetic_store("send-now-recipients");
+        let transport = Arc::new(MockTransport::new());
+        transport.push_send_result(Ok(emc2_mail::SendResult {
+            message_id: Some("synthetic-message".into()),
+            sent_copy_warning: Some("Sent copy failed. Do not resend.".into()),
+        }));
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let account_id = first_account_id(&store);
+        let draft = store
+            .create_draft(&account_id, backend_draft_content("Recipient memory"))
+            .expect("create draft");
+        bridge
+            .send(send_command(&account_id, &draft, None))
+            .expect("queue command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").len() == 1,
+            "outbox entry was not queued",
+        );
+        let outbox_id = store.list_outbox().expect("read outbox")[0]
+            .status
+            .id
+            .clone();
+        bridge
+            .send(BackendCommand::SendOutboxNow(outbox_id.clone()))
+            .expect("send-now command accepted");
+        wait_until(
+            || {
+                store
+                    .get_outbox(&outbox_id)
+                    .expect("read outbox")
+                    .is_some_and(|entry| entry.status.state == OutboxState::Sent)
+            },
+            "outbox entry was not sent",
+        );
+        let entry = store
+            .get_outbox(&outbox_id)
+            .expect("read outbox")
+            .expect("outbox exists");
+        assert_eq!(
+            entry.status.warning.as_deref(),
+            Some("Sent copy failed. Do not resend.")
+        );
+        assert!(
+            store
+                .get_draft(&account_id, &draft.id)
+                .expect("read draft")
+                .is_none(),
+            "sent source draft is removed"
+        );
+        let recipients = store
+            .list_recent_recipients(Some(&account_id))
+            .expect("recent recipients");
+        for expected in [
+            "person@example.test",
+            "cc@example.test",
+            "hidden@example.test",
+        ] {
+            assert!(
+                recipients
+                    .iter()
+                    .any(|recipient| recipient.email == expected),
+                "missing recent recipient {expected}"
+            );
+        }
+        assert_eq!(
+            transport
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, emc2_mail::MockCall::Send { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn reschedule_and_discard_outbox_commands_use_store_state_machine() {
+        let (store, dir) = synthetic_store("outbox-reschedule-discard");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let draft = store
+            .create_draft(&account_id, backend_draft_content("Scheduled review"))
+            .expect("create draft");
+        let schedule_at = now_ms() + 60_000;
+        bridge
+            .send(send_command(&account_id, &draft, Some(schedule_at)))
+            .expect("schedule command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").len() == 1,
+            "scheduled entry was not queued",
+        );
+        let outbox_id = store.list_outbox().expect("read outbox")[0]
+            .status
+            .id
+            .clone();
+        assert_eq!(store.recover_pending_on_restart().expect("hold"), 1);
+        let rescheduled_at = schedule_at + 60_000;
+        bridge
+            .send(BackendCommand::RescheduleOutbox {
+                id: outbox_id.clone(),
+                schedule_at: rescheduled_at,
+            })
+            .expect("reschedule command accepted");
+        wait_until(
+            || {
+                store
+                    .get_outbox(&outbox_id)
+                    .expect("read outbox")
+                    .is_some_and(|entry| {
+                        !entry.status.review
+                            && entry.status.due_at == rescheduled_at
+                            && entry.status.scheduled_for == Some(rescheduled_at)
+                    })
+            },
+            "reschedule was not committed",
+        );
+        let entry = store
+            .get_outbox(&outbox_id)
+            .expect("read outbox")
+            .expect("outbox exists");
+        assert_eq!(entry.draft.subject, "Scheduled review");
+        assert_eq!(entry.payload.subject, "Scheduled review");
+
+        bridge
+            .send(BackendCommand::DiscardOutbox {
+                id: outbox_id.clone(),
+                confirm_unknown: false,
+            })
+            .expect("discard command accepted");
+        wait_until(
+            || store.get_outbox(&outbox_id).expect("read outbox").is_none(),
+            "discard was not committed",
+        );
+        assert!(
+            store
+                .get_draft(&account_id, &draft.id)
+                .expect("read draft")
+                .is_none(),
+            "discard removes the unsent source draft"
+        );
+    }
+
+    #[test]
+    fn discard_outbox_unknown_requires_explicit_confirmation() {
+        let (store, dir) = synthetic_store("outbox-discard-unknown");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let draft = store
+            .create_draft(&account_id, backend_draft_content("Unknown discard"))
+            .expect("create draft");
+        let schedule_at = now_ms() + 60_000;
+        bridge
+            .send(send_command(&account_id, &draft, Some(schedule_at)))
+            .expect("queue command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").len() == 1,
+            "outbox entry was not queued",
+        );
+        let outbox_id = store.list_outbox().expect("read outbox")[0]
+            .status
+            .id
+            .clone();
+        store
+            .mark_outbox_submitting(&outbox_id)
+            .expect("mark submitting");
+        store
+            .mark_outbox_unknown(&outbox_id, Some("synthetic uncertain send".into()))
+            .expect("mark unknown");
+
+        bridge
+            .send(BackendCommand::DiscardOutbox {
+                id: outbox_id.clone(),
+                confirm_unknown: false,
+            })
+            .expect("unconfirmed discard command accepted");
+        expect_backend_error(&bridge, "Confirm discarding");
+        assert!(store.get_outbox(&outbox_id).expect("read outbox").is_some());
+
+        bridge
+            .send(BackendCommand::DiscardOutbox {
+                id: outbox_id.clone(),
+                confirm_unknown: true,
+            })
+            .expect("confirmed discard command accepted");
+        wait_until(
+            || store.get_outbox(&outbox_id).expect("read outbox").is_none(),
+            "confirmed unknown discard was not committed",
+        );
+    }
+
+    #[test]
+    fn outbox_tick_gap_rule_holds_backwards_or_stalled_clocks() {
+        assert!(!outbox_tick_gap_requires_review(10_000, 12_000));
+        assert!(outbox_tick_gap_requires_review(10_000, 12_001));
+        assert!(outbox_tick_gap_requires_review(10_000, 9_999));
+    }
+
+    #[test]
+    fn offline_due_schedule_is_held_and_reconnect_does_not_rearm_it() {
+        let (store, dir) = synthetic_store("outbox-offline-hold");
+        let transport = Arc::new(MockTransport::new());
+        let online = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let check_online = Arc::clone(&online);
+        let online_check: OnlineCheck =
+            Arc::new(move || check_online.load(std::sync::atomic::Ordering::SeqCst));
+        let bridge = BackendBridge::with_shared_store_parts(
+            Arc::clone(&store),
+            dir,
+            transport.clone(),
+            None,
+            Arc::new(LoopbackGmailOAuth::new()),
+            online_check,
+        );
+        let account_id = first_account_id(&store);
+        let draft = store
+            .create_draft(&account_id, backend_draft_content("Offline schedule"))
+            .expect("create draft");
+        let schedule_at = now_ms() + 600;
+        bridge
+            .send(send_command(&account_id, &draft, Some(schedule_at)))
+            .expect("schedule command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").len() == 1,
+            "scheduled entry was not queued",
+        );
+        let outbox_id = store.list_outbox().expect("read outbox")[0]
+            .status
+            .id
+            .clone();
+        wait_until(
+            || {
+                store
+                    .get_outbox(&outbox_id)
+                    .expect("read outbox")
+                    .is_some_and(|entry| entry.status.review)
+            },
+            "offline schedule was not held",
+        );
+        assert!(
+            transport
+                .calls()
+                .iter()
+                .all(|call| !matches!(call, emc2_mail::MockCall::Send { .. })),
+            "offline schedule reached the provider"
+        );
+
+        online.store(true, std::sync::atomic::Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(600));
+        assert!(
+            transport
+                .calls()
+                .iter()
+                .all(|call| !matches!(call, emc2_mail::MockCall::Send { .. })),
+            "reconnect rearmed a held schedule"
+        );
+        let rescheduled_at = now_ms() + 500;
+        bridge
+            .send(BackendCommand::RescheduleOutbox {
+                id: outbox_id.clone(),
+                schedule_at: rescheduled_at,
+            })
+            .expect("reschedule command accepted");
+        wait_until(
+            || {
+                store
+                    .get_outbox(&outbox_id)
+                    .expect("read outbox")
+                    .is_some_and(|entry| entry.status.state == OutboxState::Sent)
+            },
+            "explicitly rescheduled mail was not sent",
+        );
+        assert_eq!(
+            transport
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, emc2_mail::MockCall::Send { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_save_maps_client_draft_id_to_canonical_source_binding() {
+        let (store, dir) = synthetic_store("legacy-draft-alias");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let content = backend_draft_content("Legacy client draft");
+        let client_draft = Draft {
+            calendar_context: None,
+            id: "local-draft-under-test".into(),
+            account_id: account_id.clone(),
+            revision: 1,
+            updated_at: now_ms(),
+            send_unknown: false,
+            html: content.html.clone(),
+            invitation: content.invitation.clone(),
+            cc: content.cc.clone(),
+            bcc: content.bcc.clone(),
+            attachments: content.attachments.clone(),
+            to: content.to.clone(),
+            subject: content.subject.clone(),
+            body: content.body.clone(),
+            in_reply_to: content.in_reply_to.clone(),
+            thread_id: content.thread_id.clone(),
+            references: content.references.clone(),
+        };
+        bridge
+            .send(BackendCommand::SaveDraft(client_draft.clone()))
+            .expect("legacy save command accepted");
+        wait_until(
+            || {
+                store
+                    .list_records::<Draft>(KIND_DRAFT)
+                    .expect("list drafts")
+                    .iter()
+                    .any(|draft| draft.subject == "Legacy client draft")
+            },
+            "legacy draft was not created",
+        );
+        let canonical = store
+            .list_records::<Draft>(KIND_DRAFT)
+            .expect("list drafts")
+            .into_iter()
+            .find(|draft| draft.subject == "Legacy client draft")
+            .expect("canonical draft");
+        assert_ne!(canonical.id, client_draft.id);
+
+        bridge
+            .send(BackendCommand::SendMail {
+                outbox_id: "legacy-client-outbox".into(),
+                account_id: account_id.clone(),
+                content: client_draft.content(),
+                due_at: 0,
+                source_draft_id: client_draft.id.clone(),
+                source_revision: client_draft.revision,
+                schedule_at: None,
+            })
+            .expect("queue command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").len() == 1,
+            "outbox entry was not queued",
+        );
+        let entries = store.list_outbox().expect("read outbox");
+        assert_eq!(entries[0].status.source_draft_id, canonical.id);
+        assert_eq!(entries[0].status.source_revision, canonical.revision);
+
+        bridge
+            .send(BackendCommand::CancelOutbox("legacy-client-outbox".into()))
+            .expect("legacy cancel command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").is_empty(),
+            "legacy client outbox id did not cancel the canonical entry",
+        );
+        assert!(
+            store
+                .get_draft(&account_id, &canonical.id)
+                .expect("read draft")
+                .is_some(),
+            "cancel restores the canonical source draft"
+        );
     }
 
     #[test]

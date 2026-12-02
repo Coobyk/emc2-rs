@@ -855,13 +855,37 @@ pub enum BackendCommand {
     DeleteRule(String),
     SaveDraft(Draft),
     DeleteDraft(String),
+    SaveDraftChecked {
+        account_id: String,
+        draft_id: String,
+        content: DraftContent,
+        expected_revision: u32,
+    },
+    DeleteDraftChecked {
+        account_id: String,
+        draft_id: String,
+        expected_revision: u32,
+        confirm_unknown: bool,
+    },
     SendMail {
         outbox_id: String,
         account_id: String,
         content: DraftContent,
         due_at: i64,
+        source_draft_id: String,
+        source_revision: u32,
+        schedule_at: Option<i64>,
     },
     CancelOutbox(String),
+    RescheduleOutbox {
+        id: String,
+        schedule_at: i64,
+    },
+    DiscardOutbox {
+        id: String,
+        confirm_unknown: bool,
+    },
+    SendOutboxNow(String),
     ConnectAccount {
         provider: Provider,
         email: String,
@@ -2314,8 +2338,6 @@ impl AppState {
                 } else {
                     self.drafts.push(draft.clone());
                 }
-                self.pending_commands
-                    .push(BackendCommand::SaveDraft(draft.clone()));
                 self.compose = Some(ComposeState::from_draft(&draft));
             }
         }
@@ -2488,6 +2510,9 @@ impl AppState {
             account_id: draft.account_id.clone(),
             content: draft.content(),
             due_at,
+            source_draft_id: draft.id.clone(),
+            source_revision: draft.revision,
+            schedule_at: scheduled_for,
         });
         self.push_toast(
             "Send scheduled",
