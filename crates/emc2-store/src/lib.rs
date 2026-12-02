@@ -21,9 +21,8 @@ pub use error::StoreError;
 pub use key::{
     CurrentKeyRecord, DesktopPlatform, KeySource, KeyringSafeStorage, SafeStorageAdapter,
     canonical_data_key, commit_current_key_record, encode_key_for_environment,
-    explicit_key_from_env_value, load_keyring_key, load_or_create_keyring_key,
-    parse_current_key_record, protected_key_digest, read_current_key_record, resolve_data_key,
-    resolve_desktop_data_key, save_keyring_key,
+    explicit_key_from_env_value, parse_current_key_record, protected_key_digest,
+    read_current_key_record, resolve_data_key, resolve_desktop_data_key,
 };
 pub use maintenance::{CompactionReport, MaintenanceState, StorageStats};
 pub use proposals::proposal_content_digest;

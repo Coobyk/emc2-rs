@@ -43,15 +43,19 @@ pub trait SafeStorageAdapter {
     fn decrypt_string(&self, ciphertext: &[u8]) -> Result<String, StoreError>;
 }
 
-const KEYRING_WRAPPED_KEY_PREFIX: &[u8] = b"emc2-keyring-aes256gcm-v1:";
+const KEYRING_WRAPPED_KEY_PREFIX_V1: &[u8] = b"emc2-keyring-aes256gcm-v1:";
+const KEYRING_WRAPPED_KEY_PREFIX_V2: &[u8] = b"emc2-keyring-aes256gcm-v2:";
 
 /// Safe-storage implementation backed by the operating-system credential store.
 ///
-/// The OS store holds only a random 32-byte wrapping key for this profile.
-/// `encrypt_string` output is ASCII: the version prefix above, followed by
-/// base64(iv[12] || tag[16] || ciphertext) for the plaintext encrypted with
-/// AES-256-GCM under that wrapping key. The mail data key remains inside that
-/// authenticated plaintext and is never written to `key.protected` directly.
+/// Every new protected payload receives a fresh random wrapping key in a fresh
+/// random credential-store account. Version 2 embeds that public account
+/// identifier in the payload, so concurrently started processes cannot
+/// overwrite one another's wrapping key. `encrypt_string` output is ASCII:
+/// the version prefix, the wrapping-key identifier, and base64(iv[12] ||
+/// tag[16] || ciphertext) for plaintext encrypted with AES-256-GCM. The mail
+/// data key remains inside that authenticated plaintext and is never written
+/// to `key.protected` directly.
 pub struct KeyringSafeStorage {
     data_dir: PathBuf,
 }
@@ -63,14 +67,12 @@ impl KeyringSafeStorage {
         }
     }
 
-    fn load_or_create_wrapping_key(&self) -> Result<DataKey, StoreError> {
-        if let Some(key) = load_keyring_key(&self.data_dir)? {
-            return Ok(key);
-        }
+    fn create_wrapping_key(&self) -> Result<(String, DataKey), StoreError> {
+        let account = format!("mail-wrap-{}", Uuid::new_v4().simple());
         let key = generate_key();
-        save_keyring_key(&self.data_dir, &key)?;
-        match load_keyring_key(&self.data_dir)? {
-            Some(saved) if saved == key => Ok(key),
+        save_keyring_key_for_account(&account, &key)?;
+        match load_keyring_key_for_account(&account)? {
+            Some(saved) if saved == key => Ok((account, key)),
             _ => Err(StoreError::Keyring(
                 "OS credential-store readback did not return the saved wrapping key".into(),
             )),
@@ -78,24 +80,63 @@ impl KeyringSafeStorage {
     }
 }
 
-fn encrypt_keyring_payload(wrapping_key: &DataKey, plaintext: &str) -> Result<Vec<u8>, StoreError> {
-    let encrypted = encrypt_bytes(wrapping_key, plaintext.as_bytes())?;
-    let mut output = Vec::with_capacity(KEYRING_WRAPPED_KEY_PREFIX.len() + encrypted.len());
-    output.extend_from_slice(KEYRING_WRAPPED_KEY_PREFIX);
-    output.extend_from_slice(encrypted.as_bytes());
-    Ok(output)
+fn valid_wrapping_key_account(account: &str) -> bool {
+    account.len() == 42
+        && account.starts_with("mail-wrap-")
+        && account[10..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn decrypt_keyring_payload(
+fn encrypt_keyring_payload_v2(
+    account: &str,
+    wrapping_key: &DataKey,
+    plaintext: &str,
+) -> Result<Vec<u8>, StoreError> {
+    if !valid_wrapping_key_account(account) {
+        return Err(StoreError::InvalidKey);
+    }
+    let encrypted = encrypt_bytes(wrapping_key, plaintext.as_bytes())?;
+    if KEYRING_WRAPPED_KEY_PREFIX_V2.len() + account.len() + 1 + encrypted.len() > MAX_KEY_PAYLOAD {
+        return Err(StoreError::InvalidKey);
+    }
+    let mut payload = KEYRING_WRAPPED_KEY_PREFIX_V2.to_vec();
+    payload.extend_from_slice(account.as_bytes());
+    payload.push(b':');
+    payload.extend_from_slice(encrypted.as_bytes());
+    Ok(payload)
+}
+
+fn parse_keyring_payload_v2(ciphertext: &[u8]) -> Result<(&str, &str), StoreError> {
+    let encoded = ciphertext
+        .strip_prefix(KEYRING_WRAPPED_KEY_PREFIX_V2)
+        .ok_or(StoreError::InvalidKey)?;
+    let encoded = std::str::from_utf8(encoded).map_err(|_| StoreError::InvalidKey)?;
+    let (account, payload) = encoded.split_once(':').ok_or(StoreError::InvalidKey)?;
+    if !valid_wrapping_key_account(account) || payload.is_empty() || payload.len() > MAX_KEY_PAYLOAD
+    {
+        return Err(StoreError::InvalidKey);
+    }
+    Ok((account, payload))
+}
+
+fn decrypt_keyring_payload_with_key(
+    wrapping_key: &DataKey,
+    encoded: &str,
+) -> Result<String, StoreError> {
+    let plaintext = decrypt_bytes(wrapping_key, encoded)?;
+    String::from_utf8(plaintext).map_err(|_| StoreError::InvalidKey)
+}
+
+fn decrypt_keyring_payload_v1(
     wrapping_key: &DataKey,
     ciphertext: &[u8],
 ) -> Result<String, StoreError> {
     let encoded = ciphertext
-        .strip_prefix(KEYRING_WRAPPED_KEY_PREFIX)
+        .strip_prefix(KEYRING_WRAPPED_KEY_PREFIX_V1)
         .ok_or(StoreError::InvalidKey)?;
     let encoded = std::str::from_utf8(encoded).map_err(|_| StoreError::InvalidKey)?;
-    let plaintext = decrypt_bytes(wrapping_key, encoded)?;
-    String::from_utf8(plaintext).map_err(|_| StoreError::InvalidKey)
+    decrypt_keyring_payload_with_key(wrapping_key, encoded)
 }
 
 impl SafeStorageAdapter for KeyringSafeStorage {
@@ -117,15 +158,26 @@ impl SafeStorageAdapter for KeyringSafeStorage {
     }
 
     fn encrypt_string(&self, plaintext: &str) -> Result<Vec<u8>, StoreError> {
-        let wrapping_key = self.load_or_create_wrapping_key()?;
-        encrypt_keyring_payload(&wrapping_key, plaintext)
+        let (account, wrapping_key) = self.create_wrapping_key()?;
+        encrypt_keyring_payload_v2(&account, &wrapping_key, plaintext)
     }
 
     fn decrypt_string(&self, ciphertext: &[u8]) -> Result<String, StoreError> {
+        if ciphertext.starts_with(KEYRING_WRAPPED_KEY_PREFIX_V2) {
+            let (account, encoded) = parse_keyring_payload_v2(ciphertext)?;
+            let wrapping_key = load_keyring_key_for_account(account)?.ok_or_else(|| {
+                StoreError::Keyring("the OS credential-store wrapping key is missing".into())
+            })?;
+            return decrypt_keyring_payload_with_key(&wrapping_key, encoded);
+        }
+        // Version 1 used one path-derived credential entry. It remains readable
+        // for profiles created by early development builds, while all new
+        // payloads use per-payload credential entries that concurrent creation
+        // cannot overwrite.
         let wrapping_key = load_keyring_key(&self.data_dir)?.ok_or_else(|| {
             StoreError::Keyring("the OS credential-store wrapping key is missing".into())
         })?;
-        decrypt_keyring_payload(&wrapping_key, ciphertext)
+        decrypt_keyring_payload_v1(&wrapping_key, ciphertext)
     }
 }
 
@@ -175,7 +227,7 @@ fn keyring_entry(data_dir: &Path) -> Result<keyring::Entry, StoreError> {
 
 /// Read a key previously saved in the operating-system credential store.
 /// `Ok(None)` means no entry exists; malformed entries are explicit errors.
-pub fn load_keyring_key(data_dir: &Path) -> Result<Option<DataKey>, StoreError> {
+fn load_keyring_key(data_dir: &Path) -> Result<Option<DataKey>, StoreError> {
     let entry = keyring_entry(data_dir)?;
     match entry.get_secret() {
         Ok(bytes) => {
@@ -187,27 +239,27 @@ pub fn load_keyring_key(data_dir: &Path) -> Result<Option<DataKey>, StoreError> 
     }
 }
 
-/// Save a 32-byte key in the operating-system credential store for a desktop
-/// profile. Callers choose their own profile-specific data directory.
-pub fn save_keyring_key(data_dir: &Path, key: &DataKey) -> Result<(), StoreError> {
-    keyring_entry(data_dir)?
-        .set_secret(key.bytes())
+fn keyring_entry_for_account(account: &str) -> Result<keyring::Entry, StoreError> {
+    keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|error| StoreError::Keyring(error.to_string()))
 }
 
-/// Desktop-profile helper: use an existing OS-credential key, or create one
-/// only for a fresh profile. An existing `mail.sqlite` without its original
-/// key is never replaced, reset or re-keyed silently.
-pub fn load_or_create_keyring_key(data_dir: &Path) -> Result<(DataKey, KeySource), StoreError> {
-    if let Some(key) = load_keyring_key(data_dir)? {
-        return Ok((key, KeySource::Keyring));
+fn load_keyring_key_for_account(account: &str) -> Result<Option<DataKey>, StoreError> {
+    let entry = keyring_entry_for_account(account)?;
+    match entry.get_secret() {
+        Ok(bytes) => {
+            let bytes: [u8; 32] = bytes.try_into().map_err(|_| StoreError::InvalidKey)?;
+            Ok(Some(DataKey::from_bytes(bytes)))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(StoreError::Keyring(error.to_string())),
     }
-    if database_path(data_dir).exists() {
-        return Err(StoreError::MissingKey);
-    }
-    let key = generate_key();
-    save_keyring_key(data_dir, &key)?;
-    Ok((key, KeySource::Keyring))
+}
+
+fn save_keyring_key_for_account(account: &str, key: &DataKey) -> Result<(), StoreError> {
+    keyring_entry_for_account(account)?
+        .set_secret(key.bytes())
+        .map_err(|error| StoreError::Keyring(error.to_string()))
 }
 
 fn read_local_key(path: &Path) -> Result<DataKey, StoreError> {
@@ -342,12 +394,24 @@ fn write_private_atomic(path: &Path, bytes: &[u8], fail_if_exists: bool) -> Resu
             .and_then(|_| file.sync_all())
             .map_err(StoreError::io(temporary.clone()))?;
         drop(file);
-        if fail_if_exists && path.exists() {
-            return Err(StoreError::conflict(
-                "The protected-key identity record already exists.",
-            ));
+        if fail_if_exists {
+            // A hard-link creation is the atomic no-replace operation available
+            // in std on the supported desktop platforms. Unlike check-then-rename,
+            // a concurrent loser cannot replace the winner's identity record.
+            match fs::hard_link(&temporary, path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&temporary);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(StoreError::conflict(
+                        "The protected-key identity record already exists.",
+                    ));
+                }
+                Err(error) => return Err(StoreError::io(path.to_path_buf())(error)),
+            }
+        } else {
+            fs::rename(&temporary, path).map_err(StoreError::io(path.to_path_buf()))?;
         }
-        fs::rename(&temporary, path).map_err(StoreError::io(path.to_path_buf()))?;
         Ok(())
     })();
     if write_result.is_err() {
@@ -520,25 +584,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyring_payload_format_round_trips_and_rejects_tampering() {
+    fn keyring_v2_payload_round_trips_and_rejects_tampering() {
         let wrapping_key = generate_key();
         let plaintext = generate_key().to_base64();
-        let payload = encrypt_keyring_payload(&wrapping_key, &plaintext).unwrap();
-        assert!(payload.starts_with(KEYRING_WRAPPED_KEY_PREFIX));
+        let account = format!("mail-wrap-{}", Uuid::new_v4().simple());
+        let payload = encrypt_keyring_payload_v2(&account, &wrapping_key, &plaintext).unwrap();
+        assert!(payload.starts_with(KEYRING_WRAPPED_KEY_PREFIX_V2));
         assert!(!String::from_utf8_lossy(&payload).contains(plaintext.as_str()));
+        let (saved_account, encoded) = parse_keyring_payload_v2(&payload).unwrap();
+        assert_eq!(saved_account, account);
         assert_eq!(
-            decrypt_keyring_payload(&wrapping_key, &payload).unwrap(),
+            decrypt_keyring_payload_with_key(&wrapping_key, encoded).unwrap(),
             plaintext
         );
 
-        let encoded = std::str::from_utf8(&payload[KEYRING_WRAPPED_KEY_PREFIX.len()..]).unwrap();
-        let mut wire = BASE64.decode(encoded).unwrap();
-        let last = wire.len() - 1;
-        wire[last] ^= 1;
-        let mut tampered = KEYRING_WRAPPED_KEY_PREFIX.to_vec();
-        tampered.extend_from_slice(BASE64.encode(wire).as_bytes());
-        assert!(decrypt_keyring_payload(&wrapping_key, &tampered).is_err());
-        assert!(decrypt_keyring_payload(&wrapping_key, &payload[1..]).is_err());
-        assert!(decrypt_keyring_payload(&generate_key(), &payload).is_err());
+        let mut tampered = payload.clone();
+        let index = tampered.len() - 2;
+        tampered[index] = if tampered[index] == b'A' { b'B' } else { b'A' };
+        let (_, encoded) = parse_keyring_payload_v2(&tampered).unwrap();
+        assert!(decrypt_keyring_payload_with_key(&wrapping_key, encoded).is_err());
+        assert!(decrypt_keyring_payload_with_key(&generate_key(), encoded).is_err());
+        assert!(parse_keyring_payload_v2(&payload[1..]).is_err());
+        assert!(
+            encrypt_keyring_payload_v2("mail-wrap-not-a-uuid", &wrapping_key, &plaintext).is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_keyring_v1_payload_remains_decryptable() {
+        let wrapping_key = generate_key();
+        let plaintext = generate_key().to_base64();
+        let encoded = encrypt_bytes(&wrapping_key, plaintext.as_bytes()).unwrap();
+        let mut payload = KEYRING_WRAPPED_KEY_PREFIX_V1.to_vec();
+        payload.extend_from_slice(encoded.as_bytes());
+        assert_eq!(
+            decrypt_keyring_payload_v1(&wrapping_key, &payload).unwrap(),
+            plaintext
+        );
+        assert!(decrypt_keyring_payload_v1(&generate_key(), &payload).is_err());
     }
 }
