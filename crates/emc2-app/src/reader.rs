@@ -1,9 +1,10 @@
-use chrono::{TimeZone, Utc};
+use chrono::{Local, TimeZone, Utc};
 use emc2_core::{
-    CASCADE_ATTRIBUTE, Commitment, CommitmentChange, CommitmentStatus, Mail, MailContentNode,
-    MailInvitation, PlainTextBlock, Unsubscribe, conversation_gaps, conversation_members,
-    embedded_attachment, image_source, inbox_tab, is_formatted_content, mail_link, mail_style,
-    parse_plain_text_quotes, parse_styled_mail_content, private_mail_link, renders_formatted,
+    CASCADE_ATTRIBUTE, Commitment, CommitmentChange, CommitmentStatus, INBOX_TABS, InboxTab, Mail,
+    MailContentNode, MailHandledBy, MailInvitation, PlainTextBlock, Provider, Unsubscribe,
+    conversation_gaps, conversation_members, embedded_attachment, image_source, inbox_tab,
+    is_formatted_content, mail_link, mail_style, parse_plain_text_quotes,
+    parse_styled_mail_content, private_mail_link, renders_formatted,
 };
 use rune::{
     Align, Color, El, FileDialogOptions, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
@@ -13,10 +14,12 @@ use rune_kit::Kit;
 
 use crate::compose;
 use crate::icons;
-use crate::state::{AppState, BackendCommand, DialogKind, embedded_image_key};
+use crate::state::{
+    AppState, BackendCommand, DialogKind, MailView, NavRoute, ReaderToolbarMode, embedded_image_key,
+};
 use crate::theme::{Emc2Theme, RADIUS_CONTROL, READER_MEASURE};
 
-pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit, full_width: bool) -> El {
     let Some(open_id) = state.open_mail_id.as_deref() else {
         return col().key("reader-empty");
     };
@@ -39,36 +42,71 @@ pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .fill(theme.surface)
-        .child(reader_toolbar(theme, open_mail))
+        .child(reader_toolbar(state, theme, open_mail, full_width))
         .child(reader_scroll(state, theme, kit, open_mail, conversation))
 }
 
-fn reader_toolbar(theme: &Emc2Theme, mail: &Mail) -> El {
-    let id = mail.id.clone();
-    let mut left = row().center_y().gap(3.0);
-    for (glyph, key, label, action) in [
-        (&icons::ARCHIVE, "reader-archive", "Archive", 0usize),
-        (&icons::HANDLED, "reader-handled", "Handled", 1),
-        (&icons::TRASH, "reader-trash", "Trash", 2),
-        (&icons::SNOOZED, "reader-snooze", "Snooze", 3),
-        (&icons::REPLY, "reader-reply", "Reply", 4),
-        (&icons::MORE, "reader-more", "More email actions", 5),
-    ] {
-        let action_id = id.clone();
-        left = left.child(toolbar_button(
-            theme,
-            glyph,
-            key,
-            label,
-            move |s: &mut AppState| match action {
-                0 => s.archive_mail(&action_id),
-                1 => s.mark_handled(&action_id),
-                2 => s.move_to_trash(&action_id),
-                3 => s.dialog = Some(DialogKind::Snooze(action_id.clone())),
-                4 => s.open_reply(&action_id, false, true),
-                _ => s.dialog = Some(DialogKind::ReaderMoreMenu(action_id.clone())),
-            },
-        ));
+fn reader_toolbar(state: &AppState, theme: &Emc2Theme, mail: &Mail, full_width: bool) -> El {
+    let mode = if full_width {
+        state.reader_toolbar_mode
+    } else {
+        ReaderToolbarMode::CompactOneRow
+    };
+    let labelled = full_width && mode != ReaderToolbarMode::CompactOneRow;
+    let show_tabs =
+        full_width && mode != ReaderToolbarMode::ActionsOnly && reader_shows_inbox_tabs(state);
+    let (left, right) = reader_action_groups(state, theme, mail, labelled);
+
+    if full_width && mode == ReaderToolbarMode::CompactOneRow && show_tabs {
+        return row()
+            .key("reader-toolbar")
+            .w_full()
+            .min_h(44.0)
+            .px(12.0)
+            .py(4.0)
+            .center_y()
+            .flex_wrap()
+            .gap(4.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
+            .border_layout()
+            .child(reader_category_tabs(state, theme))
+            .child(
+                row()
+                    .key("reader-actions")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(36.0)
+                    .center_y()
+                    .pl(8.0)
+                    .child(left)
+                    .child(rune::spacer())
+                    .child(right),
+            );
+    }
+
+    if full_width && mode == ReaderToolbarMode::TwoRows {
+        let mut bar = col().key("reader-toolbar").w_full();
+        if show_tabs {
+            bar = bar.child(
+                reader_category_tabs(state, theme)
+                    .h(44.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
+                    .border_layout(),
+            );
+        }
+        return bar.child(
+            row()
+                .key("reader-actions")
+                .w_full()
+                .h(44.0)
+                .px(12.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
+                .border_layout()
+                .child(left)
+                .child(rune::spacer())
+                .child(right),
+        );
     }
 
     row()
@@ -81,38 +119,247 @@ fn reader_toolbar(theme: &Emc2Theme, mail: &Mail) -> El {
         .border_layout()
         .child(left)
         .child(rune::spacer())
-        .child(
-            row()
-                .center_y()
-                .gap(3.0)
-                .child(toolbar_button(
-                    theme,
-                    &icons::CHEVRON_LEFT,
-                    "reader-previous",
-                    "Previous",
-                    {
-                        let id = id.clone();
-                        move |s: &mut AppState| open_adjacent(s, &id, false)
-                    },
-                ))
-                .child(toolbar_button(
-                    theme,
-                    &icons::CHEVRON_RIGHT,
-                    "reader-next",
-                    "Next",
-                    {
-                        let id = id.clone();
-                        move |s: &mut AppState| open_adjacent(s, &id, true)
-                    },
-                ))
-                .child(toolbar_button(
-                    theme,
-                    &icons::CLOSE,
-                    "reader-close",
-                    "Close",
-                    |s: &mut AppState| s.close_reader(),
-                )),
-        )
+        .child(right)
+}
+
+fn reader_shows_inbox_tabs(state: &AppState) -> bool {
+    matches!(state.route, NavRoute::Mail(MailView::Inbox)) && state.search_applied.trim().is_empty()
+}
+
+fn reader_category_tabs(state: &AppState, theme: &Emc2Theme) -> El {
+    let mut tabs = row().key("reader-categories").center_y().gap(2.0);
+    for (index, meta) in INBOX_TABS.iter().enumerate() {
+        tabs = tabs.child(reader_tab_button(state, theme, meta.id, index));
+    }
+    tabs
+}
+
+fn reader_tab_button(state: &AppState, theme: &Emc2Theme, tab: InboxTab, index: usize) -> El {
+    let active = state.inbox_tab == tab;
+    let unread_count = state.inbox_tab_unread_count(tab);
+    let meta = INBOX_TABS
+        .iter()
+        .find(|meta| meta.id == tab)
+        .expect("inbox tab metadata");
+    let hue = theme.tab_colors[index % theme.tab_colors.len()];
+    let glyph = match tab {
+        InboxTab::Primary => &icons::TAB_PRIMARY,
+        InboxTab::Social => &icons::TAB_SOCIAL,
+        InboxTab::Promotions => &icons::TAB_PROMOTIONS,
+        InboxTab::Newsletters => &icons::TAB_NEWSLETTERS,
+        InboxTab::Transactions => &icons::TAB_TRANSACTIONS,
+        InboxTab::Updates => &icons::TAB_UPDATES,
+    };
+    let mut button = row()
+        .key(format!("reader-tab-{}", reader_tab_slug(tab)))
+        .role("tab")
+        .label(meta.label)
+        .focusable(true)
+        .h(32.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(RADIUS_CONTROL)
+        .fill(if active {
+            theme.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(theme.hover)
+        .on_press(move |s: &mut AppState| {
+            s.close_reader();
+            s.cursor_mail_id = None;
+            s.set_inbox_tab_nav(tab);
+        })
+        .child(icon(glyph, 15.0).color(hue).a11y_hidden());
+    button = button.child(
+        text(meta.label)
+            .font(TextStyle::new(12.5, if active { 600.0 } else { 400.0 }))
+            .color(if active {
+                theme.text
+            } else {
+                theme.text_secondary
+            })
+            .truncate()
+            .a11y_hidden(),
+    );
+    if unread_count > 0 {
+        button = button.child(
+            el().h(18.0)
+                .px(5.0)
+                .center()
+                .radius(9.0)
+                .fill(if active {
+                    theme.accent_soft
+                } else {
+                    theme.hover
+                })
+                .child(
+                    text(unread_count.to_string())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(if active {
+                            theme.accent_ink
+                        } else {
+                            theme.text_muted
+                        })
+                        .a11y_hidden(),
+                )
+                .a11y_hidden(),
+        );
+    }
+    button
+}
+
+fn reader_tab_slug(tab: InboxTab) -> &'static str {
+    match tab {
+        InboxTab::Primary => "primary",
+        InboxTab::Social => "social",
+        InboxTab::Promotions => "promotions",
+        InboxTab::Newsletters => "newsletters",
+        InboxTab::Transactions => "transactions",
+        InboxTab::Updates => "updates",
+    }
+}
+
+fn reader_action_groups(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    labelled: bool,
+) -> (El, El) {
+    let id = mail.id.clone();
+    let mut left = row().center_y().gap(3.0);
+
+    if mail.archived {
+        let action_id = id.clone();
+        left = left.child(toolbar_button(
+            theme,
+            &icons::INBOX,
+            "reader-inbox",
+            "Move to Inbox",
+            labelled,
+            move |s: &mut AppState| s.move_mail_to_inbox(&action_id),
+        ));
+    } else {
+        let action_id = id.clone();
+        left = left.child(toolbar_button(
+            theme,
+            &icons::ARCHIVE,
+            "reader-archive",
+            "Archive",
+            labelled,
+            move |s: &mut AppState| s.archive_mail(&action_id),
+        ));
+    }
+
+    if mail.handled.is_some() {
+        let action_id = id.clone();
+        left = left.child(toolbar_button(
+            theme,
+            &icons::INBOX,
+            "reader-handled",
+            "Return to inbox",
+            labelled,
+            move |s: &mut AppState| unhandle_mail(s, &action_id),
+        ));
+    } else {
+        let action_id = id.clone();
+        left = left.child(toolbar_button(
+            theme,
+            &icons::HANDLED,
+            "reader-handled",
+            "Handled",
+            labelled,
+            move |s: &mut AppState| s.mark_handled(&action_id),
+        ));
+    }
+
+    let trash_id = id.clone();
+    left = left.child(toolbar_button(
+        theme,
+        &icons::TRASH,
+        "reader-trash",
+        "Trash",
+        labelled,
+        move |s: &mut AppState| s.move_to_trash(&trash_id),
+    ));
+
+    if mail
+        .snoozed_until
+        .is_some_and(|until| until > state.now_ms())
+    {
+        let action_id = id.clone();
+        left = left.child(toolbar_button(
+            theme,
+            &icons::INBOX,
+            "reader-snooze",
+            "Return to inbox",
+            labelled,
+            move |s: &mut AppState| unsnooze_mail(s, &action_id),
+        ));
+    } else {
+        let action_id = id.clone();
+        left = left.child(toolbar_button(
+            theme,
+            &icons::SNOOZED,
+            "reader-snooze",
+            "Snooze",
+            labelled,
+            move |s: &mut AppState| s.dialog = Some(DialogKind::Snooze(action_id.clone())),
+        ));
+    }
+
+    let reply_id = id.clone();
+    left = left.child(toolbar_button(
+        theme,
+        &icons::REPLY,
+        "reader-reply",
+        "Reply",
+        labelled,
+        move |s: &mut AppState| s.open_reply(&reply_id, false, true),
+    ));
+    let more_id = id.clone();
+    left = left.child(toolbar_button(
+        theme,
+        &icons::MORE,
+        "reader-more",
+        "More email actions",
+        labelled,
+        move |s: &mut AppState| s.dialog = Some(DialogKind::ReaderMoreMenu(more_id.clone())),
+    ));
+
+    let mut right = row().center_y().gap(3.0);
+    right = right.child(toolbar_button(
+        theme,
+        &icons::CHEVRON_LEFT,
+        "reader-previous",
+        "Previous",
+        false,
+        {
+            let id = id.clone();
+            move |s: &mut AppState| open_adjacent(s, &id, false)
+        },
+    ));
+    right = right.child(toolbar_button(
+        theme,
+        &icons::CHEVRON_RIGHT,
+        "reader-next",
+        "Next",
+        false,
+        {
+            let id = id.clone();
+            move |s: &mut AppState| open_adjacent(s, &id, true)
+        },
+    ));
+    right = right.child(toolbar_button(
+        theme,
+        &icons::CLOSE,
+        "reader-close",
+        "Close",
+        false,
+        |s: &mut AppState| s.close_reader(),
+    ));
+    (left, right)
 }
 
 fn toolbar_button(
@@ -120,8 +367,30 @@ fn toolbar_button(
     glyph: &'static rune::Icon,
     key: &'static str,
     label: &'static str,
+    labelled: bool,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    if labelled {
+        return row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .h(32.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(RADIUS_CONTROL)
+            .hover(theme.hover)
+            .on_press(action)
+            .child(icon(glyph, 15.0).color(theme.text_secondary).a11y_hidden())
+            .child(
+                text(label)
+                    .font(TextStyle::new(12.5, 500.0))
+                    .color(theme.text_secondary)
+                    .a11y_hidden(),
+            );
+    }
     row()
         .key(key)
         .role("button")
@@ -133,6 +402,28 @@ fn toolbar_button(
         .hover(theme.hover)
         .on_press(action)
         .child(icon(glyph, 16.0).color(theme.text_secondary).a11y_hidden())
+}
+
+fn unhandle_mail(state: &mut AppState, id: &str) {
+    let Some(mail) = state.messages.iter_mut().find(|mail| mail.id == id) else {
+        return;
+    };
+    if mail.handled.take().is_none() {
+        return;
+    }
+    let saved = mail.clone();
+    state.pending_commands.push(BackendCommand::SaveMail(saved));
+}
+
+fn unsnooze_mail(state: &mut AppState, id: &str) {
+    let Some(mail) = state.messages.iter_mut().find(|mail| mail.id == id) else {
+        return;
+    };
+    if mail.snoozed_until.take().is_none() {
+        return;
+    }
+    let saved = mail.clone();
+    state.pending_commands.push(BackendCommand::SaveMail(saved));
 }
 
 fn open_adjacent(state: &mut AppState, id: &str, forward: bool) {
@@ -401,13 +692,8 @@ fn expanded_message(
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
         .border_layout();
     article = article.child(message_header(state, theme, mail));
-    if !state.effective_show_images()
-        && mail
-            .images
-            .as_ref()
-            .is_some_and(|images| !images.is_empty())
-    {
-        article = article.child(images_banner(theme, mail));
+    if let Some(notices) = mail_notices(state, theme, mail, selected) {
+        article = article.child(notices);
     }
     article = article.child(mail_body(state, theme, mail));
     if let Some(invitation) = invitation_panel(state, theme, mail) {
@@ -417,6 +703,9 @@ fn expanded_message(
         article = article.child(attachment_list(theme, attachments));
     }
     if selected {
+        if let Some(labels) = provider_label_chips(state, theme, mail) {
+            article = article.child(labels);
+        }
         if let Some(inline) = compose::view_inline_reply(state, theme, kit, &mail.id) {
             article = article.child(inline);
         } else {
@@ -652,38 +941,189 @@ fn header_action(
         .child(icon(glyph, 13.0).color(theme.text_muted).a11y_hidden())
 }
 
-fn images_banner(theme: &Emc2Theme, mail: &Mail) -> El {
-    row()
-        .key(format!("remote-images-banner-{}", mail.id))
+fn mail_notices(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bool) -> Option<El> {
+    let mut notices = Vec::new();
+    if let Some(handled) = handled_notice(state, theme, mail, selected) {
+        notices.push(handled);
+    }
+    if let Some(snoozed) = snoozed_notice(state, theme, mail, selected) {
+        notices.push(snoozed);
+    }
+    if notices.is_empty() {
+        return None;
+    }
+    Some(
+        col()
+            .key(format!("message-notices-{}", mail.id))
+            .w_full()
+            .gap(6.0)
+            .children(notices),
+    )
+}
+
+fn handled_notice(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bool) -> Option<El> {
+    let handled = mail.handled.as_ref()?;
+    let mut notice = String::from("Handled ");
+    match handled.by {
+        MailHandledBy::You => notice.push_str("by you "),
+        MailHandledBy::Agent => {
+            notice.push_str("by ");
+            notice.push_str(handled.agent_name.as_deref().unwrap_or("an assistant"));
+            notice.push(' ');
+        }
+    }
+    notice.push_str(&notice_time(handled.at));
+    if let Some(reason) = handled
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        notice.push_str(": ");
+        notice.push_str(reason);
+    }
+    let shown = state.display_text(&notice, Some(mail));
+    let mut line = notice_line(theme, &shown);
+    if selected {
+        let id = mail.id.clone();
+        line = line.child(notice_link(
+            theme,
+            format!("handled-return-{id}"),
+            "Return to inbox",
+            move |s: &mut AppState| unhandle_mail(s, &id),
+        ));
+    }
+    Some(line)
+}
+
+fn snoozed_notice(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bool) -> Option<El> {
+    let until = mail.snoozed_until.filter(|until| *until > state.now_ms())?;
+    let shown = state.display_text(
+        &format!("Returns to Inbox {} (local time)", notice_time(until)),
+        Some(mail),
+    );
+    let mut line = notice_line(theme, &shown);
+    if selected {
+        let return_id = mail.id.clone();
+        line = line.child(notice_link(
+            theme,
+            format!("snooze-return-{return_id}"),
+            "Return to inbox",
+            move |s: &mut AppState| unsnooze_mail(s, &return_id),
+        ));
+        let change_id = mail.id.clone();
+        line = line.child(notice_link(
+            theme,
+            format!("snooze-change-{change_id}"),
+            "Change time",
+            move |s: &mut AppState| s.dialog = Some(DialogKind::Snooze(change_id.clone())),
+        ));
+    }
+    Some(line)
+}
+
+fn notice_line(theme: &Emc2Theme, content: &str) -> El {
+    row().w_full().gap(4.0).center_y().child(
+        text(content.to_string())
+            .font(TextStyle::new(12.5, 400.0))
+            .color(theme.text_secondary)
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0),
+    )
+}
+
+fn notice_link(
+    theme: &Emc2Theme,
+    key: String,
+    label: &'static str,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    text(label)
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .font(TextStyle::new(12.5, 600.0))
+        .color(theme.link)
+        .on_press(action)
+}
+
+fn notice_time(timestamp_ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .map(|time| time.format("%b %d, %Y %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+const GMAIL_SYSTEM_LABELS: &[&str] = &[
+    "INBOX",
+    "SENT",
+    "DRAFT",
+    "SPAM",
+    "TRASH",
+    "UNREAD",
+    "STARRED",
+    "IMPORTANT",
+    "CHAT",
+    "CATEGORY_PERSONAL",
+    "CATEGORY_SOCIAL",
+    "CATEGORY_PROMOTIONS",
+    "CATEGORY_UPDATES",
+    "CATEGORY_FORUMS",
+    "YELLOW_STAR",
+    "ORANGE_STAR",
+    "RED_STAR",
+    "PURPLE_STAR",
+    "BLUE_STAR",
+    "GREEN_STAR",
+    "RED_CIRCLE",
+    "ORANGE_CIRCLE",
+    "YELLOW_CIRCLE",
+    "GREEN_CIRCLE",
+    "BLUE_CIRCLE",
+    "PURPLE_CIRCLE",
+];
+
+fn provider_label_chips(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<El> {
+    let account = state
+        .accounts
+        .iter()
+        .find(|account| account.id == mail.account_id)?;
+    if account.provider != Provider::Gmail {
+        return None;
+    }
+    let mut labels = Vec::new();
+    for id in mail.label_ids.as_deref().unwrap_or(&[]) {
+        let id = id.trim();
+        if id.is_empty() || GMAIL_SYSTEM_LABELS.contains(&id) {
+            continue;
+        }
+        let shown = state.display_text(id, Some(mail));
+        if !labels.contains(&shown) {
+            labels.push(shown);
+        }
+    }
+    let mut chips = row()
+        .key(format!("message-labels-{}", mail.id))
         .w_full()
-        .min_h(34.0)
-        .px(10.0)
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
-        .radius(RADIUS_CONTROL)
-        .fill(theme.raised)
-        .border(1.0, theme.line_subtle)
-        .child(
-            icon(&icons::IMAGES_OFF, 14.0)
-                .color(theme.text_muted)
-                .a11y_hidden(),
-        )
-        .child(
-            text("Remote images are hidden.")
+        .flex_wrap()
+        .pt(4.0);
+    if labels.is_empty() {
+        chips = chips.child(
+            text(state.display_text("No labels", Some(mail)))
                 .font(TextStyle::new(12.5, 400.0))
-                .color(theme.text_secondary)
-                .grow(1.0),
-        )
-        .child(
-            text("Show remote images")
-                .key(format!("show-remote-images-{}", mail.id))
-                .role("button")
-                .label("Show remote images")
-                .focusable(true)
-                .font(TextStyle::new(12.5, 600.0))
-                .color(theme.link)
-                .on_press(|s: &mut AppState| s.toggle_remote_images()),
-        )
+                .color(theme.text_muted),
+        );
+    } else {
+        for label in labels {
+            chips = chips.child(chip(theme, &label, theme.hover, theme.text_secondary));
+        }
+    }
+    Some(chips)
 }
 
 fn attachment_list(theme: &Emc2Theme, attachments: &[emc2_core::MailAttachment]) -> El {
@@ -1797,7 +2237,7 @@ fn image_gallery(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
         let reason = if private_src {
             "Image unavailable while personal information is hidden."
         } else if !state.effective_show_images() {
-            "Image hidden. Use Show images in the toolbar to load it."
+            "Image hidden. Use the images toggle in the toolbar to load it."
         } else if failed {
             "Image could not be loaded."
         } else {
@@ -1948,7 +2388,7 @@ fn image_block(
     let reason = if private_src {
         "Image unavailable while personal information is hidden."
     } else if !state.effective_show_images() {
-        "Image hidden. Use Show images in the toolbar to load it."
+        "Image hidden. Use the images toggle in the toolbar to load it."
     } else if source_key.is_none() {
         "Unsupported image."
     } else if failed {
@@ -2284,7 +2724,7 @@ mod tests {
     fn reader_view(state: &AppState, _: &mut Cx<AppState>) -> El {
         let theme = Emc2Theme::resolve(&state.theme, true);
         let kit = theme.to_kit();
-        view_reader(state, &theme, &kit)
+        view_reader(state, &theme, &kit, true)
     }
 
     fn visible_text(runtime: &Runtime<AppState>) -> String {
@@ -2526,5 +2966,198 @@ mod tests {
         assert!(text.contains("Plain fallback sentinel"), "{text}");
         assert!(text.contains("Loading image"), "{text}");
         assert!(text.contains("Fallback image"), "{text}");
+    }
+
+    #[test]
+    fn reader_toolbar_modes_control_categories_and_actions_row() {
+        for (mode, expect_tabs, expect_actions) in [
+            (ReaderToolbarMode::CompactOneRow, true, true),
+            (ReaderToolbarMode::ActionsOnly, false, false),
+            (ReaderToolbarMode::TwoRows, true, true),
+        ] {
+            let mut state = AppState::demo();
+            state.route = NavRoute::Mail(MailView::Inbox);
+            state.search_applied.clear();
+            state.reader_toolbar_mode = mode;
+            state.open_mail("work-001");
+            let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            assert_eq!(
+                runtime.find("reader-categories").is_some(),
+                expect_tabs,
+                "{mode:?} categories"
+            );
+            assert_eq!(
+                runtime.find("reader-actions").is_some(),
+                expect_actions,
+                "{mode:?} actions"
+            );
+            for key in [
+                "reader-archive",
+                "reader-handled",
+                "reader-trash",
+                "reader-snooze",
+                "reader-reply",
+                "reader-close",
+            ] {
+                assert!(runtime.find(key).is_some(), "{mode:?} missing {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_remote_images_have_no_body_banner() {
+        let mut state = AppState::demo();
+        state.remote_images_default = false;
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "work-001")
+                .expect("fixture mail");
+            mail.images = Some(vec![emc2_core::MailImage {
+                src: "https://images.example.com/hidden.png".into(),
+                alt: "Hidden image".into(),
+            }]);
+        }
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(!runtime.elements().iter().any(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("remote-images-banner-"))
+        }));
+        assert!(
+            visible_text(&runtime).contains("Image hidden. Use the images toggle"),
+            "{}",
+            visible_text(&runtime)
+        );
+    }
+
+    #[test]
+    fn handled_and_snoozed_notices_expose_inline_actions() {
+        let mut state = AppState::demo();
+        let now = state.now_ms();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "work-001")
+                .expect("fixture mail");
+            mail.handled = Some(emc2_core::MailHandled {
+                at: now,
+                by: MailHandledBy::You,
+                agent_id: None,
+                agent_name: None,
+                reason: Some("Reviewed by hand".into()),
+            });
+            mail.snoozed_until = Some(now + 3_600_000);
+        }
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let text = visible_text(&runtime);
+        assert!(text.contains("Handled by you"), "{text}");
+        assert!(text.contains("Reviewed by hand"), "{text}");
+        assert!(text.contains("Returns to Inbox"), "{text}");
+        assert!(text.contains("(local time)"), "{text}");
+        assert!(text.contains("Change time"), "{text}");
+        for key in [
+            "handled-return-work-001",
+            "snooze-return-work-001",
+            "snooze-change-work-001",
+        ] {
+            assert!(runtime.find(key).is_some(), "missing {key}");
+        }
+
+        let (x, y) = runtime
+            .find("handled-return-work-001")
+            .expect("handled return action");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        let mail = runtime
+            .state
+            .messages
+            .iter()
+            .find(|mail| mail.id == "work-001")
+            .expect("fixture mail");
+        assert!(mail.handled.is_none());
+        assert!(mail.snoozed_until.is_some());
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::SaveMail(saved)
+                        if saved.id == "work-001" && saved.handled.is_none()
+                ))
+        );
+    }
+
+    #[test]
+    fn gmail_label_ids_render_without_system_labels() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "work-001")
+                .expect("fixture mail");
+            mail.label_ids = Some(vec![
+                "INBOX".into(),
+                "CATEGORY_UPDATES".into(),
+                "Label_7".into(),
+            ]);
+        }
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let text = visible_text(&runtime);
+        assert!(runtime.find("message-labels-work-001").is_some());
+        assert!(text.contains("Label_7"), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim() == "INBOX" || line.trim() == "CATEGORY_UPDATES"),
+            "{text}"
+        );
+
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "work-001")
+                .expect("fixture mail");
+            mail.label_ids = Some(vec!["INBOX".into()]);
+        }
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(visible_text(&runtime).contains("No labels"));
+
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "personal-005")
+                .expect("fixture mail");
+            mail.label_ids = Some(vec!["Label_9".into()]);
+        }
+        state.open_mail("personal-005");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("message-labels-personal-005").is_none());
+        assert!(
+            !visible_text(&runtime)
+                .lines()
+                .any(|line| line.trim() == "Label_9")
+        );
     }
 }

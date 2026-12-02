@@ -88,10 +88,10 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         NavRoute::Mail(MailView::Drafts) => compose::view_drafts_page(state, &theme, &kit),
         NavRoute::Mail(MailView::Scheduled) => compose::view_scheduled_page(state, &theme, &kit),
         NavRoute::Mail(_) => {
-            if state.open_mail_id.is_some()
+            let split_reader = state.open_mail_id.is_some()
                 && state.reading_layout == ReadingLayout::Split
-                && window_width >= 1200.0
-            {
+                && window_width >= 1200.0;
+            if split_reader {
                 let list_width = mail_list_width(window_width, state.theme.font_scale);
                 row()
                     .key("mail-split")
@@ -106,14 +106,14 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                     )
                     .child(el().key("mail-split-line").w(1.0).h_full().fill(theme.line))
                     .child(
-                        reader::view_reader(state, &theme, &kit)
+                        reader::view_reader(state, &theme, &kit, false)
                             .grow(1.0)
                             .min_w(0.0)
                             .h_full()
                             .min_h(0.0),
                     )
             } else if state.open_mail_id.is_some() {
-                reader::view_reader(state, &theme, &kit)
+                reader::view_reader(state, &theme, &kit, true)
                     .w_full()
                     .h_full()
                     .min_w(0.0)
