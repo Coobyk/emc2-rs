@@ -2017,6 +2017,22 @@ fn valid_contact_name(value: &str) -> bool {
             .all(|ch| !ch.is_control() && ch != '\u{2028}' && ch != '\u{2029}')
 }
 
+fn utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn joined_utf16_len(values: &[String]) -> usize {
+    if values.is_empty() {
+        0
+    } else {
+        values.iter().map(|value| utf16_len(value)).sum::<usize>() + values.len() - 1
+    }
+}
+
+fn codepoint_len(value: &str) -> usize {
+    value.chars().count()
+}
+
 fn validate_draft_content(content: &DraftContent, creating: bool) -> Result<(), StoreError> {
     let invalid = || StoreError::invalid("Invalid draft request.");
     if creating && content.invitation.is_some() {
@@ -2025,30 +2041,33 @@ fn validate_draft_content(content: &DraftContent, creating: bool) -> Result<(), 
         ));
     }
     if content.to.len() > MAX_DRAFT_RECIPIENTS
-        || content.to.iter().any(|value| value.len() > 10_000)
-        || content.to.join(",").len() > 10_000
+        || content.to.iter().any(|value| codepoint_len(value) > 10_000)
+        || joined_utf16_len(&content.to) > 10_000
         || content.cc.as_ref().is_some_and(|values| {
-            values.len() > MAX_DRAFT_RECIPIENTS || values.iter().any(|value| value.len() > 320)
+            values.len() > MAX_DRAFT_RECIPIENTS
+                || values.iter().any(|value| codepoint_len(value) > 320)
         })
         || content.bcc.as_ref().is_some_and(|values| {
-            values.len() > MAX_DRAFT_RECIPIENTS || values.iter().any(|value| value.len() > 320)
+            values.len() > MAX_DRAFT_RECIPIENTS
+                || values.iter().any(|value| codepoint_len(value) > 320)
         })
-        || content.subject.len() > 998
-        || content.body.len() > 1_000_000
+        || codepoint_len(&content.subject) > 998
+        || codepoint_len(&content.body) > 1_000_000
         || content
             .html
             .as_ref()
-            .is_some_and(|value| value.len() > COMPOSE_HTML_LIMIT)
+            .is_some_and(|value| codepoint_len(value) > COMPOSE_HTML_LIMIT)
         || content
             .in_reply_to
             .as_ref()
-            .is_some_and(|value| value.len() > 998)
+            .is_some_and(|value| codepoint_len(value) > 998)
         || content
             .thread_id
             .as_ref()
-            .is_some_and(|value| value.len() > 100)
+            .is_some_and(|value| codepoint_len(value) > 100)
         || content.references.as_ref().is_some_and(|values| {
-            values.len() > MAX_DRAFT_RECIPIENTS || values.iter().any(|value| value.len() > 998)
+            values.len() > MAX_DRAFT_RECIPIENTS
+                || values.iter().any(|value| codepoint_len(value) > 998)
         })
         || content
             .attachments

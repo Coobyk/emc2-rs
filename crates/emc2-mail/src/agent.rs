@@ -28,6 +28,13 @@ fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
+// zod 4.7 string min/max/length checks count Unicode code points. Keep UTF-16
+// accounting only for repository refinements that explicitly use JavaScript
+// string `.length`, such as the joined draft-recipient bound.
+fn codepoint_len(value: &str) -> usize {
+    value.chars().count()
+}
+
 fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
@@ -338,7 +345,7 @@ fn canonical_base64_size(value: &str) -> Option<u64> {
 
 fn valid_attachment_filename(value: &str) -> bool {
     !value.is_empty()
-        && utf16_len(value) <= 255
+        && codepoint_len(value) <= 255
         && value != "."
         && value != ".."
         && !value
@@ -358,7 +365,7 @@ fn valid_attachment_type_part(value: &str) -> bool {
 }
 
 fn valid_attachment_content_type(value: &str) -> bool {
-    utf16_len(value) <= 127
+    codepoint_len(value) <= 127
         && value.split_once('/').is_some_and(|(kind, subtype)| {
             valid_attachment_type_part(kind) && valid_attachment_type_part(subtype)
         })
@@ -394,7 +401,7 @@ fn validate_attachment_schema(file: &DraftAttachment) -> MailResult<u64> {
         } => {
             if !valid_attachment_filename(filename)
                 || !valid_attachment_content_type(content_type)
-                || utf16_len(content) > INLINE_ATTACHMENT_CONTENT_CHARS
+                || codepoint_len(content) > INLINE_ATTACHMENT_CONTENT_CHARS
             {
                 return Err(invalid());
             }
@@ -522,26 +529,26 @@ fn validate_draft_payload_content(payload: &AgentPayload) -> MailResult<()> {
         return Err(invalid_input("MCP drafts are plain text only."));
     }
     if payload.to.len() > 100
-        || payload.to.iter().any(|value| utf16_len(value) > 10_000)
+        || payload.to.iter().any(|value| codepoint_len(value) > 10_000)
         || joined_utf16_len(&payload.to) > 10_000
         || payload.cc.as_ref().is_some_and(|values| {
-            values.len() > 100 || values.iter().any(|value| utf16_len(value) > 320)
+            values.len() > 100 || values.iter().any(|value| codepoint_len(value) > 320)
         })
         || payload.bcc.as_ref().is_some_and(|values| {
-            values.len() > 100 || values.iter().any(|value| utf16_len(value) > 320)
+            values.len() > 100 || values.iter().any(|value| codepoint_len(value) > 320)
         })
-        || utf16_len(&payload.subject) > 998
-        || utf16_len(&payload.body) > 1_000_000
+        || codepoint_len(&payload.subject) > 998
+        || codepoint_len(&payload.body) > 1_000_000
         || payload
             .in_reply_to
             .as_deref()
-            .is_some_and(|value| utf16_len(value) > 998)
+            .is_some_and(|value| codepoint_len(value) > 998)
         || payload
             .thread_id
             .as_deref()
-            .is_some_and(|value| utf16_len(value) > 100)
+            .is_some_and(|value| codepoint_len(value) > 100)
         || payload.references.as_ref().is_some_and(|values| {
-            values.len() > 100 || values.iter().any(|value| utf16_len(value) > 998)
+            values.len() > 100 || values.iter().any(|value| codepoint_len(value) > 998)
         })
     {
         return Err(invalid());
@@ -567,7 +574,7 @@ fn zod_email_local(local: &str) -> bool {
 }
 
 pub(crate) fn valid_zod_email(value: &str) -> bool {
-    if utf16_len(value) > 320 {
+    if codepoint_len(value) > 320 {
         return false;
     }
     let Some((local, domain)) = value.split_once('@') else {
@@ -616,23 +623,23 @@ fn validate_send_payload_content(payload: &AgentPayload) -> MailResult<()> {
             .bcc
             .as_deref()
             .is_some_and(|values| !validate_email_list(values, 100))
-        || utf16_len(&payload.subject) > 998
+        || codepoint_len(&payload.subject) > 998
         || has_header_control(&payload.subject)
-        || utf16_len(&payload.body) == 0
-        || utf16_len(&payload.body) > 1_000_000
+        || codepoint_len(&payload.body) == 0
+        || codepoint_len(&payload.body) > 1_000_000
         || payload
             .in_reply_to
             .as_deref()
-            .is_some_and(|value| utf16_len(value) > 998 || has_header_control(value))
+            .is_some_and(|value| codepoint_len(value) > 998 || has_header_control(value))
         || payload
             .thread_id
             .as_deref()
-            .is_some_and(|value| utf16_len(value) > 100)
+            .is_some_and(|value| codepoint_len(value) > 100)
         || payload.references.as_ref().is_some_and(|values| {
             values.len() > 100
                 || values
                     .iter()
-                    .any(|value| utf16_len(value) > 998 || has_header_control(value))
+                    .any(|value| codepoint_len(value) > 998 || has_header_control(value))
         })
     {
         return Err(invalid());
@@ -1284,6 +1291,17 @@ mod tests {
         let members = conversation_members(std::slice::from_ref(&a), &[a.clone(), b]);
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].account_id, "a");
+    }
+
+    #[test]
+    fn zod_string_bounds_use_codepoints_while_joined_recipients_use_utf16() {
+        let astral_200 = "😀".repeat(200);
+        assert_eq!(codepoint_len(&astral_200), 200);
+        assert_eq!(utf16_len(&astral_200), 400);
+        assert!(codepoint_len(&astral_200) <= 320);
+
+        let joined = vec!["é".repeat(5000), "é".repeat(4999)];
+        assert_eq!(joined_utf16_len(&joined), 10_000);
     }
 
     #[test]

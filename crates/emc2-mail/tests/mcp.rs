@@ -1298,6 +1298,18 @@ async fn propose_draft_uses_utf16_joined_recipient_limit() {
         !accepted["result"]["isError"].as_bool().unwrap_or(false),
         "{accepted}"
     );
+    let proposal = decode_tool(&accepted);
+    let completed = emc2_mail::agent::approve_agent_proposal(
+        &fixture.store,
+        &fixture.service,
+        proposal["id"].as_str().unwrap(),
+        proposal["digest"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed.status, AgentProposalStatus::Succeeded);
+    assert_eq!(fixture.store.list_drafts("a").unwrap().len(), 1);
+
     let rejected = tool(
         &endpoint,
         "utf16-recipient-token",

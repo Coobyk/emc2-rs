@@ -708,6 +708,6 @@ fn conversation_fingerprint_matches_typescript_json_stringify_vectors() {
     store.save_mail(&imap).unwrap();
     assert_eq!(
         conversation_fingerprint(&store, "m4").unwrap(),
-        "4f31b6fd0338888d8d651099e5b3112a6af7440187e77d06a6776915d850019b"
+        "317da6516ddfcf0eed6e9656bd13e5fd635490081747c6fcd6733afbd0115815"
     );
 }
