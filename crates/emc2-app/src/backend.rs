@@ -45,40 +45,149 @@ type OnlineCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 const OUTBOX_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const OUTBOX_TICK_GAP_TOLERANCE_MS: i128 = 2_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OutboxHeartbeat {
-    wall_elapsed_ms: i64,
-    monotonic_elapsed_ms: u128,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OutboxTickAnomaly {
+    backwards_wall: bool,
+    producer_stall: bool,
+    wall_monotonic_divergence: bool,
 }
 
-fn outbox_tick_gap_requires_review(wall_elapsed_ms: i64, monotonic_elapsed_ms: u128) -> bool {
-    wall_elapsed_ms < 0
-        || monotonic_elapsed_ms as i128 > OUTBOX_TICK_GAP_TOLERANCE_MS
-        || (wall_elapsed_ms as i128 - monotonic_elapsed_ms as i128).abs()
-            > OUTBOX_TICK_GAP_TOLERANCE_MS
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OutboxHeartbeatAnomalies {
+    wall_regressions: u64,
+    producer_stalls: u64,
+    wall_monotonic_divergences: u64,
+}
+
+impl OutboxHeartbeatAnomalies {
+    fn record(&mut self, anomaly: OutboxTickAnomaly) {
+        if anomaly.backwards_wall {
+            self.wall_regressions = self.wall_regressions.saturating_add(1);
+        }
+        if anomaly.producer_stall {
+            self.producer_stalls = self.producer_stalls.saturating_add(1);
+        }
+        if anomaly.wall_monotonic_divergence {
+            self.wall_monotonic_divergences = self.wall_monotonic_divergences.saturating_add(1);
+        }
+    }
+
+    fn increased_since(self, previous: Self) -> bool {
+        self.wall_regressions > previous.wall_regressions
+            || self.producer_stalls > previous.producer_stalls
+            || self.wall_monotonic_divergences > previous.wall_monotonic_divergences
+    }
+
+    fn any(self) -> bool {
+        self.increased_since(Self::default())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutboxHeartbeat {
+    sequence: u64,
+    wall_ms: i64,
+    cumulative_monotonic_ms: u128,
+    cumulative_anomalies: OutboxHeartbeatAnomalies,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OutboxHeartbeatProducer {
+    previous_wall_ms: i64,
+    previous_cumulative_monotonic_ms: u128,
+    sequence: u64,
+    cumulative_anomalies: OutboxHeartbeatAnomalies,
+}
+
+impl OutboxHeartbeatProducer {
+    fn new(wall_ms: i64) -> Self {
+        Self {
+            previous_wall_ms: wall_ms,
+            previous_cumulative_monotonic_ms: 0,
+            sequence: 0,
+            cumulative_anomalies: OutboxHeartbeatAnomalies::default(),
+        }
+    }
+
+    fn tick(&mut self, wall_ms: i64, cumulative_monotonic_ms: u128) -> OutboxHeartbeat {
+        let wall_elapsed_ms = wall_ms.saturating_sub(self.previous_wall_ms);
+        let monotonic_elapsed_ms = cumulative_monotonic_ms
+            .checked_sub(self.previous_cumulative_monotonic_ms)
+            .unwrap_or(u128::MAX);
+        self.cumulative_anomalies
+            .record(classify_outbox_tick(wall_elapsed_ms, monotonic_elapsed_ms));
+        self.sequence = self.sequence.saturating_add(1);
+        self.previous_wall_ms = wall_ms;
+        self.previous_cumulative_monotonic_ms = cumulative_monotonic_ms;
+        OutboxHeartbeat {
+            sequence: self.sequence,
+            wall_ms,
+            cumulative_monotonic_ms,
+            cumulative_anomalies: self.cumulative_anomalies,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OutboxHeartbeatMonitor {
+    last: Option<OutboxHeartbeat>,
+}
+
+impl OutboxHeartbeatMonitor {
+    fn observe(&mut self, heartbeat: OutboxHeartbeat) -> bool {
+        if heartbeat.sequence == 0 {
+            return false;
+        }
+        let Some(previous) = self.last else {
+            self.last = Some(heartbeat);
+            return heartbeat.cumulative_anomalies.any();
+        };
+        if heartbeat.sequence <= previous.sequence {
+            return false;
+        }
+        let requires_review = heartbeat.wall_ms < previous.wall_ms
+            || heartbeat.cumulative_monotonic_ms < previous.cumulative_monotonic_ms
+            || heartbeat
+                .cumulative_anomalies
+                .increased_since(previous.cumulative_anomalies);
+        self.last = Some(heartbeat);
+        requires_review
+    }
+}
+
+fn classify_outbox_tick(wall_elapsed_ms: i64, monotonic_elapsed_ms: u128) -> OutboxTickAnomaly {
+    let monotonic_elapsed_ms = i128::try_from(monotonic_elapsed_ms).unwrap_or(i128::MAX);
+    let wall_monotonic_divergence = (wall_elapsed_ms as i128)
+        .checked_sub(monotonic_elapsed_ms)
+        .is_none_or(|difference| difference.unsigned_abs() > OUTBOX_TICK_GAP_TOLERANCE_MS as u128);
+    OutboxTickAnomaly {
+        backwards_wall: wall_elapsed_ms < 0,
+        producer_stall: monotonic_elapsed_ms > OUTBOX_TICK_GAP_TOLERANCE_MS,
+        wall_monotonic_divergence,
+    }
 }
 
 fn spawn_outbox_heartbeat() -> watch::Receiver<OutboxHeartbeat> {
     let (sender, receiver) = watch::channel(OutboxHeartbeat {
-        wall_elapsed_ms: 0,
-        monotonic_elapsed_ms: 0,
+        sequence: 0,
+        wall_ms: 0,
+        cumulative_monotonic_ms: 0,
+        cumulative_anomalies: OutboxHeartbeatAnomalies::default(),
     });
     thread::Builder::new()
         .name("emc2-outbox-heartbeat".into())
         .spawn(move || {
-            let mut previous_wall = now_ms();
-            let mut previous_monotonic = Instant::now();
+            let started_monotonic = Instant::now();
+            let mut producer = OutboxHeartbeatProducer::new(now_ms());
             loop {
                 thread::sleep(OUTBOX_TICK_INTERVAL);
                 let wall = now_ms();
-                let monotonic = Instant::now();
-                let heartbeat = OutboxHeartbeat {
-                    wall_elapsed_ms: wall - previous_wall,
-                    monotonic_elapsed_ms: monotonic.duration_since(previous_monotonic).as_millis(),
-                };
-                previous_wall = wall;
-                previous_monotonic = monotonic;
-                if sender.send(heartbeat).is_err() {
+                let cumulative_monotonic_ms =
+                    Instant::now().duration_since(started_monotonic).as_millis();
+                if sender
+                    .send(producer.tick(wall, cumulative_monotonic_ms))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -665,6 +774,7 @@ impl BackendBridge {
                         legacy_outbox_aliases: BTreeMap::new(),
                         online_check,
                         online: false,
+                        outbox_heartbeat_monitor: OutboxHeartbeatMonitor::default(),
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -1076,6 +1186,7 @@ struct BackendWorker {
     legacy_outbox_aliases: BTreeMap<String, String>,
     online_check: OnlineCheck,
     online: bool,
+    outbox_heartbeat_monitor: OutboxHeartbeatMonitor,
 }
 
 impl BackendWorker {
@@ -2223,10 +2334,7 @@ impl BackendWorker {
 
     async fn process_outbox_tick(&mut self, heartbeat: OutboxHeartbeat) {
         let now = now_ms();
-        if outbox_tick_gap_requires_review(
-            heartbeat.wall_elapsed_ms,
-            heartbeat.monotonic_elapsed_ms,
-        ) {
+        if self.outbox_heartbeat_monitor.observe(heartbeat) {
             match self.hold_pending_outbox_for_review() {
                 Ok(0) => {}
                 Ok(count) => {
@@ -3849,14 +3957,206 @@ mod tests {
         );
     }
 
+    fn normal_heartbeat(
+        sequence: u64,
+        wall_ms: i64,
+        cumulative_monotonic_ms: u128,
+    ) -> OutboxHeartbeat {
+        heartbeat_with_anomalies(
+            sequence,
+            wall_ms,
+            cumulative_monotonic_ms,
+            OutboxHeartbeatAnomalies::default(),
+        )
+    }
+
+    fn heartbeat_with_anomalies(
+        sequence: u64,
+        wall_ms: i64,
+        cumulative_monotonic_ms: u128,
+        cumulative_anomalies: OutboxHeartbeatAnomalies,
+    ) -> OutboxHeartbeat {
+        OutboxHeartbeat {
+            sequence,
+            wall_ms,
+            cumulative_monotonic_ms,
+            cumulative_anomalies,
+        }
+    }
+
+    fn assert_coalesced_anomaly_requires_review(
+        cumulative_anomalies: OutboxHeartbeatAnomalies,
+        wall_ms: i64,
+        cumulative_monotonic_ms: u128,
+    ) {
+        let mut monitor = OutboxHeartbeatMonitor::default();
+        assert!(!monitor.observe(normal_heartbeat(1, 10_250, 250)));
+        assert!(monitor.observe(heartbeat_with_anomalies(
+            6,
+            wall_ms,
+            cumulative_monotonic_ms,
+            cumulative_anomalies,
+        )));
+        assert!(!monitor.observe(heartbeat_with_anomalies(
+            7,
+            wall_ms + 250,
+            cumulative_monotonic_ms + 250,
+            cumulative_anomalies,
+        )));
+    }
+
     #[test]
-    fn outbox_tick_gap_rule_holds_backwards_or_stalled_clocks() {
-        assert!(!outbox_tick_gap_requires_review(250, 250));
-        assert!(!outbox_tick_gap_requires_review(2_000, 2_000));
-        assert!(outbox_tick_gap_requires_review(2_001, 2_001));
-        assert!(outbox_tick_gap_requires_review(-1, 250));
-        assert!(outbox_tick_gap_requires_review(2_300, 250));
-        assert!(outbox_tick_gap_requires_review(250, 2_300));
+    fn outbox_tick_classification_covers_clock_and_cadence_anomalies() {
+        assert_eq!(classify_outbox_tick(250, 250), OutboxTickAnomaly::default());
+        assert_eq!(
+            classify_outbox_tick(2_000, 2_000),
+            OutboxTickAnomaly::default()
+        );
+
+        let stalled = classify_outbox_tick(2_001, 2_001);
+        assert!(stalled.producer_stall);
+        assert!(!stalled.wall_monotonic_divergence);
+
+        let backwards = classify_outbox_tick(-1, 250);
+        assert!(backwards.backwards_wall);
+        assert!(!backwards.producer_stall);
+
+        let wall_jump = classify_outbox_tick(2_300, 250);
+        assert!(wall_jump.wall_monotonic_divergence);
+        assert!(!wall_jump.producer_stall);
+
+        let monotonic_stall = classify_outbox_tick(250, 2_300);
+        assert!(monotonic_stall.producer_stall);
+        assert!(monotonic_stall.wall_monotonic_divergence);
+    }
+
+    #[test]
+    fn producer_anomaly_counts_remain_cumulative_across_normal_ticks() {
+        let mut anomalies = OutboxHeartbeatAnomalies::default();
+        anomalies.record(classify_outbox_tick(-1, 250));
+        assert_eq!(anomalies.wall_regressions, 1);
+        anomalies.record(classify_outbox_tick(250, 250));
+        assert_eq!(anomalies.wall_regressions, 1);
+        assert!(anomalies.increased_since(OutboxHeartbeatAnomalies::default()));
+
+        anomalies.record(classify_outbox_tick(2_001, 2_001));
+        assert_eq!(anomalies.producer_stalls, 1);
+        anomalies.record(classify_outbox_tick(2_300, 250));
+        assert_eq!(anomalies.wall_monotonic_divergences, 1);
+    }
+
+    #[test]
+    fn producer_ticks_carry_sequence_absolute_time_and_cumulative_anomalies() {
+        let mut producer = OutboxHeartbeatProducer::new(10_000);
+        let first = producer.tick(10_250, 250);
+        assert_eq!(first.sequence, 1);
+        assert_eq!(first.wall_ms, 10_250);
+        assert_eq!(first.cumulative_monotonic_ms, 250);
+        assert_eq!(
+            first.cumulative_anomalies,
+            OutboxHeartbeatAnomalies::default()
+        );
+
+        let stalled = producer.tick(12_500, 2_500);
+        assert_eq!(stalled.sequence, 2);
+        assert_eq!(stalled.cumulative_anomalies.producer_stalls, 1);
+        assert_eq!(stalled.cumulative_anomalies.wall_monotonic_divergences, 0);
+
+        let normal = producer.tick(12_750, 2_750);
+        assert_eq!(normal.sequence, 3);
+        assert_eq!(normal.cumulative_anomalies.producer_stalls, 1);
+        assert!(
+            normal
+                .cumulative_anomalies
+                .increased_since(first.cumulative_anomalies)
+        );
+
+        let backwards = producer.tick(11_000, 3_000);
+        assert_eq!(backwards.cumulative_anomalies.wall_regressions, 1);
+    }
+
+    #[test]
+    fn normal_heartbeat_cadence_does_not_require_review() {
+        let mut monitor = OutboxHeartbeatMonitor::default();
+        for sequence in 1..=8u64 {
+            assert!(!monitor.observe(normal_heartbeat(
+                sequence,
+                10_000 + (sequence as i64 * 250),
+                sequence as u128 * 250,
+            )));
+        }
+    }
+
+    #[test]
+    fn consumer_starvation_with_continuing_heartbeats_does_not_require_review() {
+        let mut producer = OutboxHeartbeatProducer::new(10_000);
+        let mut monitor = OutboxHeartbeatMonitor::default();
+        let first = producer.tick(10_250, 250);
+        assert!(!monitor.observe(first));
+
+        let mut latest = first;
+        for sequence in 2..=40u64 {
+            latest = producer.tick(10_000 + (sequence as i64 * 250), sequence as u128 * 250);
+        }
+        assert_eq!(latest.sequence, 40);
+        assert!(!monitor.observe(latest));
+
+        for sequence in 41..=80u64 {
+            latest = producer.tick(10_000 + (sequence as i64 * 250), sequence as u128 * 250);
+        }
+        assert_eq!(latest.sequence, 80);
+        assert!(!monitor.observe(latest));
+    }
+
+    #[test]
+    fn overwritten_suspend_tick_still_requires_review() {
+        let mut producer = OutboxHeartbeatProducer::new(10_000);
+        let mut monitor = OutboxHeartbeatMonitor::default();
+        assert!(!monitor.observe(producer.tick(10_250, 250)));
+        let overwritten_suspend = producer.tick(15_000, 5_250);
+        assert_eq!(overwritten_suspend.cumulative_anomalies.producer_stalls, 1);
+        let latest = producer.tick(15_250, 5_500);
+        assert_eq!(latest.cumulative_anomalies.producer_stalls, 1);
+        assert!(monitor.observe(latest));
+    }
+
+    #[test]
+    fn coalesced_producer_anomalies_survive_missed_heartbeat_sequences() {
+        let mut first_observation = OutboxHeartbeatMonitor::default();
+        assert!(first_observation.observe(heartbeat_with_anomalies(
+            9,
+            20_000,
+            10_000,
+            OutboxHeartbeatAnomalies {
+                producer_stalls: 1,
+                ..OutboxHeartbeatAnomalies::default()
+            },
+        )));
+
+        assert_coalesced_anomaly_requires_review(
+            OutboxHeartbeatAnomalies {
+                wall_regressions: 1,
+                ..OutboxHeartbeatAnomalies::default()
+            },
+            11_000,
+            1_500,
+        );
+        assert_coalesced_anomaly_requires_review(
+            OutboxHeartbeatAnomalies {
+                producer_stalls: 1,
+                ..OutboxHeartbeatAnomalies::default()
+            },
+            15_250,
+            5_500,
+        );
+        assert_coalesced_anomaly_requires_review(
+            OutboxHeartbeatAnomalies {
+                wall_monotonic_divergences: 1,
+                ..OutboxHeartbeatAnomalies::default()
+            },
+            18_000,
+            1_500,
+        );
     }
 
     #[test]
