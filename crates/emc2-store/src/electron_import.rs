@@ -165,6 +165,8 @@ pub enum ImportableArtifact {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportBlocker {
+    MailDirectoryInvalid,
+    MailDirectoryUnreadable,
     DatabaseInvalid,
     DatabaseUnreadable,
     ProtectedKeyMissing,
@@ -184,6 +186,12 @@ pub enum ImportBlocker {
 impl ImportBlocker {
     pub fn explanation(self) -> &'static str {
         match self {
+            Self::MailDirectoryInvalid => {
+                "The Electron mail path is not a real directory; the importer does not follow symlinked or substitute profile directories."
+            }
+            Self::MailDirectoryUnreadable => {
+                "The Electron mail directory exists but its metadata cannot be inspected."
+            }
             Self::DatabaseInvalid => "mail.sqlite is not a regular file.",
             Self::DatabaseUnreadable => "mail.sqlite exists but cannot be inspected.",
             Self::ProtectedKeyMissing => {
@@ -534,6 +542,41 @@ fn inspect_profile(
     platform: ElectronImportPlatform,
 ) -> ElectronImportPlan {
     let mail_directory = inspect_directory(&mail_dir);
+    if matches!(
+        mail_directory.state,
+        ArtifactState::Invalid(_) | ArtifactState::Unreadable(_)
+    ) {
+        let blocker = if matches!(mail_directory.state, ArtifactState::Invalid(_)) {
+            ImportBlocker::MailDirectoryInvalid
+        } else {
+            ImportBlocker::MailDirectoryUnreadable
+        };
+        return ElectronImportPlan {
+            platform,
+            layout,
+            supplied_path,
+            mail_dir,
+            mail_directory,
+            database: ArtifactObservation::not_applicable(),
+            protected_key: ArtifactObservation::not_applicable(),
+            protected_key_sha256: None,
+            windows_local_state: ArtifactObservation::not_applicable(),
+            current_key_record: ArtifactObservation::not_applicable(),
+            current_key_record_assessment: CurrentKeyRecordAssessment::NotApplicable,
+            keychain_identity_file: ArtifactObservation::not_applicable(),
+            keychain_identity_assessment: KeychainIdentityAssessment::NotApplicable,
+            macos_keychain_identities: Vec::new(),
+            linux_local_key: ArtifactObservation::not_applicable(),
+            selected_key_source: KeySourceArtifact::None,
+            ciphertext: ElectronCiphertextAssessment::NotApplicable,
+            importable_artifacts: Vec::new(),
+            required_artifacts: Vec::new(),
+            blockers: vec![blocker],
+            warnings: Vec::new(),
+            verdict: ElectronImportVerdict::Blocked,
+            storage_invariant: IMPORT_STORAGE_INVARIANT,
+        };
+    }
     let database = inspect_file(&mail_dir.join(DATABASE_FILE));
     let (protected_key, protected_bytes) = read_file_artifact(
         &mail_dir.join(PROTECTED_KEY_FILE),
@@ -789,11 +832,13 @@ fn inspect_profile(
 
     if platform == ElectronImportPlatform::Windows && protected_key.occupied() {
         match windows_local_state.state {
-            ArtifactState::Missing => blockers.push(ImportBlocker::WindowsLocalStateMissing),
+            ArtifactState::Missing | ArtifactState::NotApplicable => {
+                blockers.push(ImportBlocker::WindowsLocalStateMissing)
+            }
             ArtifactState::Invalid(_) | ArtifactState::Unreadable(_) => {
                 blockers.push(ImportBlocker::WindowsLocalStateInvalid)
             }
-            ArtifactState::Present | ArtifactState::NotApplicable => {}
+            ArtifactState::Present => {}
         }
     }
 

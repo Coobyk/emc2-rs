@@ -5,14 +5,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use emc2_store::electron_import::IMPORT_STORAGE_INVARIANT;
 use emc2_store::{
-    ApplicationIdentity, CurrentKeyRecordAssessment, ElectronCipherFormat,
+    ApplicationIdentity, ArtifactState, CurrentKeyRecordAssessment, ElectronCipherFormat,
     ElectronCiphertextAssessment, ElectronImportPlatform, ElectronImportVerdict, ElectronKeyError,
     ImportBlocker, ImportWarning, ImportableArtifact, KeySourceArtifact,
     KeychainIdentityAssessment, LinuxSecretBackend, RequiredImportArtifact,
     WindowsDpapiUnprotector, ciphertext_prefix, decrypt_linux_v11, decrypt_linux_v11_data_key,
     decrypt_macos_v10, decrypt_macos_v10_data_key, decrypt_windows_v10_data_key,
-    derive_linux_v10_basic_text_key, derive_linux_v11_key, inspect_electron_user_data_root,
-    parse_windows_local_state, recover_windows_master_key, validate_generated_secret_shape,
+    derive_linux_v10_basic_text_key, derive_linux_v11_key, inspect_electron_mail_dir,
+    inspect_electron_user_data_root, parse_windows_local_state, recover_windows_master_key,
+    validate_generated_secret_shape,
 };
 use uuid::Uuid;
 
@@ -335,6 +336,41 @@ fn missing_windows_local_state_is_blocking_and_explains_fail_closed_boundary() {
             .explanation()
             .contains("random master key")
     );
+}
+
+#[test]
+fn windows_mail_directory_only_inspection_cannot_be_ready_without_local_state() {
+    let profile = windows_fixture();
+    let plan =
+        inspect_electron_mail_dir(&profile.path.join("mail"), ElectronImportPlatform::Windows);
+    assert_eq!(plan.verdict, ElectronImportVerdict::Blocked);
+    assert!(
+        plan.blockers
+            .contains(&ImportBlocker::WindowsLocalStateMissing)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_mail_directory_fails_closed_before_reading_child_artifacts() {
+    let profile = TempProfile::new("symlinked-mail-root");
+    let outside = TempProfile::new("symlinked-mail-outside");
+    write_fixture_file(&outside.path, "mail.sqlite", b"synthetic sqlite bytes");
+    write_fixture_file(
+        &outside.path,
+        "key.protected",
+        &hex_bytes(WINDOWS_DATA_KEY_CIPHERTEXT_HEX),
+    );
+    std::os::unix::fs::symlink(&outside.path, profile.path.join("mail")).unwrap();
+
+    let plan = inspect_electron_user_data_root(&profile.path, ElectronImportPlatform::Windows);
+    assert_eq!(plan.verdict, ElectronImportVerdict::Blocked);
+    assert!(plan.blockers.contains(&ImportBlocker::MailDirectoryInvalid));
+    assert_eq!(plan.database.state, ArtifactState::NotApplicable);
+    assert_eq!(plan.protected_key.state, ArtifactState::NotApplicable);
+    assert_eq!(plan.ciphertext, ElectronCiphertextAssessment::NotApplicable);
+    assert!(plan.importable_artifacts.is_empty());
+    assert!(plan.required_artifacts.is_empty());
 }
 
 fn macos_fixture() -> TempProfile {
