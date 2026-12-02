@@ -10,7 +10,7 @@ base64.workspace = true
 chrono.workspace = true
 
 emc2-core.workspace = true
-keyring = { workspace = true, features = ["apple-native", "linux-native", "windows-native"] }
+keyring = { workspace = true, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 scrypt = { version = "0.12.0", default-features = false }
 rand.workspace = true
 rusqlite.workspace = true

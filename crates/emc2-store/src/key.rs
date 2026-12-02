@@ -8,7 +8,7 @@ use emc2_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::crypto::{DataKey, generate_key};
+use crate::crypto::{DataKey, decrypt_bytes, encrypt_bytes, generate_key};
 use crate::error::StoreError;
 
 pub const DATABASE_FILE: &str = "mail.sqlite";
@@ -41,6 +41,92 @@ pub trait SafeStorageAdapter {
     fn encryption_available(&self) -> bool;
     fn encrypt_string(&self, plaintext: &str) -> Result<Vec<u8>, StoreError>;
     fn decrypt_string(&self, ciphertext: &[u8]) -> Result<String, StoreError>;
+}
+
+const KEYRING_WRAPPED_KEY_PREFIX: &[u8] = b"emc2-keyring-aes256gcm-v1:";
+
+/// Safe-storage implementation backed by the operating-system credential store.
+///
+/// The OS store holds only a random 32-byte wrapping key for this profile.
+/// `encrypt_string` output is ASCII: the version prefix above, followed by
+/// base64(iv[12] || tag[16] || ciphertext) for the plaintext encrypted with
+/// AES-256-GCM under that wrapping key. The mail data key remains inside that
+/// authenticated plaintext and is never written to `key.protected` directly.
+pub struct KeyringSafeStorage {
+    data_dir: PathBuf,
+}
+
+impl KeyringSafeStorage {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    fn load_or_create_wrapping_key(&self) -> Result<DataKey, StoreError> {
+        if let Some(key) = load_keyring_key(&self.data_dir)? {
+            return Ok(key);
+        }
+        let key = generate_key();
+        save_keyring_key(&self.data_dir, &key)?;
+        match load_keyring_key(&self.data_dir)? {
+            Some(saved) if saved == key => Ok(key),
+            _ => Err(StoreError::Keyring(
+                "OS credential-store readback did not return the saved wrapping key".into(),
+            )),
+        }
+    }
+}
+
+fn encrypt_keyring_payload(wrapping_key: &DataKey, plaintext: &str) -> Result<Vec<u8>, StoreError> {
+    let encrypted = encrypt_bytes(wrapping_key, plaintext.as_bytes())?;
+    let mut output = Vec::with_capacity(KEYRING_WRAPPED_KEY_PREFIX.len() + encrypted.len());
+    output.extend_from_slice(KEYRING_WRAPPED_KEY_PREFIX);
+    output.extend_from_slice(encrypted.as_bytes());
+    Ok(output)
+}
+
+fn decrypt_keyring_payload(
+    wrapping_key: &DataKey,
+    ciphertext: &[u8],
+) -> Result<String, StoreError> {
+    let encoded = ciphertext
+        .strip_prefix(KEYRING_WRAPPED_KEY_PREFIX)
+        .ok_or(StoreError::InvalidKey)?;
+    let encoded = std::str::from_utf8(encoded).map_err(|_| StoreError::InvalidKey)?;
+    let plaintext = decrypt_bytes(wrapping_key, encoded)?;
+    String::from_utf8(plaintext).map_err(|_| StoreError::InvalidKey)
+}
+
+impl SafeStorageAdapter for KeyringSafeStorage {
+    fn encryption_available(&self) -> bool {
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
+            return false;
+        }
+        let Ok(entry) = keyring_entry(&self.data_dir) else {
+            return false;
+        };
+        match entry.get_secret() {
+            Ok(_) | Err(keyring::Error::NoEntry) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn encrypt_string(&self, plaintext: &str) -> Result<Vec<u8>, StoreError> {
+        let wrapping_key = self.load_or_create_wrapping_key()?;
+        encrypt_keyring_payload(&wrapping_key, plaintext)
+    }
+
+    fn decrypt_string(&self, ciphertext: &[u8]) -> Result<String, StoreError> {
+        let wrapping_key = load_keyring_key(&self.data_dir)?.ok_or_else(|| {
+            StoreError::Keyring("the OS credential-store wrapping key is missing".into())
+        })?;
+        decrypt_keyring_payload(&wrapping_key, ciphertext)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +378,7 @@ pub fn commit_current_key_record(
 
 fn create_linux_local_key(path: &Path) -> Result<DataKey, StoreError> {
     let key = generate_key();
-    write_private_atomic(path, key.to_base64().as_bytes(), false)?;
+    write_private_atomic(path, key.to_base64().as_bytes(), true)?;
     Ok(key)
 }
 
@@ -313,6 +399,10 @@ pub fn resolve_desktop_data_key(
     platform: DesktopPlatform,
     storage: &dyn SafeStorageAdapter,
 ) -> Result<(DataKey, KeySource), StoreError> {
+    if platform == DesktopPlatform::Other {
+        return Err(StoreError::MissingKey);
+    }
+
     fs::create_dir_all(data_dir).map_err(StoreError::io(data_dir.to_path_buf()))?;
     #[cfg(unix)]
     {
@@ -324,18 +414,33 @@ pub fn resolve_desktop_data_key(
     let database_exists = database_path(data_dir).exists();
     let protected_path = protected_key_path(data_dir);
     let protected_exists = protected_path.exists();
+    let current_exists = current_key_path(data_dir).exists();
     let local_path = linux_local_key_path(data_dir);
     let local_exists = local_path.exists();
 
     if local_exists && !protected_exists {
+        if platform != DesktopPlatform::Linux {
+            return Err(StoreError::MissingKey);
+        }
+        if current_exists {
+            return Err(StoreError::InvalidKey);
+        }
         return Ok((
             read_linux_local_key(&local_path)?,
             KeySource::LinuxLocalFallback,
         ));
     }
 
+    if current_exists && !protected_exists {
+        return Err(StoreError::InvalidKey);
+    }
+
     if !storage.encryption_available() {
-        if protected_exists || database_exists || platform != DesktopPlatform::Linux {
+        if protected_exists
+            || current_exists
+            || database_exists
+            || platform != DesktopPlatform::Linux
+        {
             return Err(StoreError::MissingKey);
         }
         return Ok((
@@ -361,7 +466,7 @@ pub fn resolve_desktop_data_key(
 
     let key = generate_key();
     let wrapped = storage.encrypt_string(&key.to_base64())?;
-    write_private_atomic(&protected_path, &wrapped, false)?;
+    write_private_atomic(&protected_path, &wrapped, true)?;
     Ok((key, KeySource::Protected))
 }
 
@@ -370,9 +475,9 @@ pub fn resolve_desktop_data_key(
 /// Precedence is explicit key (tests and `MAIL_DATA_KEY`), then an existing
 /// local key file. A new local key file is created only when `mail.sqlite`
 /// does not exist. If the database exists and its key is absent or malformed,
-/// this function fails instead of resetting the profile. Desktop callers that
-/// prefer OS credentials should use the explicit keyring helpers above before
-/// falling back to this local-profile format.
+/// this function fails instead of resetting the profile. This raw local-profile
+/// format is not a production desktop fallback; production startup must use
+/// `resolve_desktop_data_key` with OS-backed safe storage.
 pub fn resolve_data_key(
     data_dir: &Path,
     explicit_b64_key: Option<&str>,
@@ -408,4 +513,32 @@ pub fn explicit_key_from_env_value(value: &str) -> Result<DataKey, StoreError> {
 
 pub fn encode_key_for_environment(key: &DataKey) -> String {
     BASE64.encode(key.bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyring_payload_format_round_trips_and_rejects_tampering() {
+        let wrapping_key = generate_key();
+        let plaintext = generate_key().to_base64();
+        let payload = encrypt_keyring_payload(&wrapping_key, &plaintext).unwrap();
+        assert!(payload.starts_with(KEYRING_WRAPPED_KEY_PREFIX));
+        assert!(!String::from_utf8_lossy(&payload).contains(plaintext.as_str()));
+        assert_eq!(
+            decrypt_keyring_payload(&wrapping_key, &payload).unwrap(),
+            plaintext
+        );
+
+        let encoded = std::str::from_utf8(&payload[KEYRING_WRAPPED_KEY_PREFIX.len()..]).unwrap();
+        let mut wire = BASE64.decode(encoded).unwrap();
+        let last = wire.len() - 1;
+        wire[last] ^= 1;
+        let mut tampered = KEYRING_WRAPPED_KEY_PREFIX.to_vec();
+        tampered.extend_from_slice(BASE64.encode(wire).as_bytes());
+        assert!(decrypt_keyring_payload(&wrapping_key, &tampered).is_err());
+        assert!(decrypt_keyring_payload(&wrapping_key, &payload[1..]).is_err());
+        assert!(decrypt_keyring_payload(&generate_key(), &payload).is_err());
+    }
 }

@@ -6,8 +6,10 @@ use crate::state::AppState;
 use crate::theme::Emc2Theme;
 
 pub(crate) fn about_section(state: &AppState, theme: &Emc2Theme) -> El {
-    let storage = if cfg!(target_os = "linux") {
-        "Encrypted SQLite; key source is backend-owned. Linux fallback profiles use the local key and file permissions only."
+    let storage = if state.linux_local_key_fallback {
+        "Encrypted SQLite; Linux credential fallback is active, so key.local is protected only by file permissions."
+    } else if cfg!(target_os = "linux") {
+        "Encrypted SQLite; the mail key is OS-protected when a system keyring is available."
     } else {
         "Encrypted SQLite; exact OS key protection source is backend-owned and not exposed to this shell."
     };

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use backend::{BackendBridge, BackendEvent, ProfileConfig, StateSnapshot, default_profile_dir};
-use rune::{AppSpec, Color, Cx, El, Tx, col, el, row, text};
+use rune::{AppSpec, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use state::{
     AppState, AppToast, DialogKind, MailView, NavRoute, ReadingLayout, SettingsSection,
     ShellPreferenceStore, ToastKind, WorkView,
@@ -47,6 +47,23 @@ const SCENES: &[SceneEntry] = &[
     ("privacy", scene_privacy),
     ("light", scene_light),
 ];
+
+fn linux_local_key_warning(theme: &Emc2Theme) -> El {
+    row()
+        .key("linux-local-key-warning")
+        .label("Linux credential fallback warning")
+        .w_full()
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .fill(theme.warning_soft)
+        .child(
+            text("Linux credential fallback active: the mail key is protected only by file permissions.")
+                .font(TextStyle::new(12.0, 550.0))
+                .color(theme.warning)
+                .truncate(),
+        )
+}
 
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let theme = Emc2Theme::resolve(&state.theme, cx.system_dark());
@@ -131,26 +148,29 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if !narrow && state.sidebar_open {
         base = base.child(shell::view_sidebar(state, &theme, &kit));
     }
+    let mut main_column = col()
+        .key("main-column")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .child(shell::view_toolbar(state, &theme, &kit, narrow));
+    if state.linux_local_key_fallback {
+        main_column = main_column.child(linux_local_key_warning(&theme));
+    }
     let base = base.child(
-        col()
-            .key("main-column")
+        main_column.child(
+            shell::wrap_viewport_with_inset(
+                content,
+                &theme,
+                state.sidebar_open,
+                window_width,
+                state.frame_inset,
+            )
             .grow(1.0)
             .min_w(0.0)
-            .min_h(0.0)
-            .h_full()
-            .child(shell::view_toolbar(state, &theme, &kit, narrow))
-            .child(
-                shell::wrap_viewport_with_inset(
-                    content,
-                    &theme,
-                    state.sidebar_open,
-                    window_width,
-                    state.frame_inset,
-                )
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0),
-            ),
+            .min_h(0.0),
+        ),
     );
     let mut overlays = Vec::new();
     if narrow && state.mobile_sidebar_open {
@@ -663,6 +683,22 @@ mod tests {
         assert_eq!(ProfileConfig::default(), ProfileConfig::Demo);
         let state = AppState::demo();
         assert!(state.demo_mode);
+        assert!(!state.linux_local_key_fallback);
+    }
+
+    #[test]
+    fn linux_local_key_fallback_renders_persistent_warning() {
+        let mut state = AppState::demo();
+        state.linux_local_key_fallback = true;
+        let mut runtime = Runtime::new(state, view, (1100.0, 760.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("linux-local-key-warning"))
+        );
     }
 
     #[test]

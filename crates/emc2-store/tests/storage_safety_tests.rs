@@ -45,17 +45,20 @@ impl SafeStorageAdapter for MemorySafeStorage {
         if !self.available {
             return Err(StoreError::Keyring("unavailable".into()));
         }
-        Ok(format!("memory-wrapper:{plaintext}").into_bytes())
+        let mut output = b"memory-wrapper:".to_vec();
+        output.extend(plaintext.bytes().map(|byte| byte ^ 0x5a));
+        Ok(output)
     }
 
     fn decrypt_string(&self, ciphertext: &[u8]) -> Result<String, StoreError> {
         if !self.available {
             return Err(StoreError::Keyring("unavailable".into()));
         }
-        let text = String::from_utf8(ciphertext.to_vec()).map_err(|_| StoreError::InvalidKey)?;
-        text.strip_prefix("memory-wrapper:")
-            .map(str::to_string)
-            .ok_or(StoreError::InvalidKey)
+        let encoded = ciphertext
+            .strip_prefix(b"memory-wrapper:")
+            .ok_or(StoreError::InvalidKey)?;
+        let plaintext: Vec<u8> = encoded.iter().map(|byte| *byte ^ 0x5a).collect();
+        String::from_utf8(plaintext).map_err(|_| StoreError::InvalidKey)
     }
 }
 

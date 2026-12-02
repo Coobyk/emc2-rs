@@ -17,8 +17,9 @@ use emc2_core::{
 use emc2_mail::agent::approve_agent_proposal;
 use emc2_mail::{MailError, MailResult, MailService, MailTransport, start_mcp_server_shared};
 use emc2_store::{
-    BackupPreview, BackupReport, DesktopPlatform, KeySource, MailStore, SafeStorageAdapter,
-    StoreError, proposal_content_digest, resolve_data_key, resolve_desktop_data_key,
+    BackupPreview, BackupReport, DesktopPlatform, KeySource, KeyringSafeStorage, MailStore,
+    SafeStorageAdapter, StoreError, proposal_content_digest, resolve_data_key,
+    resolve_desktop_data_key,
 };
 use rune::Waker;
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
@@ -320,30 +321,15 @@ fn desktop_platform() -> DesktopPlatform {
     }
 }
 
-fn protected_profile_artifacts_exist(path: &std::path::Path) -> bool {
-    ["key.protected", "key.current.json", "key.local"]
-        .iter()
-        .any(|name| path.join(name).exists())
-}
-
 fn resolve_profile_key(
     path: &std::path::Path,
-    safe_storage: Option<&dyn SafeStorageAdapter>,
+    safe_storage: &dyn SafeStorageAdapter,
 ) -> Result<(emc2_store::DataKey, KeySource), BackendError> {
     if let Ok(explicit) = std::env::var("MAIL_DATA_KEY") {
         let (key, source) = resolve_data_key(path, Some(&explicit))?;
         return Ok((key, source));
     }
-    if let Some(adapter) = safe_storage {
-        return resolve_desktop_data_key(path, desktop_platform(), adapter)
-            .map_err(BackendError::from);
-    }
-    if protected_profile_artifacts_exist(path) {
-        return Err(BackendError(
-            "This profile uses an OS-protected mail key, but no platform safe-storage adapter is available. The key was not replaced.".into(),
-        ));
-    }
-    resolve_data_key(path, None).map_err(BackendError::from)
+    resolve_desktop_data_key(path, desktop_platform(), safe_storage).map_err(BackendError::from)
 }
 
 /// Owns the desktop side of the asynchronous backend. Commands are cheap to
@@ -356,6 +342,7 @@ pub struct BackendBridge {
     snapshots: Arc<Mutex<Option<StateSnapshot>>>,
     store: Arc<MailStore>,
     profile_dir: PathBuf,
+    key_source: Option<KeySource>,
 }
 
 impl BackendBridge {
@@ -363,18 +350,14 @@ impl BackendBridge {
         let ProfileConfig::IsolatedProfile(path) = profile else {
             return Ok(None);
         };
-        let (key, _) = resolve_profile_key(path, None)?;
-        let store = MailStore::open_with_key(path, key)?;
-        Ok(Some(Self::with_transport(
-            store,
-            path.clone(),
-            Arc::new(ProviderDispatch),
-        )))
+        let safe_storage = KeyringSafeStorage::new(path.clone());
+        Self::connect_with_safe_storage(profile, &safe_storage)
     }
 
-    /// Open a profile through the protected-key boundary. The production
-    /// adapter must be supplied by the desktop/platform layer; backend.rs does
-    /// not emulate OS safeStorage or weaken an existing protected profile.
+    /// Open a profile through an injected protected-key boundary. Production
+    /// startup uses `connect`, which supplies the OS-backed adapter; tests use
+    /// this entry point with fake adapters. Existing protected profiles are
+    /// never emulated, replaced or weakened.
     pub fn connect_with_safe_storage(
         profile: &ProfileConfig,
         safe_storage: &dyn SafeStorageAdapter,
@@ -382,12 +365,13 @@ impl BackendBridge {
         let ProfileConfig::IsolatedProfile(path) = profile else {
             return Ok(None);
         };
-        let (key, _) = resolve_profile_key(path, Some(safe_storage))?;
+        let (key, key_source) = resolve_profile_key(path, safe_storage)?;
         let store = MailStore::open_with_key(path, key)?;
-        Ok(Some(Self::with_transport(
+        Ok(Some(Self::with_transport_and_key_source(
             store,
             path.clone(),
             Arc::new(ProviderDispatch),
+            Some(key_source),
         )))
     }
 
@@ -396,13 +380,31 @@ impl BackendBridge {
         profile_dir: PathBuf,
         transport: Arc<dyn MailTransport>,
     ) -> Self {
-        Self::with_shared_store(Arc::new(store), profile_dir, transport)
+        Self::with_transport_and_key_source(store, profile_dir, transport, None)
+    }
+
+    fn with_transport_and_key_source(
+        store: MailStore,
+        profile_dir: PathBuf,
+        transport: Arc<dyn MailTransport>,
+        key_source: Option<KeySource>,
+    ) -> Self {
+        Self::with_shared_store_and_key_source(Arc::new(store), profile_dir, transport, key_source)
     }
 
     pub fn with_shared_store(
         store: Arc<MailStore>,
         profile_dir: PathBuf,
         transport: Arc<dyn MailTransport>,
+    ) -> Self {
+        Self::with_shared_store_and_key_source(store, profile_dir, transport, None)
+    }
+
+    fn with_shared_store_and_key_source(
+        store: Arc<MailStore>,
+        profile_dir: PathBuf,
+        transport: Arc<dyn MailTransport>,
+        key_source: Option<KeySource>,
     ) -> Self {
         let transport: Arc<dyn MailTransport> = Arc::new(SerializingTransport::new(transport));
         let (commands, mut command_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
@@ -481,6 +483,7 @@ impl BackendBridge {
             snapshots,
             store,
             profile_dir,
+            key_source,
         }
     }
 
@@ -520,6 +523,10 @@ impl BackendBridge {
         &self.profile_dir
     }
 
+    pub fn uses_linux_local_key_fallback(&self) -> bool {
+        self.key_source == Some(KeySource::LinuxLocalFallback)
+    }
+
     /// Export a user-passphrase backup. This direct bridge method is the
     /// backend-owned contract until the UI command enum can carry a passphrase.
     pub fn export_backup_with_passphrase(
@@ -557,6 +564,7 @@ impl BackendBridge {
     pub fn initial_state(&self) -> Result<AppState, BackendError> {
         let mut state = AppState::empty();
         state.demo_mode = false;
+        state.linux_local_key_fallback = self.uses_linux_local_key_fallback();
         state.accounts = self
             .store
             .list_accounts()?
@@ -1952,8 +1960,41 @@ mod tests {
     use emc2_core::{OutboxState, Provider, SyntheticDataset};
     use emc2_mail::MockTransport;
 
+    struct UnavailableSafeStorage;
+
+    impl SafeStorageAdapter for UnavailableSafeStorage {
+        fn encryption_available(&self) -> bool {
+            false
+        }
+
+        fn encrypt_string(&self, _plaintext: &str) -> Result<Vec<u8>, StoreError> {
+            Err(StoreError::Keyring("unavailable".into()))
+        }
+
+        fn decrypt_string(&self, _ciphertext: &[u8]) -> Result<String, StoreError> {
+            Err(StoreError::Keyring("unavailable".into()))
+        }
+    }
+
     fn test_profile(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("emc2-backend-{name}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn injected_safe_storage_surfaces_linux_local_fallback_state() {
+        let dir = test_profile("linux-local-fallback");
+        let profile = ProfileConfig::IsolatedProfile(dir.clone());
+        let bridge = BackendBridge::connect_with_safe_storage(&profile, &UnavailableSafeStorage)
+            .expect("fallback profile opens")
+            .expect("isolated profile connects");
+
+        assert!(bridge.uses_linux_local_key_fallback());
+        assert!(dir.join("key.local").exists());
+        assert!(!dir.join("key.protected").exists());
+        assert!(!dir.join("key").exists());
+        let state = bridge.initial_state().expect("initial state");
+        assert!(state.linux_local_key_fallback);
     }
 
     #[test]
