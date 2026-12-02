@@ -832,6 +832,18 @@ pub struct PendingSend {
     pub scheduled_for: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingOutboxCancel {
+    pub open_composer: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutboxCancelCompletion {
+    pub composer_preserved: bool,
+    pub send_unknown: bool,
+    pub schedule_only: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum RemoteImageLoad {
     Loading,
@@ -956,6 +968,7 @@ pub struct AppState {
     pub connect_form: ConnectAccountForm,
     pub teach_form: Option<TeachForm>,
     pub quick_track_edit: TextEdit,
+    pub outbox_reschedule_edit: TextEdit,
     pub privacy_hidden_edit: TextEdit,
     pub privacy_visible_edit: TextEdit,
     pub signature_edit: TextEdit,
@@ -1020,6 +1033,7 @@ pub struct AppState {
     pub linux_local_key_fallback: bool,
     pub pending_commands: Vec<BackendCommand>,
     pub pending_sends: Vec<PendingSend>,
+    pub pending_outbox_cancels: BTreeMap<String, PendingOutboxCancel>,
     pub image_cache: Option<Arc<ImageCache>>,
     pub remote_images: BTreeMap<String, RemoteImageLoad>,
 
@@ -1099,6 +1113,7 @@ impl AppState {
             connect_form: ConnectAccountForm::default(),
             teach_form: None,
             quick_track_edit: TextEdit::new(""),
+            outbox_reschedule_edit: TextEdit::new(""),
             privacy_hidden_edit: TextEdit::new(""),
             privacy_visible_edit: TextEdit::new(""),
             signature_edit: TextEdit::new(""),
@@ -1166,6 +1181,7 @@ impl AppState {
             linux_local_key_fallback: false,
             pending_commands: Vec::new(),
             pending_sends: Vec::new(),
+            pending_outbox_cancels: BTreeMap::new(),
             image_cache: None,
             remote_images: BTreeMap::new(),
             fixed_now_ms,
@@ -2684,18 +2700,34 @@ impl AppState {
         }
     }
 
+    pub fn record_outbox_cancel_intent(
+        &mut self,
+        requested_outbox_id: String,
+        open_composer: bool,
+    ) -> bool {
+        match self.pending_outbox_cancels.entry(requested_outbox_id) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(PendingOutboxCancel { open_composer });
+                true
+            }
+        }
+    }
+
     pub fn apply_outbox_cancel_result(
         &mut self,
         requested_outbox_id: &str,
         outbox_id: &str,
         result: Result<Draft, String>,
-    ) {
+    ) -> Result<OutboxCancelCompletion, String> {
+        let intent = self
+            .pending_outbox_cancels
+            .remove(requested_outbox_id)
+            .or_else(|| self.pending_outbox_cancels.remove(outbox_id));
         self.pending_sends.retain(|send| {
             send.client_outbox_id != requested_outbox_id && send.client_outbox_id != outbox_id
         });
-        let Ok(restored) = result else {
-            return;
-        };
+        let restored = result?;
         self.outbox
             .retain(|entry| entry.id != requested_outbox_id && entry.id != outbox_id);
         if let Some(existing) = self.drafts.iter_mut().find(|draft| draft.id == restored.id) {
@@ -2703,13 +2735,21 @@ impl AppState {
         } else {
             self.drafts.push(restored.clone());
         }
+        let open_requested = intent.is_none_or(|intent| intent.open_composer);
+        let composer_active = self.compose.is_some();
+        let opened_composer = open_requested && !composer_active;
         // A delayed cancellation must not replace a newer composer. When no
         // composer is active, open the restored source exactly once.
-        if self.compose.is_none() {
+        if opened_composer {
             let mut compose = ComposeState::from_draft(&restored);
             compose.save_status = "Recovered unsent draft".into();
             self.compose = Some(compose);
         }
+        Ok(OutboxCancelCompletion {
+            composer_preserved: open_requested && composer_active,
+            send_unknown: restored.send_unknown,
+            schedule_only: intent.is_some_and(|intent| !intent.open_composer),
+        })
     }
 
     pub fn apply_template(&mut self, template_id: &str) {
@@ -3435,6 +3475,7 @@ impl AppState {
             || self.settings_filter_edit.focused
             || self.contacts_search_edit.focused
             || self.quick_track_edit.focused
+            || self.outbox_reschedule_edit.focused
             || self.privacy_hidden_edit.focused
             || self.privacy_visible_edit.focused
             || self.signature_edit.focused
@@ -3978,6 +4019,10 @@ mod tests {
             |command| matches!(command, BackendCommand::CancelOutbox(id) if *id == outbox.id)
         ));
         assert!(
+            state.pending_outbox_cancels.is_empty(),
+            "undo-send uses the implicit recovery path"
+        );
+        assert!(
             state.outbox.iter().any(|entry| entry.id == outbox.id),
             "unacknowledged cancellation keeps the outbox entry visible"
         );
@@ -3989,14 +4034,19 @@ mod tests {
                 .any(|draft| draft.subject == "Exact undo subject"),
             "unacknowledged cancellation does not restore a duplicate draft"
         );
-        state.apply_outbox_cancel_result(
+        let failed = state.apply_outbox_cancel_result(
             &outbox.id,
             &outbox.id,
             Err("This send is already being submitted.".into()),
         );
+        assert!(failed.is_err());
         assert!(state.compose.is_none());
         assert!(state.outbox.iter().any(|entry| entry.id == outbox.id));
-        state.apply_outbox_cancel_result(&outbox.id, &outbox.id, Ok(saved_draft));
+        assert!(
+            state
+                .apply_outbox_cancel_result(&outbox.id, &outbox.id, Ok(saved_draft))
+                .is_ok()
+        );
         let restored = state
             .drafts
             .iter()
@@ -4074,7 +4124,11 @@ mod tests {
                 .any(|draft| draft.subject == "Shortcut undo"),
             "shortcut undo waits for cancellation confirmation"
         );
-        state.apply_outbox_cancel_result(&outbox_id, &outbox_id, Ok(saved_draft));
+        assert!(
+            state
+                .apply_outbox_cancel_result(&outbox_id, &outbox_id, Ok(saved_draft))
+                .is_ok()
+        );
         assert!(
             state
                 .drafts

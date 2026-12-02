@@ -20,8 +20,8 @@ use backend::{BackendBridge, BackendEvent, ProfileConfig, StateSnapshot, default
 use emc2_core::Provider;
 use rune::{AppSpec, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use state::{
-    AppState, AppToast, BackendCommand, DialogKind, MailView, NavRoute, ReadingLayout,
-    SettingsSection, ShellPreferenceStore, ToastKind, WorkView,
+    AppState, AppToast, BackendCommand, DialogKind, MailView, NavRoute, OutboxCancelCompletion,
+    ReadingLayout, SettingsSection, ShellPreferenceStore, ToastKind, WorkView,
 };
 use theme::{AppearanceMode, Emc2Theme};
 
@@ -502,6 +502,34 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn outbox_cancel_completion_copy(completion: OutboxCancelCompletion) -> (&'static str, ToastKind) {
+    if completion.send_unknown {
+        (
+            if completion.composer_preserved {
+                "Draft restored in Drafts; the open composer was preserved. Check your provider before resending an unknown outcome."
+            } else {
+                "Draft restored. Check your provider before resending an unknown outcome."
+            },
+            ToastKind::Warning,
+        )
+    } else if completion.composer_preserved {
+        (
+            "Draft restored in Drafts; the open composer was preserved.",
+            ToastKind::Warning,
+        )
+    } else if completion.schedule_only {
+        (
+            "Schedule cancelled. The exact draft is saved in Drafts.",
+            ToastKind::Success,
+        )
+    } else {
+        (
+            "Send cancelled before submission. Exact draft restored.",
+            ToastKind::Success,
+        )
+    }
+}
+
 fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
     match event {
         BackendEvent::ConnectAccountFinished { error } => {
@@ -589,21 +617,17 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             requested_outbox_id,
             outbox_id,
             result,
-        } => {
-            let error = result.as_ref().err().cloned();
-            state.apply_outbox_cancel_result(&requested_outbox_id, &outbox_id, result);
-            if let Some(error) = error {
+        } => match state.apply_outbox_cancel_result(&requested_outbox_id, &outbox_id, result) {
+            Ok(completion) => {
+                let (message, kind) = outbox_cancel_completion_copy(completion);
+                state.status_note = Some(message.into());
+                push_backend_toast(state, kind, message.into());
+            }
+            Err(error) => {
                 state.status_note = Some("This send could not be undone.".into());
                 push_backend_toast(state, ToastKind::Error, error);
-            } else {
-                state.status_note = Some("Send cancelled. The draft is recoverable.".into());
-                push_backend_toast(
-                    state,
-                    ToastKind::Success,
-                    "Send cancelled. The draft is recoverable in Drafts.".into(),
-                );
             }
-        }
+        },
         BackendEvent::OutboxUpdated(outbox) => {
             if state.outbox != outbox {
                 state.outbox = outbox;
@@ -922,6 +946,105 @@ mod tests {
             Some("authentication failed")
         );
         assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn outbox_cancel_completion_copy_uses_completion_state() {
+        let (unknown, unknown_kind) = outbox_cancel_completion_copy(OutboxCancelCompletion {
+            send_unknown: true,
+            ..OutboxCancelCompletion::default()
+        });
+        assert!(unknown.contains("Check your provider before resending"));
+        assert_eq!(unknown_kind, ToastKind::Warning);
+
+        let (preserved, _) = outbox_cancel_completion_copy(OutboxCancelCompletion {
+            composer_preserved: true,
+            ..OutboxCancelCompletion::default()
+        });
+        assert!(preserved.contains("restored in Drafts"));
+        assert!(preserved.contains("open composer was preserved"));
+
+        let (schedule, schedule_kind) = outbox_cancel_completion_copy(OutboxCancelCompletion {
+            schedule_only: true,
+            ..OutboxCancelCompletion::default()
+        });
+        assert!(schedule.contains("Schedule cancelled"));
+        assert_eq!(schedule_kind, ToastKind::Success);
+    }
+
+    #[test]
+    fn outbox_cancel_success_event_emits_one_completion_toast() {
+        let mut state = AppState::demo();
+        let entry = state.outbox[0].clone();
+        assert!(state.record_outbox_cancel_intent(entry.id.clone(), true));
+        let mut restored = state
+            .drafts
+            .iter()
+            .find(|draft| draft.id == entry.source_draft_id)
+            .cloned()
+            .expect("source draft");
+        restored.revision = entry.source_revision.saturating_add(1);
+
+        apply_backend_event(
+            &mut state,
+            BackendEvent::OutboxCancelFinished {
+                requested_outbox_id: entry.id.clone(),
+                outbox_id: entry.id.clone(),
+                result: Ok(restored),
+            },
+        );
+
+        assert_eq!(
+            state
+                .toasts
+                .iter()
+                .filter(|toast| toast.kind == ToastKind::Success)
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .toasts
+                .iter()
+                .filter(|toast| toast.kind == ToastKind::Error)
+                .count(),
+            0
+        );
+        assert!(state.pending_outbox_cancels.is_empty());
+    }
+
+    #[test]
+    fn outbox_cancel_error_event_emits_one_completion_toast() {
+        let mut state = AppState::demo();
+        let entry = state.outbox[0].clone();
+        assert!(state.record_outbox_cancel_intent(entry.id.clone(), true));
+
+        apply_backend_event(
+            &mut state,
+            BackendEvent::OutboxCancelFinished {
+                requested_outbox_id: entry.id.clone(),
+                outbox_id: entry.id.clone(),
+                result: Err("submission already started".into()),
+            },
+        );
+
+        assert_eq!(
+            state
+                .toasts
+                .iter()
+                .filter(|toast| toast.kind == ToastKind::Error)
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .toasts
+                .iter()
+                .filter(|toast| toast.kind == ToastKind::Success)
+                .count(),
+            0
+        );
+        assert!(state.pending_outbox_cancels.is_empty());
     }
 
     #[test]
