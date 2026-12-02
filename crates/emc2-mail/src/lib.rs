@@ -4,6 +4,7 @@
 
 pub mod actions;
 pub mod agent;
+pub mod agent_work;
 pub mod ai_sort;
 pub mod error;
 pub mod mcp;
