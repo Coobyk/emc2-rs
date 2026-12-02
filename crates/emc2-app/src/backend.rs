@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use emc2_core::{
     Account, AccountCredentials, AgentGrant, AgentProposal, AgentProposalReceipt,
@@ -27,7 +27,7 @@ use emc2_store::{
     resolve_desktop_data_key,
 };
 use rune::Waker;
-use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::state::{AppState, BackendCommand, OAuthClientInput, ToastKind};
@@ -42,8 +42,49 @@ const DAY_MS: i64 = 86_400_000;
 
 type OnlineCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
-fn outbox_tick_gap_requires_review(previous: i64, now: i64) -> bool {
-    now < previous || now - previous > 2_000
+const OUTBOX_TICK_INTERVAL: Duration = Duration::from_millis(250);
+const OUTBOX_TICK_GAP_TOLERANCE_MS: i128 = 2_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutboxHeartbeat {
+    wall_elapsed_ms: i64,
+    monotonic_elapsed_ms: u128,
+}
+
+fn outbox_tick_gap_requires_review(wall_elapsed_ms: i64, monotonic_elapsed_ms: u128) -> bool {
+    wall_elapsed_ms < 0
+        || monotonic_elapsed_ms as i128 > OUTBOX_TICK_GAP_TOLERANCE_MS
+        || (wall_elapsed_ms as i128 - monotonic_elapsed_ms as i128).abs()
+            > OUTBOX_TICK_GAP_TOLERANCE_MS
+}
+
+fn spawn_outbox_heartbeat() -> watch::Receiver<OutboxHeartbeat> {
+    let (sender, receiver) = watch::channel(OutboxHeartbeat {
+        wall_elapsed_ms: 0,
+        monotonic_elapsed_ms: 0,
+    });
+    thread::Builder::new()
+        .name("emc2-outbox-heartbeat".into())
+        .spawn(move || {
+            let mut previous_wall = now_ms();
+            let mut previous_monotonic = Instant::now();
+            loop {
+                thread::sleep(OUTBOX_TICK_INTERVAL);
+                let wall = now_ms();
+                let monotonic = Instant::now();
+                let heartbeat = OutboxHeartbeat {
+                    wall_elapsed_ms: wall - previous_wall,
+                    monotonic_elapsed_ms: monotonic.duration_since(previous_monotonic).as_millis(),
+                };
+                previous_wall = wall;
+                previous_monotonic = monotonic;
+                if sender.send(heartbeat).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawn emc2 outbox heartbeat");
+    receiver
 }
 
 fn default_online_check() -> OnlineCheck {
@@ -89,6 +130,19 @@ pub enum BackendEvent {
         messages: usize,
         last_sync: Option<i64>,
         error: Option<String>,
+    },
+    DraftSaveFinished {
+        client_draft_id: String,
+        result: Result<Draft, String>,
+    },
+    OutboxEnqueueFinished {
+        client_outbox_id: String,
+        result: Result<OutboxStatus, String>,
+    },
+    OutboxCancelFinished {
+        requested_outbox_id: String,
+        outbox_id: String,
+        result: Result<Draft, String>,
     },
     OutboxUpdated(Vec<OutboxStatus>),
     McpStatus {
@@ -302,6 +356,8 @@ pub(crate) struct StateSnapshot {
     pub messages: Vec<Mail>,
     pub drafts: Vec<Draft>,
     pub outbox: Vec<OutboxStatus>,
+    pub draft_id_aliases: BTreeMap<(String, String), String>,
+    pub outbox_id_aliases: BTreeMap<String, String>,
     pub rules: Vec<Rule>,
     pub commitments: Vec<Commitment>,
     pub projects: Vec<Project>,
@@ -567,6 +623,7 @@ impl BackendBridge {
         let transport: Arc<dyn MailTransport> =
             Arc::new(SerializingTransport::new(transport, Arc::clone(&store)));
         let (commands, mut command_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
+        let mut outbox_heartbeats = spawn_outbox_heartbeat();
         let (events, event_rx) = mpsc::channel::<BackendEvent>();
         let waker = Arc::new(Mutex::new(None::<Waker>));
         let sink = EventSink {
@@ -602,7 +659,6 @@ impl BackendBridge {
                         snapshots: worker_snapshots,
                         mcp: None,
                         remote_image_permits: Arc::new(Semaphore::new(6)),
-                        previous_outbox_tick: now_ms(),
                         gmail_oauth,
                         gmail_oauth_flow: None,
                         legacy_draft_aliases: BTreeMap::new(),
@@ -625,16 +681,18 @@ impl BackendBridge {
                     if !unsynced_accounts.is_empty() {
                         worker.sync_accounts(unsynced_accounts).await;
                     }
-                    worker.previous_outbox_tick = now_ms();
-                    let mut outbox_tick = tokio::time::interval(Duration::from_millis(250));
                     loop {
                         tokio::select! {
                             command = command_rx.recv() => {
                                 let Some(command) = command else { break };
                                 worker.handle_command(command).await;
                             }
-                            _ = outbox_tick.tick() => {
-                                worker.process_outbox_tick().await;
+                            heartbeat = outbox_heartbeats.changed() => {
+                                if heartbeat.is_err() {
+                                    break;
+                                }
+                                let heartbeat = *outbox_heartbeats.borrow();
+                                worker.process_outbox_tick(heartbeat).await;
                             }
                         }
                     }
@@ -972,6 +1030,8 @@ fn capture_state_snapshot(store: &Arc<MailStore>) -> Option<StateSnapshot> {
         messages: store.list_mails().ok()?,
         drafts: store.list_records(KIND_DRAFT).ok()?,
         outbox: store.outbox_statuses().ok()?,
+        draft_id_aliases: BTreeMap::new(),
+        outbox_id_aliases: BTreeMap::new(),
         rules: store.list_rules().ok()?,
         commitments: workspace.commitments,
         projects: workspace.projects,
@@ -989,9 +1049,16 @@ fn capture_state_snapshot(store: &Arc<MailStore>) -> Option<StateSnapshot> {
 }
 
 fn publish_state_snapshot(store: &Arc<MailStore>, snapshots: &Arc<Mutex<Option<StateSnapshot>>>) {
-    if let Some(snapshot) = capture_state_snapshot(store)
+    if let Some(mut snapshot) = capture_state_snapshot(store)
         && let Ok(mut slot) = snapshots.lock()
     {
+        // OAuth completion publishes outside the worker and does not own the
+        // legacy-alias maps. Preserve the worker-published maps rather than
+        // replacing them with empty maps before the next command snapshot.
+        if let Some(existing) = slot.as_ref() {
+            snapshot.draft_id_aliases = existing.draft_id_aliases.clone();
+            snapshot.outbox_id_aliases = existing.outbox_id_aliases.clone();
+        }
         *slot = Some(snapshot);
     }
 }
@@ -1003,7 +1070,6 @@ struct BackendWorker {
     snapshots: Arc<Mutex<Option<StateSnapshot>>>,
     mcp: Option<emc2_mail::McpServerHandle>,
     remote_image_permits: Arc<Semaphore>,
-    previous_outbox_tick: i64,
     gmail_oauth: Arc<dyn GmailOAuthConnector>,
     gmail_oauth_flow: Option<GmailOAuthFlow>,
     legacy_draft_aliases: BTreeMap<(String, String), String>,
@@ -1039,14 +1105,25 @@ impl BackendWorker {
                 .delete_rule(&id)
                 .map(|_| ())
                 .map_err(BackendError::from),
-            BackendCommand::SaveDraft(draft) => self.save_draft(draft),
+            BackendCommand::SaveDraft(draft) => {
+                let client_draft_id = draft.id.clone();
+                let result = self.save_draft(draft);
+                self.emit_draft_save_finished(client_draft_id, result);
+                Ok(())
+            }
             BackendCommand::DeleteDraft(id) => self.delete_draft(&id),
             BackendCommand::SaveDraftChecked {
                 account_id,
                 draft_id,
                 content,
                 expected_revision,
-            } => self.save_draft_checked(&account_id, &draft_id, content, expected_revision),
+            } => {
+                let client_draft_id = draft_id.clone();
+                let result =
+                    self.save_draft_checked(&account_id, &draft_id, content, expected_revision);
+                self.emit_draft_save_finished(client_draft_id, result);
+                Ok(())
+            }
             BackendCommand::DeleteDraftChecked {
                 account_id,
                 draft_id,
@@ -1066,15 +1143,24 @@ impl BackendWorker {
                 source_revision,
                 schedule_at,
                 ..
-            } => self.enqueue_outbox(
-                &outbox_id,
-                account_id,
-                content,
-                source_draft_id,
-                source_revision,
-                schedule_at,
-            ),
-            BackendCommand::CancelOutbox(id) => self.cancel_outbox(&id),
+            } => {
+                let client_outbox_id = outbox_id.clone();
+                let result = self.enqueue_outbox(
+                    &outbox_id,
+                    account_id,
+                    content,
+                    source_draft_id,
+                    source_revision,
+                    schedule_at,
+                );
+                self.emit_outbox_enqueue_finished(client_outbox_id, result);
+                Ok(())
+            }
+            BackendCommand::CancelOutbox(id) => {
+                let result = self.cancel_outbox(&id);
+                self.emit_outbox_cancel_finished(id, result);
+                Ok(())
+            }
             BackendCommand::RescheduleOutbox { id, schedule_at } => {
                 self.reschedule_outbox(&id, schedule_at)
             }
@@ -1346,20 +1432,30 @@ impl BackendWorker {
             .unwrap_or_else(|| id.to_string())
     }
 
-    fn save_draft(&mut self, draft: Draft) -> Result<(), BackendError> {
+    fn save_draft(&mut self, draft: Draft) -> Result<Draft, BackendError> {
         let content = draft.content();
         let canonical_id = self.canonical_draft_id(&draft.account_id, &draft.id);
         if let Some(current) = self.store.get_draft(&draft.account_id, &canonical_id)? {
             if current.revision == draft.revision && current.content() == content {
-                return Ok(());
+                return Ok(current);
             }
-            let expected_revision = draft
-                .revision
-                .checked_sub(1)
-                .ok_or_else(|| BackendError("Draft revision is invalid.".into()))?;
-            self.store
-                .save_draft(&draft.account_id, &canonical_id, content, expected_revision)?;
-            return Ok(());
+            let expected_revision = if draft.revision == 0 {
+                return Err(BackendError("Draft revision is invalid.".into()));
+            } else if canonical_id != draft.id && draft.revision == 1 && current.revision == 1 {
+                // A canonical snapshot can replace the client-local id before the
+                // composer learns the canonical id. That first reconciled edit is
+                // still revision one locally, but it is an update of canonical
+                // revision one rather than another create. Newer canonical
+                // revisions deliberately fall through to the checked store write
+                // and conflict instead of being overwritten.
+                1
+            } else {
+                draft.revision - 1
+            };
+            return self
+                .store
+                .save_draft(&draft.account_id, &canonical_id, content, expected_revision)
+                .map_err(BackendError::from);
         }
         if draft.revision != 1 {
             return Err(BackendError(
@@ -1368,10 +1464,12 @@ impl BackendWorker {
         }
         let created = self.store.create_draft(&draft.account_id, content)?;
         if created.id != draft.id {
-            self.legacy_draft_aliases
-                .insert((draft.account_id.clone(), draft.id.clone()), created.id);
+            self.legacy_draft_aliases.insert(
+                (draft.account_id.clone(), draft.id.clone()),
+                created.id.clone(),
+            );
         }
-        Ok(())
+        Ok(created)
     }
 
     fn save_draft_checked(
@@ -1380,10 +1478,22 @@ impl BackendWorker {
         draft_id: &str,
         content: DraftContent,
         expected_revision: u32,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Draft, BackendError> {
+        let canonical_id = self.canonical_draft_id(account_id, draft_id);
         self.store
-            .save_draft(account_id, draft_id, content, expected_revision)?;
-        Ok(())
+            .save_draft(account_id, &canonical_id, content, expected_revision)
+            .map_err(BackendError::from)
+    }
+
+    fn emit_draft_save_finished(
+        &self,
+        client_draft_id: String,
+        result: Result<Draft, BackendError>,
+    ) {
+        self.sink.emit(BackendEvent::DraftSaveFinished {
+            client_draft_id,
+            result: result.map_err(|error| error.to_string()),
+        });
     }
 
     fn delete_draft(&mut self, id: &str) -> Result<(), BackendError> {
@@ -1416,10 +1526,15 @@ impl BackendWorker {
         expected_revision: u32,
         confirm_unknown: bool,
     ) -> Result<(), BackendError> {
-        self.store
-            .delete_draft(account_id, draft_id, expected_revision, confirm_unknown)?;
+        let canonical_id = self.canonical_draft_id(account_id, draft_id);
+        self.store.delete_draft(
+            account_id,
+            &canonical_id,
+            expected_revision,
+            confirm_unknown,
+        )?;
         self.legacy_draft_aliases
-            .retain(|_, canonical| canonical.as_str() != draft_id);
+            .retain(|_, canonical| canonical.as_str() != canonical_id.as_str());
         Ok(())
     }
 
@@ -1730,11 +1845,23 @@ impl BackendWorker {
             .unwrap_or_else(|| id.to_string())
     }
 
-    fn cancel_outbox(&self, id: &str) -> Result<(), BackendError> {
+    fn cancel_outbox(&self, id: &str) -> Result<Draft, BackendError> {
         let canonical_id = self.canonical_outbox_id(id);
-        self.store.cancel_outbox_to_draft(&canonical_id)?;
+        let restored = self.store.cancel_outbox_to_draft(&canonical_id)?;
         self.emit_outbox();
-        Ok(())
+        Ok(restored)
+    }
+
+    fn emit_outbox_cancel_finished(
+        &self,
+        requested_outbox_id: String,
+        result: Result<Draft, BackendError>,
+    ) {
+        self.sink.emit(BackendEvent::OutboxCancelFinished {
+            outbox_id: self.canonical_outbox_id(&requested_outbox_id),
+            requested_outbox_id,
+            result: result.map_err(|error| error.to_string()),
+        });
     }
 
     fn rename_account(&self, id: &str, name: Option<String>) -> Result<(), BackendError> {
@@ -1845,7 +1972,7 @@ impl BackendWorker {
         source_draft_id: String,
         source_revision: u32,
         schedule_at: Option<i64>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<OutboxStatus, BackendError> {
         let source_draft_id = self.canonical_draft_id(&account_id, &source_draft_id);
         let payload = SendPayload {
             account_id,
@@ -1867,10 +1994,21 @@ impl BackendWorker {
                 .enqueue_outbox(payload, &source_draft_id, source_revision, schedule_at)?;
         if status.id != client_outbox_id {
             self.legacy_outbox_aliases
-                .insert(client_outbox_id.to_string(), status.id);
+                .insert(client_outbox_id.to_string(), status.id.clone());
         }
         self.emit_outbox();
-        Ok(())
+        Ok(status)
+    }
+
+    fn emit_outbox_enqueue_finished(
+        &self,
+        client_outbox_id: String,
+        result: Result<OutboxStatus, BackendError>,
+    ) {
+        self.sink.emit(BackendEvent::OutboxEnqueueFinished {
+            client_outbox_id,
+            result: result.map_err(|error| error.to_string()),
+        });
     }
 
     fn reschedule_outbox(&self, id: &str, schedule_at: i64) -> Result<(), BackendError> {
@@ -1962,7 +2100,13 @@ impl BackendWorker {
     }
 
     fn publish_snapshot(&self) {
-        publish_state_snapshot(&self.store, &self.snapshots);
+        if let Some(mut snapshot) = capture_state_snapshot(&self.store)
+            && let Ok(mut slot) = self.snapshots.lock()
+        {
+            snapshot.draft_id_aliases = self.legacy_draft_aliases.clone();
+            snapshot.outbox_id_aliases = self.legacy_outbox_aliases.clone();
+            *slot = Some(snapshot);
+        }
     }
 
     async fn restore_mcp(&mut self) {
@@ -2077,9 +2221,12 @@ impl BackendWorker {
         Ok(())
     }
 
-    async fn process_outbox_tick(&mut self) {
+    async fn process_outbox_tick(&mut self, heartbeat: OutboxHeartbeat) {
         let now = now_ms();
-        if outbox_tick_gap_requires_review(self.previous_outbox_tick, now) {
+        if outbox_tick_gap_requires_review(
+            heartbeat.wall_elapsed_ms,
+            heartbeat.monotonic_elapsed_ms,
+        ) {
             match self.hold_pending_outbox_for_review() {
                 Ok(0) => {}
                 Ok(count) => {
@@ -2092,7 +2239,6 @@ impl BackendWorker {
                 Err(error) => self.sink.error(error),
             }
         }
-        self.previous_outbox_tick = now;
         self.online = (self.online_check)();
         let due = match self.store.list_outbox() {
             Ok(entries) => entries
@@ -2541,6 +2687,9 @@ mod tests {
                     assert_eq!(error, None);
                 }
                 BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::OutboxEnqueueFinished { .. }
+                | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
@@ -2570,7 +2719,6 @@ mod tests {
                 outbox_id: "bridge-outbox-test".into(),
                 account_id: draft.account_id.clone(),
                 content: draft.content(),
-                due_at: 0,
                 source_draft_id: draft.id.clone(),
                 source_revision: draft.revision,
                 schedule_at: None,
@@ -2655,6 +2803,9 @@ mod tests {
                 BackendEvent::SyncStarted => sync_started = true,
                 BackendEvent::SyncFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::OutboxEnqueueFinished { .. }
+                | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
@@ -2905,6 +3056,9 @@ mod tests {
                     saw_sync_finished = true;
                 }
                 BackendEvent::Notice { .. }
+                | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::OutboxEnqueueFinished { .. }
+                | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
                 | BackendEvent::McpStatus { .. }
@@ -2965,6 +3119,9 @@ mod tests {
                 BackendEvent::SyncStarted => sync_started = true,
                 BackendEvent::SyncFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::OutboxEnqueueFinished { .. }
+                | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
@@ -3201,6 +3358,9 @@ mod tests {
                 BackendEvent::SyncStarted
                 | BackendEvent::SyncFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::OutboxEnqueueFinished { .. }
+                | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
@@ -3286,12 +3446,26 @@ mod tests {
             let Some(event) = bridge.recv_event(remaining) else {
                 continue;
             };
-            if let BackendEvent::Notice {
-                kind: ToastKind::Error,
-                message,
-            } = event
-                && message.contains(needle)
-            {
+            let message = match event {
+                BackendEvent::Notice {
+                    kind: ToastKind::Error,
+                    message,
+                } => Some(message),
+                BackendEvent::DraftSaveFinished {
+                    result: Err(message),
+                    ..
+                }
+                | BackendEvent::OutboxEnqueueFinished {
+                    result: Err(message),
+                    ..
+                }
+                | BackendEvent::OutboxCancelFinished {
+                    result: Err(message),
+                    ..
+                } => Some(message),
+                _ => None,
+            };
+            if message.is_some_and(|message| message.contains(needle)) {
                 return;
             }
         }
@@ -3302,7 +3476,6 @@ mod tests {
             outbox_id: format!("client-outbox-{}", uuid::Uuid::new_v4()),
             account_id: account_id.into(),
             content: draft.content(),
-            due_at: schedule_at.unwrap_or(0),
             source_draft_id: draft.id.clone(),
             source_revision: draft.revision,
             schedule_at,
@@ -3678,9 +3851,12 @@ mod tests {
 
     #[test]
     fn outbox_tick_gap_rule_holds_backwards_or_stalled_clocks() {
-        assert!(!outbox_tick_gap_requires_review(10_000, 12_000));
-        assert!(outbox_tick_gap_requires_review(10_000, 12_001));
-        assert!(outbox_tick_gap_requires_review(10_000, 9_999));
+        assert!(!outbox_tick_gap_requires_review(250, 250));
+        assert!(!outbox_tick_gap_requires_review(2_000, 2_000));
+        assert!(outbox_tick_gap_requires_review(2_001, 2_001));
+        assert!(outbox_tick_gap_requires_review(-1, 250));
+        assert!(outbox_tick_gap_requires_review(2_300, 250));
+        assert!(outbox_tick_gap_requires_review(250, 2_300));
     }
 
     #[test]
@@ -3799,6 +3975,16 @@ mod tests {
         bridge
             .send(BackendCommand::SaveDraft(client_draft.clone()))
             .expect("legacy save command accepted");
+        bridge
+            .send(BackendCommand::SendMail {
+                outbox_id: "legacy-client-outbox".into(),
+                account_id: account_id.clone(),
+                content: client_draft.content(),
+                source_draft_id: client_draft.id.clone(),
+                source_revision: client_draft.revision,
+                schedule_at: None,
+            })
+            .expect("queue command accepted after ordered save");
         wait_until(
             || {
                 store
@@ -3817,17 +4003,6 @@ mod tests {
             .expect("canonical draft");
         assert_ne!(canonical.id, client_draft.id);
 
-        bridge
-            .send(BackendCommand::SendMail {
-                outbox_id: "legacy-client-outbox".into(),
-                account_id: account_id.clone(),
-                content: client_draft.content(),
-                due_at: 0,
-                source_draft_id: client_draft.id.clone(),
-                source_revision: client_draft.revision,
-                schedule_at: None,
-            })
-            .expect("queue command accepted");
         wait_until(
             || store.list_outbox().expect("read outbox").len() == 1,
             "outbox entry was not queued",
@@ -3849,6 +4024,120 @@ mod tests {
                 .expect("read draft")
                 .is_some(),
             "cancel restores the canonical source draft"
+        );
+    }
+
+    #[test]
+    fn legacy_save_after_canonical_reconciliation_updates_then_conflicts() {
+        let (store, dir) = synthetic_store("legacy-reconciled-save");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let mut local = Draft {
+            calendar_context: None,
+            id: "local-reconciled-draft".into(),
+            account_id: account_id.clone(),
+            revision: 1,
+            updated_at: now_ms(),
+            send_unknown: false,
+            html: None,
+            invitation: None,
+            cc: None,
+            bcc: None,
+            attachments: None,
+            to: vec!["person@example.test".into()],
+            subject: "Reconciled save".into(),
+            body: "initial".into(),
+            in_reply_to: None,
+            thread_id: None,
+            references: None,
+        };
+        bridge
+            .send(BackendCommand::SaveDraft(local.clone()))
+            .expect("initial save accepted");
+        wait_until(
+            || {
+                store
+                    .list_records::<Draft>(KIND_DRAFT)
+                    .expect("list drafts")
+                    .iter()
+                    .any(|draft| draft.subject == "Reconciled save")
+            },
+            "canonical draft was not created",
+        );
+        local.body = "first reconciled edit".into();
+        bridge
+            .send(BackendCommand::SaveDraft(local.clone()))
+            .expect("reconciled edit accepted");
+        wait_until(
+            || {
+                store
+                    .list_records::<Draft>(KIND_DRAFT)
+                    .expect("list drafts")
+                    .iter()
+                    .any(|draft| draft.revision == 2 && draft.body == "first reconciled edit")
+            },
+            "first post-snapshot edit was not committed",
+        );
+        local.body = "conflicting stale overwrite".into();
+        bridge
+            .send(BackendCommand::SaveDraft(local))
+            .expect("stale overwrite command accepted");
+        expect_backend_error(&bridge, "changed before the write could be committed");
+        assert!(
+            !store
+                .list_records::<Draft>(KIND_DRAFT)
+                .expect("list drafts")
+                .iter()
+                .any(|draft| draft.body == "conflicting stale overwrite"),
+            "stale client-local revision overwrote a newer canonical draft"
+        );
+    }
+
+    #[test]
+    fn cancel_submitting_send_is_refused_without_restoring_source() {
+        let (store, dir) = synthetic_store("cancel-submitting-refusal");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let account_id = first_account_id(&store);
+        let draft = store
+            .create_draft(&account_id, backend_draft_content("Submitting refusal"))
+            .expect("create draft");
+        bridge
+            .send(send_command(&account_id, &draft, None))
+            .expect("send command accepted");
+        wait_until(
+            || store.list_outbox().expect("read outbox").len() == 1,
+            "outbox entry was not queued",
+        );
+        let outbox_id = store.list_outbox().expect("read outbox")[0]
+            .status
+            .id
+            .clone();
+        store
+            .mark_outbox_submitting(&outbox_id)
+            .expect("mark submitting");
+        bridge
+            .send(BackendCommand::CancelOutbox(outbox_id.clone()))
+            .expect("cancel command accepted");
+        expect_backend_error(&bridge, "This send cannot be undone");
+        let entry = store
+            .get_outbox(&outbox_id)
+            .expect("read outbox")
+            .expect("submitting entry remains");
+        assert_eq!(entry.status.state, OutboxState::Submitting);
+        assert!(
+            store
+                .get_draft(&account_id, &draft.id)
+                .expect("read source")
+                .is_some(),
+            "refused cancellation must not mutate the source draft"
         );
     }
 

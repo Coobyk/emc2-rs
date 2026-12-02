@@ -819,6 +819,19 @@ pub struct AppToast {
     pub undo_action: Option<UndoAction>,
 }
 
+/// Correlates a fire-and-forget compose send with its durable backend
+/// acknowledgement. The UI command remains ordered after the draft save; this
+/// record lets later composer code close or recover only after the outbox
+/// enqueue result arrives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSend {
+    pub client_outbox_id: String,
+    pub account_id: String,
+    pub source_draft_id: String,
+    pub source_revision: u32,
+    pub scheduled_for: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub enum RemoteImageLoad {
     Loading,
@@ -871,7 +884,6 @@ pub enum BackendCommand {
         outbox_id: String,
         account_id: String,
         content: DraftContent,
-        due_at: i64,
         source_draft_id: String,
         source_revision: u32,
         schedule_at: Option<i64>,
@@ -1007,6 +1019,7 @@ pub struct AppState {
     pub demo_mode: bool,
     pub linux_local_key_fallback: bool,
     pub pending_commands: Vec<BackendCommand>,
+    pub pending_sends: Vec<PendingSend>,
     pub image_cache: Option<Arc<ImageCache>>,
     pub remote_images: BTreeMap<String, RemoteImageLoad>,
 
@@ -1152,6 +1165,7 @@ impl AppState {
             demo_mode,
             linux_local_key_fallback: false,
             pending_commands: Vec::new(),
+            pending_sends: Vec::new(),
             image_cache: None,
             remote_images: BTreeMap::new(),
             fixed_now_ms,
@@ -2325,21 +2339,17 @@ impl AppState {
                     self.save_mail_command(&mail_id);
                 }
             }
-            UndoAction::UndoSend { outbox_id, draft } => {
-                let draft = draft.as_ref().clone();
-                self.outbox.retain(|entry| entry.id != outbox_id);
+            UndoAction::UndoSend { outbox_id, .. } => {
+                // Cancellation is not confirmed yet. Keep the outbox entry and
+                // the source draft closed until OutboxCancelFinished commits
+                // the restored canonical draft; otherwise a Submitting or Sent
+                // refusal would open a duplicate-send path.
                 self.pending_commands
                     .push(BackendCommand::CancelOutbox(outbox_id));
-                if let Some(existing) = self
-                    .drafts
-                    .iter_mut()
-                    .find(|existing| existing.id == draft.id)
-                {
-                    *existing = draft.clone();
-                } else {
-                    self.drafts.push(draft.clone());
-                }
-                self.compose = Some(ComposeState::from_draft(&draft));
+                self.status_note = Some(
+                    "Undo requested. The outbox entry stays visible until cancellation is confirmed."
+                        .into(),
+                );
             }
         }
     }
@@ -2506,23 +2516,200 @@ impl AppState {
         self.outbox.push(status);
         self.drafts.retain(|stored| stored.id != draft.id);
         self.compose = None;
+        self.pending_sends.push(PendingSend {
+            client_outbox_id: outbox_id.clone(),
+            account_id: draft.account_id.clone(),
+            source_draft_id: draft.id.clone(),
+            source_revision: draft.revision,
+            scheduled_for,
+        });
         self.pending_commands.push(BackendCommand::SendMail {
             outbox_id: outbox_id.clone(),
             account_id: draft.account_id.clone(),
             content: draft.content(),
-            due_at,
             source_draft_id: draft.id.clone(),
             source_revision: draft.revision,
             schedule_at: scheduled_for,
         });
+        let undo_action = scheduled_for.is_none().then(|| UndoAction::UndoSend {
+            outbox_id,
+            draft: Box::new(draft),
+        });
         self.push_toast(
-            "Send scheduled",
+            if scheduled_for.is_some() {
+                "Send scheduled"
+            } else {
+                "Send queued"
+            },
             ToastKind::Info,
-            Some(UndoAction::UndoSend {
-                outbox_id,
-                draft: Box::new(draft),
-            }),
+            undo_action,
         );
+    }
+
+    pub fn reconcile_draft_alias(&mut self, account_id: &str, legacy_id: &str, canonical_id: &str) {
+        if legacy_id == canonical_id {
+            return;
+        }
+        if let Some(compose) = &mut self.compose
+            && compose.account_id == account_id
+            && compose.draft_id.as_deref() == Some(legacy_id)
+        {
+            compose.draft_id = Some(canonical_id.to_string());
+        }
+        for pending in &mut self.pending_sends {
+            if pending.account_id == account_id && pending.source_draft_id == legacy_id {
+                pending.source_draft_id = canonical_id.to_string();
+            }
+        }
+        for entry in &mut self.outbox {
+            if entry.account_id == account_id && entry.source_draft_id == legacy_id {
+                entry.source_draft_id = canonical_id.to_string();
+            }
+        }
+    }
+
+    pub fn reconcile_outbox_alias(&mut self, legacy_id: &str, canonical_id: &str) {
+        if legacy_id == canonical_id {
+            return;
+        }
+        for toast in &mut self.toasts {
+            if let Some(UndoAction::UndoSend { outbox_id, .. }) = &mut toast.undo_action
+                && outbox_id == legacy_id
+            {
+                *outbox_id = canonical_id.to_string();
+            }
+        }
+    }
+
+    pub fn reconcile_saved_draft(&mut self, client_draft_id: &str, saved: &Draft) {
+        self.reconcile_draft_alias(&saved.account_id, client_draft_id, &saved.id);
+        if client_draft_id != saved.id
+            && let Some(index) = self
+                .drafts
+                .iter()
+                .position(|draft| draft.id == client_draft_id)
+        {
+            if self.drafts[index].revision > saved.revision {
+                // A newer optimistic edit is already queued. Move it onto the
+                // canonical lineage without regressing its content or revision.
+                self.drafts[index].id = saved.id.clone();
+            } else {
+                self.drafts.remove(index);
+            }
+        }
+        match self.drafts.iter().position(|draft| draft.id == saved.id) {
+            Some(index) if self.drafts[index].revision <= saved.revision => {
+                self.drafts[index] = saved.clone();
+            }
+            None => self.drafts.push(saved.clone()),
+            _ => {}
+        }
+        if let Some(compose) = &mut self.compose
+            && compose.account_id == saved.account_id
+            && compose.draft_id.as_deref() == Some(saved.id.as_str())
+        {
+            compose.save_status = "Saved".into();
+        }
+    }
+
+    pub fn note_draft_save_failure(&mut self, client_draft_id: &str, error: &str) {
+        if let Some(compose) = &mut self.compose
+            && compose.draft_id.as_deref() == Some(client_draft_id)
+        {
+            compose.save_status = format!("Not saved: {error}");
+        }
+    }
+
+    pub fn apply_outbox_enqueue_result(
+        &mut self,
+        client_outbox_id: &str,
+        result: Result<OutboxStatus, String>,
+    ) {
+        let pending = self
+            .pending_sends
+            .iter()
+            .position(|send| send.client_outbox_id == client_outbox_id)
+            .map(|index| self.pending_sends.remove(index));
+        match result {
+            Ok(status) => {
+                if let Some(pending) = pending
+                    && pending.source_draft_id != status.source_draft_id
+                {
+                    self.reconcile_draft_alias(
+                        &status.account_id,
+                        &pending.source_draft_id,
+                        &status.source_draft_id,
+                    );
+                }
+                let mut inserted = false;
+                for entry in &mut self.outbox {
+                    if entry.id == client_outbox_id || entry.id == status.id {
+                        *entry = status.clone();
+                        inserted = true;
+                    }
+                }
+                if !inserted {
+                    self.outbox.push(status.clone());
+                }
+                self.outbox
+                    .dedup_by(|next, previous| next.id == previous.id);
+                self.reconcile_outbox_alias(client_outbox_id, &status.id);
+                if status.scheduled_for.is_some() {
+                    for toast in &mut self.toasts {
+                        if matches!(
+                            &toast.undo_action,
+                            Some(UndoAction::UndoSend { outbox_id, .. })
+                                if outbox_id == &status.id || outbox_id == client_outbox_id
+                        ) {
+                            toast.undo_action = None;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                // The enqueue was refused before a provider attempt. Remove only
+                // the optimistic client entry and disarm its undo shortcut; the
+                // canonical snapshot restores the saved draft for explicit recovery.
+                self.outbox.retain(|entry| entry.id != client_outbox_id);
+                for toast in &mut self.toasts {
+                    if matches!(
+                        &toast.undo_action,
+                        Some(UndoAction::UndoSend { outbox_id, .. })
+                            if outbox_id == client_outbox_id
+                    ) {
+                        toast.undo_action = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_outbox_cancel_result(
+        &mut self,
+        requested_outbox_id: &str,
+        outbox_id: &str,
+        result: Result<Draft, String>,
+    ) {
+        self.pending_sends.retain(|send| {
+            send.client_outbox_id != requested_outbox_id && send.client_outbox_id != outbox_id
+        });
+        let Ok(restored) = result else {
+            return;
+        };
+        self.outbox
+            .retain(|entry| entry.id != requested_outbox_id && entry.id != outbox_id);
+        if let Some(existing) = self.drafts.iter_mut().find(|draft| draft.id == restored.id) {
+            *existing = restored.clone();
+        } else {
+            self.drafts.push(restored.clone());
+        }
+        // A delayed cancellation must not replace a newer composer. When no
+        // composer is active, open the restored source exactly once.
+        if self.compose.is_none() {
+            let mut compose = ComposeState::from_draft(&restored);
+            compose.save_status = "Recovered unsent draft".into();
+            self.compose = Some(compose);
+        }
     }
 
     pub fn apply_template(&mut self, template_id: &str) {
@@ -3758,31 +3945,96 @@ mod tests {
             outbox.due_at,
             state.now_ms() + state.undo_send_delay_secs as i64 * 1_000
         );
-        assert!(state.pending_commands.iter().any(
-            |command| matches!(command, BackendCommand::SendMail { outbox_id, .. } if *outbox_id == outbox.id)
-        ));
+        let save_index = state
+            .pending_commands
+            .iter()
+            .position(|command| matches!(command, BackendCommand::SaveDraft(_)))
+            .expect("send saves the draft first");
+        let send_index = state
+            .pending_commands
+            .iter()
+            .position(
+                |command| matches!(command, BackendCommand::SendMail { outbox_id, .. } if *outbox_id == outbox.id),
+            )
+            .expect("send queues the outbox command");
+        assert!(save_index < send_index);
+        let saved_draft = state
+            .pending_commands
+            .iter()
+            .find_map(|command| match command {
+                BackendCommand::SaveDraft(draft) if draft.subject == "Exact undo subject" => {
+                    Some(draft.clone())
+                }
+                _ => None,
+            })
+            .expect("send is preceded by exact draft save");
         let toast = state
             .toasts
             .last()
             .expect("send produces an undo toast")
             .clone();
         state.undo_toast(toast.id);
-        assert!(!state.outbox.iter().any(|entry| entry.id == outbox.id));
+        assert!(state.pending_commands.iter().any(
+            |command| matches!(command, BackendCommand::CancelOutbox(id) if *id == outbox.id)
+        ));
+        assert!(
+            state.outbox.iter().any(|entry| entry.id == outbox.id),
+            "unacknowledged cancellation keeps the outbox entry visible"
+        );
+        assert!(state.compose.is_none());
+        assert!(
+            !state
+                .drafts
+                .iter()
+                .any(|draft| draft.subject == "Exact undo subject"),
+            "unacknowledged cancellation does not restore a duplicate draft"
+        );
+        state.apply_outbox_cancel_result(
+            &outbox.id,
+            &outbox.id,
+            Err("This send is already being submitted.".into()),
+        );
+        assert!(state.compose.is_none());
+        assert!(state.outbox.iter().any(|entry| entry.id == outbox.id));
+        state.apply_outbox_cancel_result(&outbox.id, &outbox.id, Ok(saved_draft));
         let restored = state
             .drafts
             .iter()
             .find(|draft| draft.subject == "Exact undo subject")
-            .expect("undo restores exact draft");
+            .expect("confirmed undo restores exact draft");
         assert_eq!(restored.body, "Exact undo body");
         assert_eq!(restored.to, vec!["maya.chen@example.org"]);
-        assert!(state.pending_commands.iter().any(
-            |command| matches!(command, BackendCommand::CancelOutbox(id) if *id == outbox.id)
-        ));
         assert!(
             state
                 .compose
                 .as_ref()
                 .is_some_and(|compose| compose.body.text == "Exact undo body")
+        );
+    }
+
+    #[test]
+    fn scheduled_send_has_no_immediate_undo_shortcut() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("compose opened");
+            compose.to.replace_text("maya.chen@example.org");
+            compose.subject.replace_text("Scheduled subject");
+            compose.body.replace_text("Scheduled body");
+        }
+        state.send_current_compose(Some(state.now_ms() + 60_000));
+        assert!(
+            !state
+                .toasts
+                .iter()
+                .any(|toast| matches!(&toast.undo_action, Some(UndoAction::UndoSend { .. }))),
+            "scheduled sends require separate recovery actions"
+        );
+        assert!(
+            !state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(command, BackendCommand::CancelOutbox(_)))
         );
     }
 
@@ -3798,12 +4050,31 @@ mod tests {
         }
         state.send_current_compose(None);
         assert!(state.compose.is_none());
+        let saved_draft = state
+            .pending_commands
+            .iter()
+            .find_map(|command| match command {
+                BackendCommand::SaveDraft(draft) if draft.subject == "Shortcut undo" => {
+                    Some(draft.clone())
+                }
+                _ => None,
+            })
+            .expect("shortcut send saves the draft first");
+        let outbox_id = state.outbox.last().expect("outbox entry").id.clone();
         let mods = Mods {
             ctrl: true,
             cmd: true,
             ..Mods::default()
         };
         assert!(state.handle_key_shortcut(key_text("z"), mods));
+        assert!(
+            !state
+                .drafts
+                .iter()
+                .any(|draft| draft.subject == "Shortcut undo"),
+            "shortcut undo waits for cancellation confirmation"
+        );
+        state.apply_outbox_cancel_result(&outbox_id, &outbox_id, Ok(saved_draft));
         assert!(
             state
                 .drafts

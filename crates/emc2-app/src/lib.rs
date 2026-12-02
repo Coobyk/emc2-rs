@@ -555,6 +555,55 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 None => format!("Sync complete: {messages} messages across {accounts} accounts"),
             });
         }
+        BackendEvent::DraftSaveFinished {
+            client_draft_id,
+            result,
+        } => match result {
+            Ok(draft) => state.reconcile_saved_draft(&client_draft_id, &draft),
+            Err(error) => {
+                state.note_draft_save_failure(&client_draft_id, &error);
+                state.status_note = Some("Draft could not be saved.".into());
+                push_backend_toast(
+                    state,
+                    ToastKind::Error,
+                    format!("Draft could not be saved: {error}"),
+                );
+            }
+        },
+        BackendEvent::OutboxEnqueueFinished {
+            client_outbox_id,
+            result,
+        } => {
+            let error = result.as_ref().err().cloned();
+            state.apply_outbox_enqueue_result(&client_outbox_id, result);
+            if let Some(error) = error {
+                state.status_note = Some("Send was not queued.".into());
+                push_backend_toast(
+                    state,
+                    ToastKind::Error,
+                    format!("Send was not queued: {error}"),
+                );
+            }
+        }
+        BackendEvent::OutboxCancelFinished {
+            requested_outbox_id,
+            outbox_id,
+            result,
+        } => {
+            let error = result.as_ref().err().cloned();
+            state.apply_outbox_cancel_result(&requested_outbox_id, &outbox_id, result);
+            if let Some(error) = error {
+                state.status_note = Some("This send could not be undone.".into());
+                push_backend_toast(state, ToastKind::Error, error);
+            } else {
+                state.status_note = Some("Send cancelled. The draft is recoverable.".into());
+                push_backend_toast(
+                    state,
+                    ToastKind::Success,
+                    "Send cancelled. The draft is recoverable in Drafts.".into(),
+                );
+            }
+        }
         BackendEvent::OutboxUpdated(outbox) => {
             if state.outbox != outbox {
                 state.outbox = outbox;
@@ -580,6 +629,24 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
 }
 
 fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
+    for ((account_id, legacy_id), canonical_id) in &snapshot.draft_id_aliases {
+        if snapshot
+            .drafts
+            .iter()
+            .any(|draft| draft.account_id == *account_id && draft.id == *canonical_id)
+        {
+            state.reconcile_draft_alias(account_id, legacy_id, canonical_id);
+        }
+    }
+    for (legacy_id, canonical_id) in &snapshot.outbox_id_aliases {
+        if snapshot
+            .outbox
+            .iter()
+            .any(|entry| entry.id == *canonical_id)
+        {
+            state.reconcile_outbox_alias(legacy_id, canonical_id);
+        }
+    }
     state.accounts = snapshot.accounts;
     state.messages = snapshot.messages;
     state.drafts = snapshot.drafts;
