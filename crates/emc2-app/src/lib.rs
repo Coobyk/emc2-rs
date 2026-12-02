@@ -468,7 +468,11 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
         }
         (failed, bridge.drain_events(), bridge.take_snapshot())
     }) else {
-        return shell_changed;
+        // Demo and headless scenes intentionally have no backend worker. Complete
+        // their synthetic sends through the same acknowledgement path instead of
+        // leaving a frozen composer pending forever.
+        let demo_changed = state.finish_demo_pending_sends();
+        return shell_changed || demo_changed;
     };
 
     let mut changed = failed > 0 || shell_changed;
@@ -630,7 +634,7 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         },
         BackendEvent::OutboxUpdated(outbox) => {
             if state.outbox != outbox {
-                state.outbox = outbox;
+                state.reconcile_canonical_outbox(outbox);
             }
         }
         BackendEvent::McpStatus { endpoint, error } => {
@@ -654,6 +658,7 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
 
 fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     for ((account_id, legacy_id), canonical_id) in &snapshot.draft_id_aliases {
+        state.remember_draft_alias(account_id, legacy_id, canonical_id);
         if snapshot
             .drafts
             .iter()
@@ -673,8 +678,8 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     }
     state.accounts = snapshot.accounts;
     state.messages = snapshot.messages;
-    state.drafts = snapshot.drafts;
-    state.outbox = snapshot.outbox;
+    state.reconcile_canonical_drafts(snapshot.drafts);
+    state.reconcile_canonical_outbox(snapshot.outbox);
     state.rules = snapshot.rules;
     state.commitments = snapshot.commitments;
     state.projects = snapshot.projects;

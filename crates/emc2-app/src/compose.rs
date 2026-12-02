@@ -23,7 +23,16 @@ fn title_for(mode: ComposeMode) -> &'static str {
     }
 }
 
+fn composer_frozen(s: &AppState) -> bool {
+    s.compose
+        .as_ref()
+        .is_some_and(|compose| compose.send_frozen())
+}
+
 fn mark_unsaved(s: &mut AppState) {
+    if composer_frozen(s) {
+        return;
+    }
     clear_stale_html(s);
     if let Some(compose) = &mut s.compose {
         compose.save_status = "Unsaved changes".into();
@@ -31,12 +40,26 @@ fn mark_unsaved(s: &mut AppState) {
 }
 
 fn close_composer(s: &mut AppState) {
+    if composer_frozen(s) {
+        set_compose_status(
+            s,
+            "Send is being queued; the composer closes after the outbox confirms it.",
+        );
+        return;
+    }
     s.save_current_draft();
     s.compose = None;
     compose_interaction_update(|interaction| interaction.draft_delete = None);
 }
 
 fn discard_composer(s: &mut AppState) {
+    if composer_frozen(s) {
+        set_compose_status(
+            s,
+            "Wait for the send queue result before discarding this draft.",
+        );
+        return;
+    }
     if let Some(compose) = s.compose.clone()
         && let Some(draft_id) = compose.draft_id
     {
@@ -104,6 +127,13 @@ fn composer_has_content(s: &AppState) -> bool {
 }
 
 fn request_composer_draft_delete(s: &mut AppState) {
+    if composer_frozen(s) {
+        set_compose_status(
+            s,
+            "Wait for the send queue result before deleting this draft.",
+        );
+        return;
+    }
     if !composer_has_content(s) {
         discard_composer(s);
         return;
@@ -182,9 +212,21 @@ fn text_button(
     variant: ButtonVariant,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    text_button_disabled(label, key, kit, variant, false, action)
+}
+
+fn text_button_disabled(
+    label: impl Into<String>,
+    key: impl Into<String>,
+    kit: &Kit,
+    variant: ButtonVariant,
+    disabled: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
     Button::new(label)
         .variant(variant)
         .control_size(ControlSize::Regular)
+        .disabled(disabled)
         .on_press(action)
         .build(kit)
         .key(key)
@@ -197,11 +239,23 @@ fn composer_icon_button(
     kit: &Kit,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    composer_icon_button_disabled(icon, label, key, kit, false, action)
+}
+
+fn composer_icon_button_disabled(
+    icon: &'static rune::Icon,
+    label: &'static str,
+    key: &'static str,
+    kit: &Kit,
+    disabled: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
     IconButton::new(icon)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .label(label)
         .help(label)
+        .disabled(disabled)
         .on_press(action)
         .build(kit)
         .key(key)
@@ -213,12 +267,14 @@ fn compose_text_input(
     placeholder: &'static str,
     key: &'static str,
     kit: &Kit,
+    read_only: bool,
     select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
 ) -> El {
     TextInput::new(edit)
         .width(None)
         .label(label)
         .placeholder(placeholder)
+        .read_only(read_only)
         .on_edit(select)
         .on_change(|s: &mut AppState, _| mark_unsaved(s))
         .build(kit)
@@ -529,7 +585,7 @@ fn recipient_field_changed(s: &mut AppState, field: RecipientField) {
 }
 
 fn recipient_field_key(s: &mut AppState, field: RecipientField, ev: &rune::KeyEvent) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || composer_frozen(s) {
         return false;
     }
     let belongs = s
@@ -610,6 +666,9 @@ fn recipient_field_key(s: &mut AppState, field: RecipientField, ev: &rune::KeyEv
 }
 
 fn pick_recipient_email(s: &mut AppState, field: RecipientField, email: &str) {
+    if composer_frozen(s) {
+        return;
+    }
     if let Some(compose) = &mut s.compose {
         let edit = recipient_edit_mut(compose, field);
         edit.replace_text(replace_active_recipient(&edit.text, email));
@@ -646,12 +705,14 @@ fn recipient_text_input(
     field: RecipientField,
     active_descendant: Option<String>,
     kit: &Kit,
+    read_only: bool,
     select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
 ) -> El {
     TextInput::new(edit)
         .width(None)
         .label(label)
         .placeholder(placeholder)
+        .read_only(read_only)
         .auto_complete(rune::AutoComplete::List)
         .active_descendant(active_descendant)
         .on_edit(select)
@@ -961,6 +1022,9 @@ fn send_current_compose_validated(s: &mut AppState, schedule_at: Option<i64>) {
     let Some(compose) = s.compose.clone() else {
         return;
     };
+    if compose.send_frozen() {
+        return;
+    }
     if block_uncertain_compose_send(s, &compose) {
         return;
     }
@@ -980,6 +1044,9 @@ fn parse_schedule_edit_ms(text: &str) -> Option<i64> {
 }
 
 fn toggle_schedule_open(s: &mut AppState) {
+    if composer_frozen(s) {
+        return;
+    }
     let opening = s
         .compose
         .as_ref()
@@ -1048,6 +1115,9 @@ fn undo_delay_index(state: &AppState) -> usize {
 }
 
 fn set_compose_undo_delay(s: &mut AppState, index: usize) {
+    if composer_frozen(s) {
+        return;
+    }
     let seconds = [0_u8, 5, 10, 30][index.min(3)];
     s.undo_send_delay_secs = u64::from(seconds);
     s.compose_prefs.undo_send_seconds = Some(seconds);
@@ -1093,6 +1163,9 @@ fn replace_signature(body: &str, previous: Option<&str>, next: Option<&str>) -> 
 }
 
 fn change_compose_account_exact(s: &mut AppState) {
+    if composer_frozen(s) {
+        return;
+    }
     let Some(compose) = s.compose.clone() else {
         return;
     };
@@ -1123,6 +1196,9 @@ fn change_compose_account_exact(s: &mut AppState) {
 }
 
 fn insert_template_exact(s: &mut AppState, template_id: String) {
+    if composer_frozen(s) {
+        return;
+    }
     let Some(template) = s
         .compose_prefs
         .templates
@@ -1208,6 +1284,9 @@ fn content_type_for_path(path: &std::path::Path) -> String {
 }
 
 fn add_attachment_paths(s: &mut AppState, paths: &[std::path::PathBuf]) {
+    if composer_frozen(s) {
+        return;
+    }
     if paths.is_empty() || s.compose.is_none() {
         return;
     }
@@ -1294,6 +1373,9 @@ fn add_attachment_paths(s: &mut AppState, paths: &[std::path::PathBuf]) {
 }
 
 fn remove_attachment(s: &mut AppState, attachment_index: usize) {
+    if composer_frozen(s) {
+        return;
+    }
     let Some(draft_id) = s
         .compose
         .as_ref()
@@ -1355,6 +1437,11 @@ fn outbox_entry_blocks_draft(state: &AppState, draft_id: &str) -> bool {
         .outbox
         .iter()
         .any(|entry| entry.source_draft_id == draft_id)
+        || state.pending_sends.iter().any(|pending| {
+            pending.source_draft_id == draft_id
+                || pending.client_draft_id == draft_id
+                || pending.draft.id == draft_id
+        })
 }
 
 fn delete_draft_backend_command(state: &AppState, draft_id: &str) -> BackendCommand {
@@ -1372,6 +1459,9 @@ fn delete_draft_backend_command(state: &AppState, draft_id: &str) -> BackendComm
 }
 
 fn resume_draft_guarded(s: &mut AppState, draft_id: String) {
+    if composer_frozen(s) {
+        return;
+    }
     if outbox_entry_blocks_draft(s, &draft_id) {
         compose_toast(
             s,
@@ -1911,18 +2001,20 @@ fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> E
                 }
             },
         ))
-        .child(composer_icon_button(
+        .child(composer_icon_button_disabled(
             &icons::TRASH,
             "Delete draft",
             "composer-delete-draft",
             kit,
+            compose.send_frozen(),
             request_composer_draft_delete,
         ))
-        .child(composer_icon_button(
+        .child(composer_icon_button_disabled(
             &icons::CLOSE,
             "Close composer",
             "composer-close",
             kit,
+            compose.send_frozen(),
             close_composer,
         ))
 }
@@ -1937,6 +2029,7 @@ fn schedule_row(
     if !compose.schedule_open {
         return None;
     }
+    let frozen = compose.send_frozen();
     Some(
         row()
             .key(format!("{key_prefix}-schedule-row"))
@@ -1958,6 +2051,7 @@ fn schedule_row(
                     .width(Some(150.0))
                     .label("Scheduled send time (local time)")
                     .placeholder("YYYY-MM-DD HH:MM")
+                    .read_only(frozen)
                     .on_edit(|s: &mut AppState| {
                         &mut s.compose.as_mut().expect("composer is open").schedule_edit
                     })
@@ -1971,18 +2065,20 @@ fn schedule_row(
                     .color(theme.text_faint)
                     .truncate(),
             )
-            .child(text_button(
+            .child(text_button_disabled(
                 "Schedule send",
                 format!("{key_prefix}-schedule-send"),
                 kit,
                 ButtonVariant::Submit,
+                frozen,
                 schedule_send_now,
             ))
-            .child(text_button(
+            .child(text_button_disabled(
                 "Cancel",
                 format!("{key_prefix}-schedule-cancel"),
                 kit,
                 ButtonVariant::GhostMuted,
+                frozen,
                 |s: &mut AppState| {
                     if let Some(compose) = &mut s.compose {
                         compose.schedule_open = false;
@@ -1993,6 +2089,10 @@ fn schedule_row(
 }
 
 fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let frozen = state
+        .compose
+        .as_ref()
+        .is_some_and(|compose| compose.send_frozen());
     let now = state.now_ms();
     let tomorrow_at = tomorrow_morning(now);
     let monday_at = next_monday_morning(now);
@@ -2026,27 +2126,30 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Regular)
                         .icon(&icons::SEND)
+                        .disabled(frozen)
                         .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
                         .build(kit)
                         .key("compose-send")
                         .radius(RADIUS_PRIMARY)
                         .fill(theme.accent),
                 )
-                .child(text_button(
+                .child(text_button_disabled(
                     "Tomorrow morning",
                     "compose-send-tomorrow",
                     kit,
                     ButtonVariant::Outline,
+                    frozen,
                     move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_at)),
                 ))
-                .child(text_button(
+                .child(text_button_disabled(
                     "Monday morning",
                     "compose-send-monday",
                     kit,
                     ButtonVariant::Outline,
+                    frozen,
                     move |s: &mut AppState| send_current_compose_validated(s, Some(monday_at)),
                 ))
-                .child(text_button(
+                .child(text_button_disabled(
                     "Send later",
                     "compose-send-later",
                     kit,
@@ -2055,13 +2158,15 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     } else {
                         ButtonVariant::Outline
                     },
+                    frozen,
                     toggle_schedule_open,
                 ))
-                .child(text_button(
+                .child(text_button_disabled(
                     "Save draft",
                     "compose-save-draft",
                     kit,
                     ButtonVariant::GhostMuted,
+                    frozen,
                     |s: &mut AppState| s.save_current_draft(),
                 ))
                 .child(row().grow(1.0).min_w(8.0))
@@ -2098,6 +2203,7 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
 }
 
 fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let frozen = compose.send_frozen();
     if compose.minimized {
         return row()
             .key("composer-panel")
@@ -2153,6 +2259,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             ButtonVariant::GhostMuted
         })
         .control_size(ControlSize::Regular)
+        .disabled(frozen)
         .on_press(change_compose_account_exact)
         .build(kit)
         .key("compose-account-picker");
@@ -2171,6 +2278,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                 RecipientField::To,
                 active_option_key(state, compose, RecipientField::To),
                 kit,
+                frozen,
                 |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").to,
             ),
             theme,
@@ -2212,6 +2320,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                     RecipientField::Cc,
                     active_option_key(state, compose, RecipientField::Cc),
                     kit,
+                    frozen,
                     |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").cc,
                 ),
                 theme,
@@ -2227,6 +2336,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                     RecipientField::Bcc,
                     active_option_key(state, compose, RecipientField::Bcc),
                     kit,
+                    frozen,
                     |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").bcc,
                 ),
                 theme,
@@ -2242,6 +2352,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             "Subject",
             "compose-subject",
             kit,
+            frozen,
             |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").subject,
         ),
         theme,
@@ -2271,11 +2382,12 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                 )
                 .children(state.compose_prefs.templates.iter().map(|template| {
                     let id = template.id.clone();
-                    text_button(
+                    text_button_disabled(
                         template.name.clone(),
                         format!("compose-template-{}", template.id),
                         kit,
                         ButtonVariant::GhostMuted,
+                        frozen,
                         move |s: &mut AppState| insert_template_exact(s, id.clone()),
                     )
                 })),
@@ -2294,6 +2406,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Regular)
                     .icon(&icons::ATTACH)
+                    .disabled(frozen)
                     .on_press_tx(|_s: &mut AppState, tx: &mut rune::Tx| {
                         let options = FileDialogOptions {
                             title: "Attach files".into(),
@@ -2344,11 +2457,12 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                         .shrink()
                         .truncate(),
                 )
-                .child(text_button(
+                .child(text_button_disabled(
                     "Remove",
                     format!("compose-attachment-remove-{index}"),
                     kit,
                     ButtonVariant::GhostMuted,
+                    frozen,
                     move |s: &mut AppState| remove_attachment(s, index),
                 )),
         );
@@ -2361,6 +2475,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             .rows(8)
             .label("Message body")
             .placeholder("Write your message")
+            .read_only(frozen)
             .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").body)
             .on_change(|s: &mut AppState, _| mark_unsaved(s))
             .build(kit)
@@ -2393,7 +2508,12 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             .max_h(560.0)
     };
     panel
-        .accepts_drag(|s: &AppState, paths| s.compose.is_some() && !paths.is_empty())
+        .accepts_drag(|s: &AppState, paths| {
+            s.compose
+                .as_ref()
+                .is_some_and(|compose| !compose.send_frozen())
+                && !paths.is_empty()
+        })
         .on_drop_files(|s: &mut AppState, paths, _| add_attachment_paths(s, paths))
         .child(composer_title_bar(compose, theme, kit))
         .child(
@@ -2458,6 +2578,7 @@ pub fn view_inline_reply(
     let now = state.now_ms();
     let tomorrow_at = tomorrow_morning(now);
     let schedule_open = compose.schedule_open;
+    let frozen = compose.send_frozen();
     let mut reply = col()
         .key(format!("inline-reply-{under_mail_id}"))
         .w_full()
@@ -2499,6 +2620,7 @@ pub fn view_inline_reply(
             "Subject",
             "inline-reply-subject",
             kit,
+            frozen,
             |s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").subject,
         ))
         .child(
@@ -2507,6 +2629,7 @@ pub fn view_inline_reply(
                 .rows(5)
                 .label("Reply body")
                 .placeholder("Write your reply")
+                .read_only(frozen)
                 .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").body)
                 .on_change(|s: &mut AppState, _| mark_unsaved(s))
                 .build(kit)
@@ -2524,20 +2647,22 @@ pub fn view_inline_reply(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Regular)
                         .icon(&icons::SEND)
+                        .disabled(frozen)
                         .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
                         .build(kit)
                         .key("inline-reply-send")
                         .radius(RADIUS_PRIMARY)
                         .fill(theme.accent),
                 )
-                .child(text_button(
+                .child(text_button_disabled(
                     "Tomorrow morning",
                     "inline-send-tomorrow",
                     kit,
                     ButtonVariant::Outline,
+                    frozen,
                     move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_at)),
                 ))
-                .child(text_button(
+                .child(text_button_disabled(
                     "Send later",
                     "inline-send-later",
                     kit,
@@ -2546,21 +2671,24 @@ pub fn view_inline_reply(
                     } else {
                         ButtonVariant::Outline
                     },
+                    frozen,
                     toggle_schedule_open,
                 ))
-                .child(text_button(
+                .child(text_button_disabled(
                     "Save draft",
                     "inline-save-draft",
                     kit,
                     ButtonVariant::GhostMuted,
+                    frozen,
                     |s: &mut AppState| s.save_current_draft(),
                 ))
                 .child(row().grow(1.0).min_w(8.0))
-                .child(text_button(
+                .child(text_button_disabled(
                     "Discard",
                     "inline-reply-discard",
                     kit,
                     ButtonVariant::GhostMuted,
+                    frozen,
                     request_composer_draft_delete,
                 )),
         );
@@ -3367,6 +3495,14 @@ mod tests {
 
         click(&mut rt, "compose-send");
         rt.update(|state, _| {
+            assert!(
+                state
+                    .compose
+                    .as_ref()
+                    .is_some_and(|compose| compose.send_frozen())
+            );
+            assert_eq!(state.outbox.len(), outbox_count);
+            assert!(state.finish_demo_pending_sends());
             assert!(state.compose.is_none());
             assert_eq!(state.outbox.len(), outbox_count + 1);
             assert!(state.toasts.iter().any(|toast| toast.undo_action.is_some()));

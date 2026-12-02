@@ -2243,6 +2243,13 @@ fn confirm_unsubscribe(s: &mut AppState, mail_id: &str) {
             subject,
             body,
         }) => {
+            if s.compose_send_frozen() {
+                s.status_note = Some(
+                    "The current send is being queued; unsubscribe composer was not opened.".into(),
+                );
+                close_dialog(s);
+                return;
+            }
             if s.compose.is_some() {
                 s.save_current_draft();
             }
@@ -2858,7 +2865,7 @@ mod tests {
     }
 
     #[test]
-    fn toast_undo_button_restores_undo_send_draft() {
+    fn toast_undo_button_defers_restore_until_cancel_confirmation() {
         let mut state = AppState::demo();
         state.open_new_compose();
         {
@@ -2868,6 +2875,7 @@ mod tests {
             compose.body.replace_text("Toast undo body");
         }
         state.send_current_compose(None);
+        assert!(state.finish_demo_pending_sends());
         let toast = state
             .toasts
             .last()
@@ -2880,10 +2888,30 @@ mod tests {
         click(&mut rt, &undo_key);
 
         rt.update(|state, _| {
+            assert!(
+                state.compose.is_none(),
+                "undo waits for OutboxCancelFinished before restoring a composer"
+            );
+            let outbox_id = state.outbox.last().expect("outbox entry").id.clone();
+            let saved_draft = state
+                .pending_commands
+                .iter()
+                .find_map(|command| match command {
+                    BackendCommand::SaveDraft(draft) if draft.subject == "Toast undo subject" => {
+                        Some(draft.clone())
+                    }
+                    _ => None,
+                })
+                .expect("send saved the exact draft first");
+            assert!(
+                state
+                    .apply_outbox_cancel_result(&outbox_id, &outbox_id, Ok(saved_draft))
+                    .is_ok()
+            );
             let compose = state
                 .compose
                 .as_ref()
-                .expect("undo restores composer draft");
+                .expect("confirmed cancellation restores composer draft");
             assert_eq!(compose.subject.text, "Toast undo subject");
             assert_eq!(compose.body.text, "Toast undo body");
             assert_eq!(compose.to.text, "maya.chen@example.org");
