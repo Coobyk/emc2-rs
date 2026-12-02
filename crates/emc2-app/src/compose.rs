@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use chrono::{Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Utc};
 use emc2_core::{Draft, DraftAttachment, OutboxState};
 use rune::{Align, Color, Current, El, FileDialogOptions, Side, col, el, row, text};
 use rune_kit::{
@@ -291,37 +291,12 @@ fn valid_email(value: &str) -> bool {
 }
 
 fn split_recipient_input(value: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut angle_depth = 0usize;
-    for ch in value.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                current.push(ch);
-            }
-            '<' if !quoted => {
-                angle_depth += 1;
-                current.push(ch);
-            }
-            '>' if !quoted => {
-                angle_depth = angle_depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ',' | ';' if !quoted && angle_depth == 0 => {
-                if !current.trim().is_empty() {
-                    result.push(current.trim().to_string());
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.trim().is_empty() {
-        result.push(current.trim().to_string());
-    }
-    result
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn parse_recipients(value: &str, label: &str) -> Result<Vec<String>, String> {
@@ -346,23 +321,13 @@ fn parse_recipients(value: &str, label: &str) -> Result<Vec<String>, String> {
 }
 
 // Recipient completion mirrors src/compose/recipients.ts and the server's
-// suggestContacts: the query is the segment after the last top-level comma or
-// semicolon, listed addresses are excluded, and ranking prefers the sending
-// account, saved contacts, then prefix matches.
+// suggestContacts: the query is the raw segment after the last comma, listed
+// addresses are excluded, and ranking prefers the sending account, saved
+// contacts, then prefix matches. Electron does not treat semicolons, quotes or
+// angle brackets specially in these field helpers.
 
 fn active_recipient_range(value: &str) -> (usize, usize) {
-    let mut start = 0usize;
-    let mut quoted = false;
-    let mut angle_depth = 0usize;
-    for (index, ch) in value.char_indices() {
-        match ch {
-            '"' => quoted = !quoted,
-            '<' if !quoted => angle_depth += 1,
-            '>' if !quoted => angle_depth = angle_depth.saturating_sub(1),
-            ',' | ';' if !quoted && angle_depth == 0 => start = index + ch.len_utf8(),
-            _ => {}
-        }
-    }
+    let start = value.rfind(',').map(|index| index + 1).unwrap_or(0);
     (start, value.len())
 }
 
@@ -382,9 +347,13 @@ fn replace_active_recipient(value: &str, address: &str) -> String {
 }
 
 fn listed_recipient_addresses(value: &str) -> BTreeSet<String> {
-    let mut items = split_recipient_input(value);
+    let mut items: Vec<&str> = value.split(',').collect();
     items.pop();
-    items.into_iter().map(|item| item.to_lowercase()).collect()
+    items
+        .into_iter()
+        .map(|item| item.trim().to_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -876,20 +845,7 @@ fn compose_send_unknown(state: &AppState, compose: &ComposeState) -> bool {
         .is_some_and(|draft| draft.send_unknown)
 }
 
-fn validate_send_envelope(
-    state: &AppState,
-    compose: &ComposeState,
-    schedule_at: Option<i64>,
-) -> Result<(), String> {
-    if let Some(at) = schedule_at {
-        let now = state.now_ms();
-        if at <= now {
-            return Err("Choose a future time for scheduled sending.".into());
-        }
-        if at > now + SCHEDULE_HORIZON_MS {
-            return Err("Choose a time within one year.".into());
-        }
-    }
+fn validate_send_content(compose: &ComposeState) -> Result<(), String> {
     let to = parse_recipients(&compose.to.text, "To")?;
     parse_recipients(&compose.cc.text, "Cc")?;
     parse_recipients(&compose.bcc.text, "Bcc")?;
@@ -907,6 +863,10 @@ fn validate_send_envelope(
     if body.chars().count() > MAX_BODY_CHARS || has_controls(body, true) {
         return Err("Message body is too large or contains control characters.".into());
     }
+    Ok(())
+}
+
+fn validate_send_payload(state: &AppState, compose: &ComposeState) -> Result<(), String> {
     if compose
         .in_reply_to
         .as_deref()
@@ -936,6 +896,24 @@ fn validate_send_envelope(
     Ok(())
 }
 
+fn validate_send_envelope(
+    state: &AppState,
+    compose: &ComposeState,
+    schedule_at: Option<i64>,
+) -> Result<(), String> {
+    validate_send_content(compose)?;
+    if let Some(at) = schedule_at {
+        let now = state.now_ms();
+        if at <= now {
+            return Err("Choose a future time for scheduled sending.".into());
+        }
+        if at > now + SCHEDULE_HORIZON_MS {
+            return Err("Choose a time within one year.".into());
+        }
+    }
+    validate_send_payload(state, compose)
+}
+
 fn set_compose_status(s: &mut AppState, value: impl Into<String>) {
     if let Some(compose) = &mut s.compose {
         compose.save_status = value.into();
@@ -955,15 +933,22 @@ fn clear_stale_html(s: &mut AppState) {
     }
 }
 
+fn block_uncertain_compose_send(s: &mut AppState, compose: &ComposeState) -> bool {
+    if !compose_send_unknown(s, compose) {
+        return false;
+    }
+    set_compose_status(
+        s,
+        "Send status is uncertain. Confirmation UI is unavailable here, so this draft was not duplicated.",
+    );
+    true
+}
+
 fn send_current_compose_validated(s: &mut AppState, schedule_at: Option<i64>) {
     let Some(compose) = s.compose.clone() else {
         return;
     };
-    if compose_send_unknown(s, &compose) {
-        set_compose_status(
-            s,
-            "Send status is uncertain. Confirmation UI is unavailable here, so this draft was not duplicated.",
-        );
+    if block_uncertain_compose_send(s, &compose) {
         return;
     }
     if let Err(error) = validate_send_envelope(s, &compose, schedule_at) {
@@ -974,9 +959,11 @@ fn send_current_compose_validated(s: &mut AppState, schedule_at: Option<i64>) {
 }
 
 fn parse_schedule_edit_ms(text: &str) -> Option<i64> {
-    NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M")
-        .ok()
-        .map(|naive| Utc.from_utc_datetime(&naive).timestamp_millis())
+    let naive = NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M").ok()?;
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|time| time.timestamp_millis())
 }
 
 fn toggle_schedule_open(s: &mut AppState) {
@@ -990,7 +977,7 @@ fn toggle_schedule_open(s: &mut AppState) {
     if !opening {
         return;
     }
-    let default = Utc
+    let default = Local
         .timestamp_millis_opt(s.now_ms() + 60 * 60 * 1_000)
         .single()
         .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
@@ -1004,8 +991,15 @@ fn schedule_send_now(s: &mut AppState) {
     let Some(compose) = s.compose.clone() else {
         return;
     };
+    if block_uncertain_compose_send(s, &compose) {
+        return;
+    }
+    if let Err(error) = validate_send_content(&compose) {
+        set_compose_status(s, format!("Not sent: {error}"));
+        return;
+    }
     let Some(at) = parse_schedule_edit_ms(&compose.schedule_edit.text) else {
-        set_compose_status(s, "Enter the send time as YYYY-MM-DD HH:MM (UTC).");
+        set_compose_status(s, "Enter the send time as YYYY-MM-DD HH:MM (local time).");
         return;
     };
     let now = s.now_ms();
@@ -1020,7 +1014,11 @@ fn schedule_send_now(s: &mut AppState) {
         set_compose_status(s, "Scheduled send must be within 366 days.");
         return;
     }
-    send_current_compose_validated(s, Some(at));
+    if let Err(error) = validate_send_payload(s, &compose) {
+        set_compose_status(s, format!("Not sent: {error}"));
+        return;
+    }
+    s.send_current_compose(Some(at));
 }
 
 fn undo_delay_index(state: &AppState) -> usize {
@@ -1647,7 +1645,7 @@ fn schedule_row(
             .gap(6.0)
             .flex_wrap()
             .child(
-                text("Send at (UTC)")
+                text("Send at (local time)")
                     .key(format!("{key_prefix}-schedule-label"))
                     .font(kit.ty.text_xsmall)
                     .color(theme.text_faint),
@@ -1655,7 +1653,7 @@ fn schedule_row(
             .child(
                 TextInput::new(&compose.schedule_edit)
                     .width(Some(150.0))
-                    .label("Scheduled send time (UTC)")
+                    .label("Scheduled send time (local time)")
                     .placeholder("YYYY-MM-DD HH:MM")
                     .on_edit(|s: &mut AppState| {
                         &mut s.compose.as_mut().expect("composer is open").schedule_edit
@@ -1693,9 +1691,8 @@ fn schedule_row(
 
 fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let now = state.now_ms();
-    let tomorrow_8 = tomorrow_morning(now);
-    let monday_8 = next_monday_morning(now);
-    let plus_two_hours = now + 2 * 60 * 60 * 1_000;
+    let tomorrow_at = tomorrow_morning(now);
+    let monday_at = next_monday_morning(now);
     let schedule_open = state
         .compose
         .as_ref()
@@ -1733,25 +1730,18 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                         .fill(theme.accent),
                 )
                 .child(text_button(
-                    "Tomorrow 8am",
+                    "Tomorrow morning",
                     "compose-send-tomorrow",
                     kit,
                     ButtonVariant::Outline,
-                    move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_8)),
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_at)),
                 ))
                 .child(text_button(
-                    "+2 hours",
-                    "compose-send-plus-two",
-                    kit,
-                    ButtonVariant::Outline,
-                    move |s: &mut AppState| send_current_compose_validated(s, Some(plus_two_hours)),
-                ))
-                .child(text_button(
-                    "Monday 8am",
+                    "Monday morning",
                     "compose-send-monday",
                     kit,
                     ButtonVariant::Outline,
-                    move |s: &mut AppState| send_current_compose_validated(s, Some(monday_8)),
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(monday_at)),
                 ))
                 .child(text_button(
                     "Send later",
@@ -2163,8 +2153,7 @@ pub fn view_inline_reply(
         return None;
     }
     let now = state.now_ms();
-    let tomorrow_8 = tomorrow_morning(now);
-    let plus_two_hours = now + 2 * 60 * 60 * 1_000;
+    let tomorrow_at = tomorrow_morning(now);
     let schedule_open = compose.schedule_open;
     let mut reply = col()
         .key(format!("inline-reply-{under_mail_id}"))
@@ -2239,18 +2228,11 @@ pub fn view_inline_reply(
                         .fill(theme.accent),
                 )
                 .child(text_button(
-                    "Tomorrow 8am",
+                    "Tomorrow morning",
                     "inline-send-tomorrow",
                     kit,
                     ButtonVariant::Outline,
-                    move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_8)),
-                ))
-                .child(text_button(
-                    "+2 hours",
-                    "inline-send-plus-two",
-                    kit,
-                    ButtonVariant::Outline,
-                    move |s: &mut AppState| send_current_compose_validated(s, Some(plus_two_hours)),
+                    move |s: &mut AppState| send_current_compose_validated(s, Some(tomorrow_at)),
                 ))
                 .child(text_button(
                     "Send later",
@@ -2679,7 +2661,7 @@ fn scheduled_row(
         .child(
             text(format!(
                 "{recipients} · {account} · {}",
-                format_timestamp(when)
+                format_local_timestamp(when)
             ))
             .key("scheduled-meta")
             .font(kit.ty.text_xsmall)
@@ -2770,32 +2752,40 @@ fn format_timestamp(ms: i64) -> String {
         .unwrap_or_else(|| "Unknown time".into())
 }
 
+fn format_local_timestamp(ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "Unknown time".into())
+}
+
 fn next_monday_morning(now_ms: i64) -> i64 {
-    let now = Utc
+    let now = Local
         .timestamp_millis_opt(now_ms)
         .single()
-        .unwrap_or_else(Utc::now);
-    let weekday = now.weekday().num_days_from_monday() as i64;
-    let mut days = (7 - weekday) % 7;
-    if days == 0 && now.hour() >= 8 {
+        .unwrap_or_else(Local::now);
+    let weekday = now.weekday().num_days_from_sunday() as i64;
+    let mut days = (8 - weekday) % 7;
+    if days == 0 {
         days = 7;
     }
     (now.date_naive() + chrono::Duration::days(days))
-        .and_hms_opt(8, 0, 0)
-        .and_then(|time| Utc.from_local_datetime(&time).single())
+        .and_hms_opt(9, 0, 0)
+        .and_then(|time| Local.from_local_datetime(&time).earliest())
         .map(|time| time.timestamp_millis())
         .unwrap_or(now_ms + 7 * 24 * 60 * 60 * 1_000)
 }
 
 fn tomorrow_morning(now_ms: i64) -> i64 {
-    let now = Utc
+    let now = Local
         .timestamp_millis_opt(now_ms)
         .single()
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(Local::now);
     let tomorrow = now.date_naive() + chrono::Duration::days(1);
     tomorrow
-        .and_hms_opt(8, 0, 0)
-        .and_then(|time| Utc.from_local_datetime(&time).single())
+        .and_hms_opt(9, 0, 0)
+        .and_then(|time| Local.from_local_datetime(&time).earliest())
         .map(|time| time.timestamp_millis())
         .unwrap_or(now_ms + 24 * 60 * 60 * 1_000)
 }
@@ -2846,6 +2836,21 @@ mod tests {
             rt.elements()
                 .iter()
                 .any(|element| element.key.as_deref() == Some("compose-send"))
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("compose-send-tomorrow"))
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("compose-send-monday"))
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("compose-send-plus-two"))
         );
         assert!(
             rt.elements()
@@ -2985,6 +2990,7 @@ mod tests {
         assert!(!valid_email("Maya <maya@example.org>"));
         assert!(!valid_email("maya@example.org, other@example.org"));
         assert!(parse_recipients("maya@example.org, other@example.org", "To").is_ok());
+        assert!(parse_recipients("maya@example.org; other@example.org", "To").is_err());
         assert!(parse_recipients("Maya <maya@example.org>", "To").is_err());
 
         let mut state = AppState::demo();
@@ -3014,6 +3020,54 @@ subject",
         let mut bad = compose.clone();
         bad.body.replace_text("");
         assert!(validate_send_envelope(&state, &bad, None).is_err());
+    }
+
+    #[test]
+    fn envelope_validation_checks_content_before_schedule() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer opens");
+            compose.to.replace_text("maya@example.org");
+            compose.subject.replace_text("Hello");
+            compose.body.replace_text("Body");
+        }
+        let compose = state.compose.clone().expect("composer opens");
+        let past_schedule = Some(state.now_ms() - 1);
+
+        let mut bad = compose.clone();
+        bad.to.replace_text("not-an-address");
+        let error = validate_send_envelope(&state, &bad, past_schedule).unwrap_err();
+        assert!(error.contains("invalid email address"));
+
+        let mut bad = compose.clone();
+        bad.subject.replace_text(
+            "bad
+subject",
+        );
+        let error = validate_send_envelope(&state, &bad, past_schedule).unwrap_err();
+        assert!(error.contains("Subject must be one line"));
+
+        let mut bad = compose.clone();
+        bad.body.replace_text("");
+        let error = validate_send_envelope(&state, &bad, past_schedule).unwrap_err();
+        assert!(error.contains("Write a message"));
+
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .to
+            .replace_text("not-an-address");
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .schedule_edit
+            .replace_text("not a date");
+        schedule_send_now(&mut state);
+        let status = &state.compose.as_ref().expect("composer").save_status;
+        assert!(status.contains("invalid email address"));
     }
 
     #[test]
@@ -3150,17 +3204,34 @@ subject",
     fn recipient_segment_helpers_match_electron_semantics() {
         assert_eq!(active_recipient_query("maya"), "maya");
         assert_eq!(active_recipient_query("a@b.c, pri"), "pri");
-        assert_eq!(active_recipient_query("a@b.c;"), "");
+        assert_eq!(active_recipient_query("a@b.c;"), "a@b.c;");
+        assert_eq!(
+            active_recipient_query("\"Doe, Jane\" <jane@x.y>"),
+            "Jane\" <jane@x.y>"
+        );
         assert_eq!(active_recipient_query("\"Doe, Jane\" <jane@x.y>, bo"), "bo");
+        assert_eq!(
+            split_recipient_input("a@b.c; d@e.f"),
+            vec!["a@b.c; d@e.f".to_string()]
+        );
         assert_eq!(
             replace_active_recipient("a@b.c, pri", "priya@x.y"),
             "a@b.c, priya@x.y"
+        );
+        assert_eq!(
+            replace_active_recipient("a@b.c; pri", "priya@x.y"),
+            "priya@x.y"
         );
         assert_eq!(replace_active_recipient("  ", "a@b.c"), "a@b.c");
         let listed = listed_recipient_addresses("a@b.c, d@e.f, g@");
         assert!(listed.contains("a@b.c"));
         assert!(listed.contains("d@e.f"));
         assert!(!listed.contains("g@"));
+        let listed = listed_recipient_addresses("a@b.c; d@e.f, g@");
+        assert!(listed.contains("a@b.c; d@e.f"));
+        assert!(!listed.contains("a@b.c"));
+        assert!(!listed.contains("d@e.f"));
+        assert!(listed_recipient_addresses("a@b.c,").contains("a@b.c"));
     }
 
     #[test]
@@ -3283,12 +3354,16 @@ subject",
     }
 
     #[test]
-    fn schedule_edit_parses_utc_and_validates_window() {
+    fn schedule_edit_parses_local_time_and_validates_window() {
         assert_eq!(parse_schedule_edit_ms("not a date"), None);
-        let at = parse_schedule_edit_ms("2030-01-02 03:04").expect("valid UTC time");
+        let input = "2030-01-02 03:04";
+        let at = parse_schedule_edit_ms(input).expect("valid local time");
         assert_eq!(
-            Utc.timestamp_millis_opt(at).single().map(|t| t.to_string()),
-            Some("2030-01-02 03:04:00 UTC".to_string())
+            Local
+                .timestamp_millis_opt(at)
+                .single()
+                .map(|time| time.format("%Y-%m-%d %H:%M").to_string()),
+            Some(input.to_string())
         );
 
         let mut state = AppState::demo();
@@ -3312,12 +3387,13 @@ subject",
                 .contains("at least one minute")
         );
 
-        let future = Utc
+        let future = Local
             .timestamp_millis_opt(state.now_ms() + 2 * 60 * 60 * 1_000)
             .single()
             .expect("time")
             .format("%Y-%m-%d %H:%M")
             .to_string();
+        let expected_at = parse_schedule_edit_ms(&future).expect("future local time");
         state
             .compose
             .as_mut()
@@ -3326,9 +3402,45 @@ subject",
             .replace_text(future);
         schedule_send_now(&mut state);
         let entry = state.outbox.last().expect("outbox entry");
-        assert_eq!(entry.scheduled_for, Some(entry.due_at));
-        assert!(entry.scheduled_for.is_some());
+        assert_eq!(entry.scheduled_for, Some(expected_at));
+        assert_eq!(entry.due_at, expected_at);
         assert!(state.compose.is_none());
+    }
+
+    #[test]
+    fn schedule_presets_use_local_nine_am_wall_clock() {
+        let now_ms = emc2_core::DEMO_NOW;
+        let now = Local
+            .timestamp_millis_opt(now_ms)
+            .single()
+            .expect("local now");
+
+        let tomorrow = Local
+            .timestamp_millis_opt(tomorrow_morning(now_ms))
+            .single()
+            .expect("tomorrow preset");
+        assert_eq!(
+            tomorrow.date_naive(),
+            now.date_naive() + chrono::Duration::days(1)
+        );
+        assert_eq!(tomorrow.format("%H:%M").to_string(), "09:00");
+
+        let monday = Local
+            .timestamp_millis_opt(next_monday_morning(now_ms))
+            .single()
+            .expect("monday preset");
+        assert_eq!(monday.weekday(), chrono::Weekday::Mon);
+        assert_eq!(monday.format("%H:%M").to_string(), "09:00");
+        let weekday = now.weekday().num_days_from_sunday() as i64;
+        let mut days = (8 - weekday) % 7;
+        if days == 0 {
+            days = 7;
+        }
+        assert_eq!(
+            monday.date_naive(),
+            now.date_naive() + chrono::Duration::days(days)
+        );
+        assert!(monday.timestamp_millis() > now_ms);
     }
 
     #[test]
