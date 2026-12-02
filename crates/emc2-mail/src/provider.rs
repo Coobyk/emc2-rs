@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::future::Future;
-use std::net::ToSocketAddrs;
+use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,12 +13,542 @@ use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use native_tls::TlsConnector;
+use rand::RngCore;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
 
 use crate::error::{MailError, MailResult};
 use crate::mime::{decode_gmail_source, parse_raw_message};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub const GOOGLE_CLIENT_ID_KEY: &str = "GOOGLE_CLIENT_ID";
+pub const GOOGLE_CLIENT_SECRET_KEY: &str = "GOOGLE_CLIENT_SECRET";
+
+/// Google OAuth client configuration. The client secret is an application
+/// credential, never an account password; its debug representation is redacted
+/// because backend commands and errors may be printed while diagnosing the UI.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GoogleOAuthConfig {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+}
+
+impl fmt::Debug for GoogleOAuthConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GoogleOAuthConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+fn valid_oauth_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 2000
+        && value
+            .chars()
+            .all(|ch| !ch.is_whitespace() && !ch.is_control())
+}
+
+impl GoogleOAuthConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_oauth_value(&self.client_id) {
+            return Err("Enter a valid Google OAuth client ID.".into());
+        }
+        if self
+            .client_secret
+            .as_deref()
+            .is_some_and(|value| !valid_oauth_value(value))
+        {
+            return Err("Enter a valid Google OAuth client secret.".into());
+        }
+        Ok(())
+    }
+
+    fn env_value(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Read the process environment. `EMC2_` names are preferred so inherited
+    /// desktop development variables cannot silently replace app configuration.
+    pub fn from_env() -> Option<Self> {
+        let client_id = Self::env_value("EMC2_GOOGLE_CLIENT_ID")
+            .or_else(|| Self::env_value("GOOGLE_CLIENT_ID"))?;
+        let client_secret = Self::env_value("EMC2_GOOGLE_CLIENT_SECRET")
+            .or_else(|| Self::env_value("GOOGLE_CLIENT_SECRET"));
+        let config = Self {
+            client_id,
+            client_secret,
+        };
+        config.validate().ok()?;
+        Some(config)
+    }
+
+    /// Resolve encrypted connection settings. Environment configuration is a
+    /// fallback only when no client ID is stored; a stored ID is never paired
+    /// with an unrelated process-level secret. Invalid values are treated as
+    /// absent rather than being sent to Google.
+    pub fn from_config(config: &BTreeMap<String, String>) -> Option<Self> {
+        let configured = |name: &str| {
+            config
+                .get(name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        if let Some(client_id) = configured(GOOGLE_CLIENT_ID_KEY) {
+            let config = Self {
+                client_id,
+                client_secret: configured(GOOGLE_CLIENT_SECRET_KEY),
+            };
+            config.validate().ok()?;
+            return Some(config);
+        }
+        Self::from_env()
+    }
+}
+
+pub fn valid_account_email(email: &str) -> bool {
+    email.len() <= 320
+        && !email.chars().any(char::is_whitespace)
+        && email.split('@').count() == 2
+        && email.split('@').all(|part| !part.is_empty())
+}
+
+/// Input needed for one interactive Gmail connection. `existing_refresh_token`
+/// is only a re-consent fallback, matching the Electron flow; a first-time
+/// connection must receive a fresh offline token from Google.
+pub struct GmailOAuthRequest {
+    pub config: GoogleOAuthConfig,
+    pub login_hint: Option<String>,
+    pub existing_refresh_token: Option<String>,
+}
+
+pub struct GmailOAuthOutcome {
+    pub email: String,
+    /// Offline access can be absent when Google reuses an earlier grant. The
+    /// backend may fall back to the existing account token only after it has
+    /// verified that the profile email matches that account.
+    pub refresh_token: Option<String>,
+}
+
+/// Interactive OAuth is separate from MailTransport so tests can inject a
+/// completed synthetic consent without contacting Google or opening a socket.
+pub trait GmailOAuthConnector: Send + Sync {
+    fn connect<'a>(
+        &'a self,
+        request: GmailOAuthRequest,
+        on_authorization_url: Box<dyn FnOnce(String) + Send>,
+    ) -> BoxFuture<'a, MailResult<GmailOAuthOutcome>>;
+}
+
+fn random_base64url() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn google_authorization_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    challenge: &str,
+    login_hint: Option<&str>,
+) -> String {
+    let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
+        .expect("static Google authorization URL");
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("response_type", "code")
+            .append_pair("scope", "https://www.googleapis.com/auth/gmail.modify")
+            .append_pair("access_type", "offline")
+            .append_pair("prompt", "consent")
+            .append_pair("include_granted_scopes", "true")
+            .append_pair("state", state)
+            .append_pair("code_challenge", challenge)
+            .append_pair("code_challenge_method", "S256");
+        if let Some(hint) = login_hint.filter(|hint| !hint.is_empty()) {
+            query.append_pair("login_hint", hint);
+        }
+    }
+    url.into()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum OAuthCallback {
+    Code { state: String, code: String },
+    Error { state: String },
+}
+
+impl fmt::Debug for OAuthCallback {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code { state, .. } => formatter
+                .debug_struct("OAuthCallback::Code")
+                .field("state", state)
+                .field("code", &"<redacted>")
+                .finish(),
+            Self::Error { state } => formatter
+                .debug_struct("OAuthCallback::Error")
+                .field("state", state)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallbackParseError {
+    Malformed,
+    WrongPath,
+    MissingState,
+    MissingCode,
+}
+
+fn callback_query(url: &Url) -> Result<BTreeMap<String, String>, CallbackParseError> {
+    let mut query = BTreeMap::new();
+    for (key, value) in url.query_pairs() {
+        if query.insert(key.into_owned(), value.into_owned()).is_some() {
+            return Err(CallbackParseError::Malformed);
+        }
+    }
+    Ok(query)
+}
+
+fn parse_callback_request(head: &str) -> Result<OAuthCallback, CallbackParseError> {
+    let line = head.lines().next().ok_or(CallbackParseError::Malformed)?;
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("GET")
+        || !parts
+            .nth(1)
+            .is_some_and(|version| version.starts_with("HTTP/"))
+    {
+        return Err(CallbackParseError::Malformed);
+    }
+    let target = line
+        .split_whitespace()
+        .nth(1)
+        .ok_or(CallbackParseError::Malformed)?;
+    if !target.starts_with('/') || target.len() > 4096 {
+        return Err(CallbackParseError::Malformed);
+    }
+    let url = Url::parse(&format!("http://127.0.0.1{target}"))
+        .map_err(|_| CallbackParseError::Malformed)?;
+    if url.path() != "/oauth/google/callback" {
+        return Err(CallbackParseError::WrongPath);
+    }
+    let query = callback_query(&url)?;
+    let state = query
+        .get("state")
+        .filter(|state| !state.is_empty())
+        .cloned()
+        .ok_or(CallbackParseError::MissingState)?;
+    if query.contains_key("error") {
+        return Ok(OAuthCallback::Error { state });
+    }
+    let code = query
+        .get("code")
+        .filter(|code| !code.is_empty())
+        .cloned()
+        .ok_or(CallbackParseError::MissingCode)?;
+    Ok(OAuthCallback::Code { state, code })
+}
+
+/// Loopback-only OAuth receiver and token exchanger for desktop Gmail setup.
+/// The receiver is bound to an ephemeral IPv4 loopback port, accepts only the
+/// callback path, requires a single-use state and closes after the first
+/// syntactically valid consent response. PKCE prevents use of an intercepted
+/// code by another local process.
+pub struct LoopbackGmailOAuth {
+    client: reqwest::Client,
+    timeout: Duration,
+}
+
+impl LoopbackGmailOAuth {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            timeout: Duration::from_secs(600),
+        }
+    }
+
+    async fn write_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        body: &str,
+    ) -> MailResult<()> {
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    }
+
+    async fn read_callback_head(stream: &mut tokio::net::TcpStream) -> MailResult<String> {
+        let mut head = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            if head.len() >= 8192 {
+                return Err(MailError::InvalidInput(
+                    "Google sign-in callback was too large.".into(),
+                ));
+            }
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8(head).map_err(|_| {
+            MailError::InvalidInput("Google sign-in callback was not HTTP text.".into())
+        })
+    }
+
+    async fn wait_for_callback(
+        listener: TcpListener,
+        expected_state: &str,
+        timeout: Duration,
+    ) -> MailResult<String> {
+        let wait = async {
+            let mut rejected = 0usize;
+            loop {
+                let (mut stream, peer) = listener.accept().await?;
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                let parsed = match Self::read_callback_head(&mut stream).await {
+                    Ok(head) => parse_callback_request(&head),
+                    Err(error) => {
+                        rejected += 1;
+                        let _ = Self::write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Invalid sign-in response.",
+                        )
+                        .await;
+                        if rejected >= 8 {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                };
+                match parsed {
+                    Ok(OAuthCallback::Code { state, code }) if state == expected_state => {
+                        Self::write_response(
+                            &mut stream,
+                            "200 OK",
+                            "Account connected. You can close this tab and return to Emc².",
+                        )
+                        .await?;
+                        return Ok(code);
+                    }
+                    Ok(OAuthCallback::Error { state }) if state == expected_state => {
+                        let _ = Self::write_response(
+                            &mut stream,
+                            "200 OK",
+                            "Google sign-in was cancelled. You can close this tab and return to Emc².",
+                        )
+                        .await;
+                        return Err(MailError::InvalidInput(
+                            "Google sign-in was cancelled.".into(),
+                        ));
+                    }
+                    Ok(OAuthCallback::Code { .. }) | Ok(OAuthCallback::Error { .. }) => {
+                        rejected += 1;
+                        let _ = Self::write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Invalid or expired sign-in state.",
+                        )
+                        .await;
+                    }
+                    Err(CallbackParseError::MissingCode) => {
+                        let _ = Self::write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Google did not return an authorization code.",
+                        )
+                        .await;
+                        return Err(MailError::InvalidInput(
+                            "Google did not return an authorization code.".into(),
+                        ));
+                    }
+                    Err(_) => {
+                        rejected += 1;
+                        let _ = Self::write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Invalid sign-in response.",
+                        )
+                        .await;
+                    }
+                }
+                if rejected >= 8 {
+                    return Err(MailError::InvalidInput(
+                        "Google sign-in received too many invalid responses.".into(),
+                    ));
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, wait).await {
+            Ok(result) => result,
+            Err(_) => Err(MailError::InvalidInput(
+                "Google sign-in timed out. Start it again from Emc².".into(),
+            )),
+        }
+    }
+
+    async fn exchange_code(
+        &self,
+        config: &GoogleOAuthConfig,
+        code: &str,
+        redirect_uri: &str,
+        verifier: &str,
+    ) -> MailResult<TokenResponse> {
+        let mut form = vec![
+            ("client_id", config.client_id.clone()),
+            ("code", code.to_string()),
+            ("code_verifier", verifier.to_string()),
+            ("grant_type", "authorization_code".into()),
+            ("redirect_uri", redirect_uri.to_string()),
+        ];
+        if let Some(secret) = &config.client_secret {
+            form.push(("client_secret", secret.clone()));
+        }
+        let response = self
+            .client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&form)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            return Err(GmailTransport::api_error(
+                response.status(),
+                "authorization exchange",
+            ));
+        }
+        response.json().await.map_err(MailError::transport)
+    }
+
+    async fn profile_email(&self, access_token: &str) -> MailResult<String> {
+        #[derive(Deserialize)]
+        struct GmailProfile {
+            #[serde(rename = "emailAddress")]
+            email_address: Option<String>,
+        }
+        let response = self
+            .client
+            .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            return Err(GmailTransport::api_error(response.status(), "profile read"));
+        }
+        let profile: GmailProfile = response.json().await.map_err(MailError::transport)?;
+        let email = profile.email_address.ok_or_else(|| {
+            MailError::InvalidInput("Google did not return the Gmail address.".into())
+        })?;
+        if !valid_account_email(&email) {
+            return Err(MailError::InvalidInput(
+                "Google returned an invalid Gmail address.".into(),
+            ));
+        }
+        Ok(email)
+    }
+
+    async fn connect_inner(
+        &self,
+        request: GmailOAuthRequest,
+        on_authorization_url: Box<dyn FnOnce(String) + Send>,
+    ) -> MailResult<GmailOAuthOutcome> {
+        request.config.validate().map_err(MailError::InvalidInput)?;
+        if request.config.client_secret.is_none() {
+            return Err(MailError::InvalidInput(
+                "Google sign-in needs the OAuth client secret.".into(),
+            ));
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/oauth/google/callback");
+        let state = random_base64url();
+        let verifier = random_base64url();
+        let challenge = pkce_challenge(&verifier);
+        let authorization = google_authorization_url(
+            &request.config.client_id,
+            &redirect_uri,
+            &state,
+            &challenge,
+            request.login_hint.as_deref(),
+        );
+        on_authorization_url(authorization);
+        let code = Self::wait_for_callback(listener, &state, self.timeout).await?;
+        let tokens = self
+            .exchange_code(&request.config, &code, &redirect_uri, &verifier)
+            .await?;
+        let access_token = tokens.access_token;
+        if access_token.is_empty() {
+            return Err(MailError::InvalidInput(
+                "Google did not return access for the Gmail profile check.".into(),
+            ));
+        }
+        let email = self.profile_email(&access_token).await?;
+        if let Some(expected) = request.login_hint.as_deref()
+            && !expected.eq_ignore_ascii_case(&email)
+        {
+            return Err(MailError::InvalidInput(
+                "Sign in with the Gmail account entered in Emc².".into(),
+            ));
+        }
+        let refresh_token = tokens
+            .refresh_token
+            .filter(|token| !token.is_empty())
+            .or(request.existing_refresh_token);
+        Ok(GmailOAuthOutcome {
+            email,
+            refresh_token,
+        })
+    }
+}
+
+impl Default for LoopbackGmailOAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GmailOAuthConnector for LoopbackGmailOAuth {
+    fn connect<'a>(
+        &'a self,
+        request: GmailOAuthRequest,
+        on_authorization_url: Box<dyn FnOnce(String) + Send>,
+    ) -> BoxFuture<'a, MailResult<GmailOAuthOutcome>> {
+        Box::pin(async move { self.connect_inner(request, on_authorization_url).await })
+    }
+}
 
 /// Shared contract used by live providers and completely synthetic tests.
 pub trait MailTransport: Send + Sync {
@@ -744,6 +1275,7 @@ impl MailTransport for ImapSmtpTransport {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
+    refresh_token: Option<String>,
 }
 #[derive(Deserialize)]
 struct GmailList {
@@ -765,11 +1297,20 @@ struct GmailMessage {
 
 pub struct GmailTransport {
     client: reqwest::Client,
+    oauth_config: Option<GoogleOAuthConfig>,
 }
 impl GmailTransport {
     pub fn new() -> Self {
         Self {
             client: reqwest::Client::new(),
+            oauth_config: None,
+        }
+    }
+
+    pub fn with_config(oauth_config: GoogleOAuthConfig) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            oauth_config: Some(oauth_config),
         }
     }
     fn api_error(status: reqwest::StatusCode, action: &str) -> MailError {
@@ -785,17 +1326,18 @@ impl GmailTransport {
             .refresh_token
             .clone()
             .ok_or_else(|| MailError::InvalidInput("missing Gmail refresh token".into()))?;
-        let client_id = std::env::var("EMC2_GOOGLE_CLIENT_ID")
-            .map_err(|_| MailError::InvalidInput("missing Gmail OAuth client id".into()))?;
+        let oauth_config = self
+            .oauth_config
+            .clone()
+            .or_else(GoogleOAuthConfig::from_env)
+            .ok_or_else(|| MailError::InvalidInput("missing Gmail OAuth client id".into()))?;
+        oauth_config.validate().map_err(MailError::InvalidInput)?;
         let mut form = vec![
-            ("client_id", client_id),
+            ("client_id", oauth_config.client_id.clone()),
             ("refresh_token", refresh),
             ("grant_type", "refresh_token".into()),
         ];
-        if let Some(secret) = std::env::var("EMC2_GOOGLE_CLIENT_SECRET")
-            .ok()
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(secret) = oauth_config.client_secret {
             form.push(("client_secret", secret));
         }
         let response = self
@@ -956,8 +1498,15 @@ pub enum LiveTransport {
 }
 impl LiveTransport {
     pub fn for_account(account: &StoredAccount) -> Self {
+        Self::for_account_with_config(account, None)
+    }
+
+    pub fn for_account_with_config(
+        account: &StoredAccount,
+        oauth_config: Option<GoogleOAuthConfig>,
+    ) -> Self {
         if account.account.provider == Provider::Gmail {
-            Self::Gmail(GmailTransport::new())
+            Self::Gmail(oauth_config.map_or_else(GmailTransport::new, GmailTransport::with_config))
         } else {
             Self::Imap(ImapSmtpTransport::new())
         }
@@ -1222,6 +1771,116 @@ mod tests {
             references: None,
             send_unknown: None,
         }
+    }
+
+    #[test]
+    fn google_authorization_url_uses_loopback_state_and_pkce() {
+        let verifier = "synthetic-verifier";
+        let challenge = pkce_challenge(verifier);
+        let url = Url::parse(&google_authorization_url(
+            "client.apps.googleusercontent.com",
+            "http://127.0.0.1:45678/oauth/google/callback",
+            "synthetic-state",
+            &challenge,
+            Some("owner@gmail.com"),
+        ))
+        .expect("authorization URL parses");
+        assert_eq!(url.host_str(), Some("accounts.google.com"));
+        let query: BTreeMap<String, String> = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert_eq!(
+            query.get("redirect_uri").map(String::as_str),
+            Some("http://127.0.0.1:45678/oauth/google/callback")
+        );
+        assert_eq!(
+            query.get("state").map(String::as_str),
+            Some("synthetic-state")
+        );
+        assert_eq!(
+            query.get("code_challenge").map(String::as_str),
+            Some(challenge.as_str())
+        );
+        assert_eq!(
+            query.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(
+            query.get("access_type").map(String::as_str),
+            Some("offline")
+        );
+        assert_eq!(query.get("prompt").map(String::as_str), Some("consent"));
+        assert_eq!(
+            query.get("scope").map(String::as_str),
+            Some("https://www.googleapis.com/auth/gmail.modify")
+        );
+        assert_eq!(
+            query.get("login_hint").map(String::as_str),
+            Some("owner@gmail.com")
+        );
+    }
+
+    #[test]
+    fn parse_callback_accepts_code_and_rejects_wrong_path_or_missing_state() {
+        let accepted = parse_callback_request(
+            "GET /oauth/google/callback?state=state-1&code=code-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .expect("valid callback");
+        assert_eq!(
+            accepted,
+            OAuthCallback::Code {
+                state: "state-1".into(),
+                code: "code-1".into(),
+            }
+        );
+        assert_eq!(
+            parse_callback_request("GET /not-google?state=state-1&code=code-1 HTTP/1.1\r\n\r\n"),
+            Err(CallbackParseError::WrongPath)
+        );
+        assert_eq!(
+            parse_callback_request("GET /oauth/google/callback?code=code-1 HTTP/1.1\r\n\r\n"),
+            Err(CallbackParseError::MissingState)
+        );
+        assert_eq!(
+            parse_callback_request(
+                "GET /oauth/google/callback?state=state-1&code=one&code=two HTTP/1.1\r\n\r\n"
+            ),
+            Err(CallbackParseError::Malformed)
+        );
+        assert_eq!(
+            parse_callback_request(
+                "POST /oauth/google/callback?state=state-1&code=code-1 HTTP/1.1\r\n\r\n"
+            ),
+            Err(CallbackParseError::Malformed)
+        );
+    }
+
+    #[test]
+    fn google_oauth_config_debug_redacts_secret() {
+        let config = GoogleOAuthConfig {
+            client_id: "client-id".into(),
+            client_secret: Some("very-secret-value".into()),
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("very-secret-value"));
+    }
+
+    #[test]
+    fn google_oauth_config_from_config_uses_encrypted_values() {
+        let mut values = BTreeMap::new();
+        values.insert(
+            GOOGLE_CLIENT_ID_KEY.to_string(),
+            "stored-client".to_string(),
+        );
+        values.insert(
+            GOOGLE_CLIENT_SECRET_KEY.to_string(),
+            "stored-secret".to_string(),
+        );
+        let config = GoogleOAuthConfig::from_config(&values).expect("stored config resolves");
+        assert_eq!(config.client_id, "stored-client");
+        assert_eq!(config.client_secret.as_deref(), Some("stored-secret"));
     }
 
     #[test]

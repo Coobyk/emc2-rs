@@ -1612,7 +1612,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         );
     }
     let note = if form.provider == Provider::Gmail {
-        "Gmail uses OAuth when available. No account password is stored in this form.".to_string()
+        "Google sign-in opens in the system browser and returns only to a loopback listener on this computer. Enter a Desktop app OAuth client ID and secret, or leave them blank to use values already saved in encrypted connection settings. These are Google Cloud app credentials, not your Gmail password.".to_string()
     } else if let Some(help) = app_password_help(form.provider) {
         format!("Use an app password for this provider. Provider help: {help}")
     } else {
@@ -1654,7 +1654,11 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         )
         .child(input_field(
             &form.email,
-            "Email",
+            if form.provider == Provider::Gmail {
+                "Email hint (optional)"
+            } else {
+                "Email"
+            },
             "name@example.com",
             "connect-email",
             kit,
@@ -1667,23 +1671,44 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "connect-name",
             kit,
             |s: &mut AppState| &mut s.connect_form.name,
-        ))
-        .child(secure_input_field(
+        ));
+
+    if form.provider == Provider::Gmail {
+        body = body
+            .child(input_field(
+                &form.oauth_client_id,
+                "Google OAuth client ID",
+                "Client ID, or blank for saved",
+                "connect-oauth-client-id",
+                kit,
+                |s: &mut AppState| &mut s.connect_form.oauth_client_id,
+            ))
+            .child(secure_input_field(
+                &form.oauth_client_secret,
+                "Google OAuth client secret",
+                "Client secret, or blank for saved",
+                "connect-oauth-client-secret",
+                kit,
+                |s: &mut AppState| &mut s.connect_form.oauth_client_secret,
+            ));
+    } else {
+        body = body.child(secure_input_field(
             &form.password,
             "App password",
-            "App password or OAuth credential",
+            "Provider app password",
             "connect-password",
             kit,
             |s: &mut AppState| &mut s.connect_form.password,
-        ))
-        .child(
-            text(note)
-                .key("connect-auth-note")
-                .font(kit.ty.text_xsmall)
-                .color(theme.text_muted)
-                .wrap()
-                .w_full(),
-        );
+        ));
+    }
+    body = body.child(
+        text(note)
+            .key("connect-auth-note")
+            .font(kit.ty.text_xsmall)
+            .color(theme.text_muted)
+            .wrap()
+            .w_full(),
+    );
 
     if form.provider == Provider::Imap {
         body = body
@@ -1747,7 +1772,11 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
 
     if form.pending {
         body = body.child(
-            text("Checking the account. You can close this dialog while the check continues.")
+            text(if form.provider == Provider::Gmail {
+                "Finish Google sign-in in the browser. You can close this dialog while the connection continues."
+            } else {
+                "Checking the account. You can close this dialog while the check continues."
+            })
                 .key("connect-pending-note")
                 .font(kit.ty.text_xsmall)
                 .color(theme.text_muted)
@@ -1794,6 +1823,8 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .child(text_button(
                 if form.pending {
                     "Connecting…"
+                } else if form.provider == Provider::Gmail {
+                    "Continue with Google"
                 } else {
                     "Connect"
                 },
@@ -1823,8 +1854,12 @@ fn connect_account(s: &mut AppState) {
     }
     let form = s.connect_form.clone();
     let email = form.email.text.trim().to_string();
-    if email.is_empty() || !email.contains('@') {
+    if form.provider != Provider::Gmail && (email.is_empty() || !email.contains('@')) {
         s.connect_form.error = Some("Enter a valid email address.".into());
+        return;
+    }
+    if form.provider == Provider::Gmail && !email.is_empty() && !email.contains('@') {
+        s.connect_form.error = Some("Enter a valid email hint, or leave it blank.".into());
         return;
     }
     if form.provider == Provider::GmailImap {
@@ -1894,6 +1929,10 @@ fn connect_account(s: &mut AppState) {
     };
     let imap_host = nonempty(form.imap_host.text.trim());
     let smtp_host = nonempty(form.smtp_host.text.trim());
+    let oauth = (form.provider == Provider::Gmail).then(|| crate::state::OAuthClientInput {
+        client_id: nonempty(form.oauth_client_id.text.trim()),
+        client_secret: nonempty(form.oauth_client_secret.text.trim()),
+    });
     s.pending_commands.push(BackendCommand::ConnectAccount {
         provider: form.provider,
         email: email.clone(),
@@ -1903,10 +1942,15 @@ fn connect_account(s: &mut AppState) {
         imap_port,
         smtp_host,
         smtp_port,
+        oauth,
     });
     s.connect_form.pending = true;
     s.connect_form.error = None;
-    s.status_note = Some("Checking account credentials…".into());
+    s.status_note = Some(if form.provider == Provider::Gmail {
+        "Starting Google sign-in…".into()
+    } else {
+        "Checking account credentials…".into()
+    });
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -3003,6 +3047,50 @@ mod tests {
         assert_eq!(palette_rank(&command, "done"), Some(1));
         assert_eq!(palette_rank(&command, "chiv"), Some(2));
         assert_eq!(palette_rank(&command, "missing"), None);
+    }
+
+    #[test]
+    fn connect_gmail_oauth_command_carries_client_input_not_password() {
+        let mut state = AppState::demo();
+        state.connect_form.provider = Provider::Gmail;
+        state
+            .connect_form
+            .oauth_client_id
+            .replace_text("client.apps.googleusercontent.com");
+        state
+            .connect_form
+            .oauth_client_secret
+            .replace_text("client-secret");
+
+        connect_account(&mut state);
+
+        assert!(state.connect_form.error.is_none());
+        let command = state
+            .pending_commands
+            .iter()
+            .find(|command| {
+                matches!(
+                    command,
+                    BackendCommand::ConnectAccount {
+                        provider: Provider::Gmail,
+                        ..
+                    }
+                )
+            })
+            .expect("Gmail connect command queued");
+        let BackendCommand::ConnectAccount {
+            password, oauth, ..
+        } = command
+        else {
+            unreachable!("filtered to a connect command")
+        };
+        assert!(password.is_none());
+        let oauth = oauth.as_ref().expect("OAuth client input present");
+        assert_eq!(
+            oauth.client_id.as_deref(),
+            Some("client.apps.googleusercontent.com")
+        );
+        assert_eq!(oauth.client_secret.as_deref(), Some("client-secret"));
     }
 
     #[test]

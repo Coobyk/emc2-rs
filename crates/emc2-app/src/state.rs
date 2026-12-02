@@ -705,6 +705,8 @@ pub struct ConnectAccountForm {
     pub email: TextEdit,
     pub name: TextEdit,
     pub password: TextEdit,
+    pub oauth_client_id: TextEdit,
+    pub oauth_client_secret: TextEdit,
     pub imap_host: TextEdit,
     pub imap_port: TextEdit,
     pub smtp_host: TextEdit,
@@ -720,6 +722,8 @@ impl Default for ConnectAccountForm {
             email: TextEdit::new(""),
             name: TextEdit::new(""),
             password: TextEdit::new(""),
+            oauth_client_id: TextEdit::new(""),
+            oauth_client_secret: TextEdit::new(""),
             imap_host: TextEdit::new(""),
             imap_port: TextEdit::new(""),
             smtp_host: TextEdit::new(""),
@@ -797,6 +801,25 @@ pub enum RemoteImageLoad {
     Failed,
 }
 
+#[derive(Clone, PartialEq)]
+pub struct OAuthClientInput {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthClientInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthClientInput")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendCommand {
@@ -823,6 +846,7 @@ pub enum BackendCommand {
         imap_port: Option<u16>,
         smtp_host: Option<String>,
         smtp_port: Option<u16>,
+        oauth: Option<OAuthClientInput>,
     },
     RemoveAccount(String),
     SyncAccount(String),
@@ -3181,6 +3205,8 @@ impl AppState {
             || self.connect_form.email.focused
             || self.connect_form.name.focused
             || self.connect_form.password.focused
+            || self.connect_form.oauth_client_id.focused
+            || self.connect_form.oauth_client_secret.focused
             || self.connect_form.imap_host.focused
             || self.connect_form.imap_port.focused
             || self.connect_form.smtp_host.focused
@@ -4041,6 +4067,17 @@ mod tests {
         assert_eq!(restored.frame_inset, FrameInset::Flush);
         assert!(restored.single_click_open);
         assert!(restored.interaction.opening_single_click);
+    }
+
+    #[test]
+    fn oauth_client_input_debug_redacts_secret() {
+        let input = OAuthClientInput {
+            client_id: Some("client-id".into()),
+            client_secret: Some("client-secret-value".into()),
+        };
+        let rendered = format!("{input:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("client-secret-value"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +16,11 @@ use emc2_core::{
     sort_mail_local,
 };
 use emc2_mail::agent::approve_agent_proposal;
-use emc2_mail::{MailError, MailResult, MailService, MailTransport, start_mcp_server_shared};
+use emc2_mail::{
+    GOOGLE_CLIENT_ID_KEY, GOOGLE_CLIENT_SECRET_KEY, GmailOAuthConnector, GmailOAuthRequest,
+    GoogleOAuthConfig, LoopbackGmailOAuth, MailError, MailResult, MailService, MailTransport,
+    start_mcp_server_shared, valid_account_email,
+};
 use emc2_store::{
     BackupPreview, BackupReport, DesktopPlatform, KeySource, KeyringSafeStorage, MailStore,
     SafeStorageAdapter, StoreError, proposal_content_digest, resolve_data_key,
@@ -24,7 +29,7 @@ use emc2_store::{
 use rune::Waker;
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 
-use crate::state::{AppState, BackendCommand, ToastKind};
+use crate::state::{AppState, BackendCommand, OAuthClientInput, ToastKind};
 
 const KIND_DRAFT: &str = "draft";
 const KIND_OUTBOX: &str = "outbox";
@@ -55,6 +60,9 @@ pub fn default_profile_dir() -> PathBuf {
 pub enum BackendEvent {
     ConnectAccountFinished {
         error: Option<String>,
+    },
+    GmailOAuthStarted {
+        url: String,
     },
     SyncStarted,
     SyncFinished {
@@ -142,8 +150,27 @@ impl EventSink {
 }
 
 /// A live transport chosen per account. Gmail accounts use the Gmail API
-/// transport; every other provider uses the IMAP/SMTP implementation.
-struct ProviderDispatch;
+/// transport; every other provider uses the IMAP/SMTP implementation. Google
+/// client configuration is read from encrypted connection settings for every
+/// use so a secret entered during onboarding also authorizes later refreshes.
+struct ProviderDispatch {
+    store: Arc<MailStore>,
+}
+
+impl ProviderDispatch {
+    fn new(store: Arc<MailStore>) -> Self {
+        Self { store }
+    }
+
+    fn for_account(&self, account: &StoredAccount) -> emc2_mail::LiveTransport {
+        let oauth = self
+            .store
+            .get_config()
+            .ok()
+            .and_then(|config| GoogleOAuthConfig::from_config(&config));
+        emc2_mail::LiveTransport::for_account_with_config(account, oauth)
+    }
+}
 
 impl MailTransport for ProviderDispatch {
     fn sync_inbox<'a>(
@@ -152,7 +179,7 @@ impl MailTransport for ProviderDispatch {
         limit: usize,
     ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<Vec<emc2_core::Mail>>> {
         Box::pin(async move {
-            let transport = emc2_mail::LiveTransport::for_account(account);
+            let transport = self.for_account(account);
             transport.sync_inbox(account, limit).await
         })
     }
@@ -163,7 +190,7 @@ impl MailTransport for ProviderDispatch {
         mail: &'a emc2_core::Mail,
     ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<()>> {
         Box::pin(async move {
-            let transport = emc2_mail::LiveTransport::for_account(account);
+            let transport = self.for_account(account);
             transport.archive_remote(account, mail).await
         })
     }
@@ -175,7 +202,7 @@ impl MailTransport for ProviderDispatch {
         unread: bool,
     ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<()>> {
         Box::pin(async move {
-            let transport = emc2_mail::LiveTransport::for_account(account);
+            let transport = self.for_account(account);
             transport.set_unread_remote(account, mail, unread).await
         })
     }
@@ -186,7 +213,7 @@ impl MailTransport for ProviderDispatch {
         mail: &'a emc2_core::Mail,
     ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<()>> {
         Box::pin(async move {
-            let transport = emc2_mail::LiveTransport::for_account(account);
+            let transport = self.for_account(account);
             transport.trash_remote(account, mail).await
         })
     }
@@ -197,7 +224,7 @@ impl MailTransport for ProviderDispatch {
         draft: &'a DraftContent,
     ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<emc2_mail::SendResult>> {
         Box::pin(async move {
-            let transport = emc2_mail::LiveTransport::for_account(account);
+            let transport = self.for_account(account);
             transport.send_message(account, draft).await
         })
     }
@@ -366,12 +393,14 @@ impl BackendBridge {
             return Ok(None);
         };
         let (key, key_source) = resolve_profile_key(path, safe_storage)?;
-        let store = MailStore::open_with_key(path, key)?;
-        Ok(Some(Self::with_transport_and_key_source(
+        let store = Arc::new(MailStore::open_with_key(path, key)?);
+        let transport = Arc::new(ProviderDispatch::new(Arc::clone(&store)));
+        Ok(Some(Self::with_shared_store_parts(
             store,
             path.clone(),
-            Arc::new(ProviderDispatch),
+            transport,
             Some(key_source),
+            Arc::new(LoopbackGmailOAuth::new()),
         )))
     }
 
@@ -389,7 +418,13 @@ impl BackendBridge {
         transport: Arc<dyn MailTransport>,
         key_source: Option<KeySource>,
     ) -> Self {
-        Self::with_shared_store_and_key_source(Arc::new(store), profile_dir, transport, key_source)
+        Self::with_shared_store_parts(
+            Arc::new(store),
+            profile_dir,
+            transport,
+            key_source,
+            Arc::new(LoopbackGmailOAuth::new()),
+        )
     }
 
     pub fn with_shared_store(
@@ -397,14 +432,29 @@ impl BackendBridge {
         profile_dir: PathBuf,
         transport: Arc<dyn MailTransport>,
     ) -> Self {
-        Self::with_shared_store_and_key_source(store, profile_dir, transport, None)
+        Self::with_shared_store_and_oauth(
+            store,
+            profile_dir,
+            transport,
+            Arc::new(LoopbackGmailOAuth::new()),
+        )
     }
 
-    fn with_shared_store_and_key_source(
+    pub fn with_shared_store_and_oauth(
+        store: Arc<MailStore>,
+        profile_dir: PathBuf,
+        transport: Arc<dyn MailTransport>,
+        gmail_oauth: Arc<dyn GmailOAuthConnector>,
+    ) -> Self {
+        Self::with_shared_store_parts(store, profile_dir, transport, None, gmail_oauth)
+    }
+
+    fn with_shared_store_parts(
         store: Arc<MailStore>,
         profile_dir: PathBuf,
         transport: Arc<dyn MailTransport>,
         key_source: Option<KeySource>,
+        gmail_oauth: Arc<dyn GmailOAuthConnector>,
     ) -> Self {
         let transport: Arc<dyn MailTransport> = Arc::new(SerializingTransport::new(transport));
         let (commands, mut command_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
@@ -444,6 +494,8 @@ impl BackendBridge {
                         mcp: None,
                         remote_image_permits: Arc::new(Semaphore::new(6)),
                         previous_outbox_tick: now_ms(),
+                        gmail_oauth,
+                        gmail_oauth_active: Arc::new(AtomicBool::new(false)),
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -595,6 +647,226 @@ impl BackendBridge {
     }
 }
 
+fn clean_google_oauth_input(value: &str, label: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 2000
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("Enter a valid Google OAuth {label}."));
+    }
+    Ok(value.to_string())
+}
+
+fn merge_google_oauth_config(
+    saved: BTreeMap<String, String>,
+    input: Option<OAuthClientInput>,
+) -> Result<(GoogleOAuthConfig, Option<BTreeMap<String, String>>), String> {
+    let mut merged = saved;
+    let mut dirty = false;
+    if let Some(input) = input {
+        if let Some(client_id) = input.client_id {
+            let client_id = clean_google_oauth_input(&client_id, "client ID")?;
+            dirty |= merged.get(GOOGLE_CLIENT_ID_KEY) != Some(&client_id);
+            merged.insert(GOOGLE_CLIENT_ID_KEY.into(), client_id);
+        }
+        if let Some(client_secret) = input.client_secret {
+            let client_secret = clean_google_oauth_input(&client_secret, "client secret")?;
+            dirty |= merged.get(GOOGLE_CLIENT_SECRET_KEY) != Some(&client_secret);
+            merged.insert(GOOGLE_CLIENT_SECRET_KEY.into(), client_secret);
+        }
+    }
+    let config = GoogleOAuthConfig::from_config(&merged).ok_or_else(|| {
+        "Google OAuth is not configured. Enter a Google Cloud Desktop app client ID and client secret.".to_string()
+    })?;
+    if config.client_secret.is_none() {
+        return Err(
+            "Google OAuth requires the Desktop app client secret. Enter it or save it in connection settings.".into(),
+        );
+    }
+    config.validate().map_err(|error| error.to_string())?;
+    Ok((config, dirty.then_some(merged)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_gmail_oauth(
+    store: Arc<MailStore>,
+    service: Arc<MailService>,
+    sink: EventSink,
+    snapshots: Arc<Mutex<Option<StateSnapshot>>>,
+    connector: Arc<dyn GmailOAuthConnector>,
+    email_hint: Option<String>,
+    name: Option<String>,
+    oauth_config: GoogleOAuthConfig,
+    config_to_save: Option<BTreeMap<String, String>>,
+    existing_refresh_token: Option<String>,
+) -> Result<(), String> {
+    let browser_sink = sink.clone();
+    let outcome = connector
+        .connect(
+            GmailOAuthRequest {
+                config: oauth_config,
+                login_hint: email_hint.clone(),
+                existing_refresh_token,
+            },
+            Box::new(move |url| {
+                browser_sink.emit(BackendEvent::GmailOAuthStarted { url });
+            }),
+        )
+        .await
+        .map_err(|error| format!("Google sign-in did not complete. {error}"))?;
+
+    let accounts = store
+        .list_accounts()
+        .map_err(|error| format!("Unable to read connected accounts: {error}"))?;
+    let existing = accounts
+        .iter()
+        .find(|account| {
+            account.account.provider == emc2_core::Provider::Gmail
+                && account.account.email.eq_ignore_ascii_case(&outcome.email)
+        })
+        .cloned();
+    if email_hint
+        .as_deref()
+        .is_some_and(|hint| !hint.eq_ignore_ascii_case(&outcome.email))
+    {
+        return Err(
+            "The selected Google account does not match the email hint entered in Emc².".into(),
+        );
+    }
+    let refresh_token = outcome.refresh_token.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|account| account.credentials.refresh_token.clone())
+    });
+    let Some(refresh_token) = refresh_token else {
+        return Err(
+            "Google did not return offline access and no existing Gmail grant is available. Remove the app's access in Google Account security settings, then connect again.".into(),
+        );
+    };
+
+    if let Some(config) = config_to_save {
+        store.save_config(&config).map_err(|error| {
+            format!("The OAuth client configuration could not be saved: {error}")
+        })?;
+    }
+
+    let existing_id = existing.as_ref().map(|account| account.account.id.clone());
+    let id = match existing_id.or_else(|| {
+        (1usize..)
+            .map(|index| format!("acct-local-{index}"))
+            .find(|candidate| {
+                accounts
+                    .iter()
+                    .all(|account| account.account.id != *candidate)
+            })
+    }) {
+        Some(id) => id,
+        None => return Err("Unable to allocate an account id.".into()),
+    };
+    let account = StoredAccount {
+        account: Account {
+            id: id.clone(),
+            email: outcome.email,
+            name: name.or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|account| account.account.name.clone())
+            }),
+            provider: emc2_core::Provider::Gmail,
+            error: existing
+                .as_ref()
+                .and_then(|account| account.account.error.clone()),
+            sync_failure: existing
+                .as_ref()
+                .and_then(|account| account.account.sync_failure.clone()),
+            sync_warning: existing
+                .as_ref()
+                .and_then(|account| account.account.sync_warning.clone()),
+            sync_status: None,
+        },
+        has_synced: existing
+            .as_ref()
+            .and_then(|account| account.has_synced)
+            .or(Some(false)),
+        credentials: AccountCredentials {
+            refresh_token: Some(refresh_token),
+            password: None,
+            imap_host: None,
+            smtp_host: None,
+            imap_port: None,
+            smtp_port: None,
+            username: None,
+        },
+    };
+    if let Err(error) = service.transport().validate_account(&account).await {
+        return Err(format!("Could not validate the Gmail connection. {error}"));
+    }
+    store
+        .save_account(&account)
+        .map_err(|error| format!("The account could not be saved locally: {error}"))?;
+    publish_state_snapshot(&store, &snapshots);
+    sink.emit(BackendEvent::ConnectAccountFinished { error: None });
+
+    sink.emit(BackendEvent::SyncStarted);
+    let result = service.sync_account(&id).await;
+    publish_state_snapshot(&store, &snapshots);
+    let last_sync = store.get_last_sync().unwrap_or(None);
+    match result {
+        Ok(messages) => sink.emit(BackendEvent::SyncFinished {
+            accounts: 1,
+            messages: messages.len(),
+            last_sync,
+            error: None,
+        }),
+        Err(error) => sink.emit(BackendEvent::SyncFinished {
+            accounts: 1,
+            messages: 0,
+            last_sync,
+            error: Some(error.to_string()),
+        }),
+    }
+    Ok(())
+}
+
+fn capture_state_snapshot(store: &Arc<MailStore>) -> Option<StateSnapshot> {
+    let workspace = store.workspace().ok()?;
+    Some(StateSnapshot {
+        accounts: store
+            .list_accounts()
+            .ok()?
+            .into_iter()
+            .map(|stored| stored.account)
+            .collect(),
+        messages: store.list_mails().ok()?,
+        drafts: store.list_records(KIND_DRAFT).ok()?,
+        outbox: store.outbox_statuses().ok()?,
+        rules: store.list_rules().ok()?,
+        commitments: workspace.commitments,
+        projects: workspace.projects,
+        decisions: workspace.decisions,
+        calendar_events: store.list_calendar_events().ok()?,
+        contacts: store.list_contacts().ok()?,
+        recent_recipients: store.list_recent_recipients(None).ok()?,
+        proposals: workspace.proposals,
+        saved_views: store.list_views().ok()?,
+        mcp: store.get_mcp_settings().ok()?,
+        compose_prefs: store.get_compose_preferences().ok()?,
+        privacy_words: store.get_privacy_words().ok()?,
+        last_sync: store.get_last_sync().ok()?,
+    })
+}
+
+fn publish_state_snapshot(store: &Arc<MailStore>, snapshots: &Arc<Mutex<Option<StateSnapshot>>>) {
+    if let Some(snapshot) = capture_state_snapshot(store)
+        && let Ok(mut slot) = snapshots.lock()
+    {
+        *slot = Some(snapshot);
+    }
+}
+
 struct BackendWorker {
     store: Arc<MailStore>,
     service: Arc<MailService>,
@@ -603,6 +875,8 @@ struct BackendWorker {
     mcp: Option<emc2_mail::McpServerHandle>,
     remote_image_permits: Arc<Semaphore>,
     previous_outbox_tick: i64,
+    gmail_oauth: Arc<dyn GmailOAuthConnector>,
+    gmail_oauth_active: Arc<AtomicBool>,
 }
 
 impl BackendWorker {
@@ -650,9 +924,11 @@ impl BackendWorker {
                 imap_port,
                 smtp_host,
                 smtp_port,
+                oauth,
             } => {
                 self.connect_account(
                     provider, email, name, password, imap_host, imap_port, smtp_host, smtp_port,
+                    oauth,
                 )
                 .await;
                 return;
@@ -955,18 +1231,27 @@ impl BackendWorker {
         imap_port: Option<u16>,
         smtp_host: Option<String>,
         smtp_port: Option<u16>,
+        oauth: Option<OAuthClientInput>,
     ) {
         let finish = |error: Option<String>| {
             self.sink
                 .emit(BackendEvent::ConnectAccountFinished { error });
         };
         let email_trimmed = email.trim();
-        if email_trimmed.len() > 320
-            || email_trimmed.chars().any(char::is_whitespace)
-            || email_trimmed.split('@').count() != 2
-            || email_trimmed.split('@').any(str::is_empty)
-        {
+        if provider != emc2_core::Provider::Gmail && email_trimmed.is_empty() {
             finish(Some("Enter a valid email address.".into()));
+            return;
+        }
+        if !email_trimmed.is_empty() && !valid_account_email(email_trimmed) {
+            finish(Some("Enter a valid email address.".into()));
+            return;
+        }
+        if provider == emc2_core::Provider::Gmail {
+            self.start_gmail_oauth(
+                (!email_trimmed.is_empty()).then(|| email_trimmed.to_string()),
+                name,
+                oauth,
+            );
             return;
         }
         if provider != emc2_core::Provider::Gmail
@@ -1084,6 +1369,78 @@ impl BackendWorker {
         self.publish_snapshot();
         finish(None);
         self.sync_accounts(vec![id]).await;
+    }
+
+    fn start_gmail_oauth(
+        &mut self,
+        email_hint: Option<String>,
+        name: Option<String>,
+        oauth: Option<OAuthClientInput>,
+    ) {
+        let finish = |error: Option<String>| {
+            self.sink
+                .emit(BackendEvent::ConnectAccountFinished { error });
+        };
+        if self.gmail_oauth_active.swap(true, Ordering::SeqCst) {
+            finish(Some(
+                "A Google sign-in is already in progress. Finish or cancel it before starting another.".into(),
+            ));
+            return;
+        }
+        let saved_config = match self.store.get_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.gmail_oauth_active.store(false, Ordering::SeqCst);
+                finish(Some(format!(
+                    "Unable to read encrypted connection settings: {error}"
+                )));
+                return;
+            }
+        };
+        let (oauth_config, config_to_save) = match merge_google_oauth_config(saved_config, oauth) {
+            Ok(result) => result,
+            Err(error) => {
+                self.gmail_oauth_active.store(false, Ordering::SeqCst);
+                finish(Some(error));
+                return;
+            }
+        };
+        let existing_refresh_token = email_hint.as_deref().and_then(|hint| {
+            self.store
+                .list_accounts()
+                .ok()?
+                .into_iter()
+                .find(|account| {
+                    account.account.provider == emc2_core::Provider::Gmail
+                        && account.account.email.eq_ignore_ascii_case(hint)
+                })
+                .and_then(|account| account.credentials.refresh_token)
+        });
+        let store = Arc::clone(&self.store);
+        let service = Arc::clone(&self.service);
+        let sink = self.sink.clone();
+        let snapshots = Arc::clone(&self.snapshots);
+        let connector = Arc::clone(&self.gmail_oauth);
+        let active = Arc::clone(&self.gmail_oauth_active);
+        tokio::spawn(async move {
+            let result = complete_gmail_oauth(
+                store,
+                service,
+                sink.clone(),
+                snapshots,
+                connector,
+                email_hint,
+                name,
+                oauth_config,
+                config_to_save,
+                existing_refresh_token,
+            )
+            .await;
+            active.store(false, Ordering::SeqCst);
+            if let Err(error) = result {
+                sink.emit(BackendEvent::ConnectAccountFinished { error: Some(error) });
+            }
+        });
     }
 
     fn cancel_outbox(&self, id: &str) -> Result<(), BackendError> {
@@ -1389,40 +1746,7 @@ impl BackendWorker {
     }
 
     fn publish_snapshot(&self) {
-        if let Some(snapshot) = self.capture_snapshot()
-            && let Ok(mut slot) = self.snapshots.lock()
-        {
-            *slot = Some(snapshot);
-        }
-    }
-
-    fn capture_snapshot(&self) -> Option<StateSnapshot> {
-        let workspace = self.store.workspace().ok()?;
-        Some(StateSnapshot {
-            accounts: self
-                .store
-                .list_accounts()
-                .ok()?
-                .into_iter()
-                .map(|stored| stored.account)
-                .collect(),
-            messages: self.store.list_mails().ok()?,
-            drafts: self.store.list_records(KIND_DRAFT).ok()?,
-            outbox: self.store.outbox_statuses().ok()?,
-            rules: self.store.list_rules().ok()?,
-            commitments: workspace.commitments,
-            projects: workspace.projects,
-            decisions: workspace.decisions,
-            calendar_events: self.store.list_calendar_events().ok()?,
-            contacts: self.store.list_contacts().ok()?,
-            recent_recipients: self.store.list_recent_recipients(None).ok()?,
-            proposals: workspace.proposals,
-            saved_views: self.store.list_views().ok()?,
-            mcp: self.store.get_mcp_settings().ok()?,
-            compose_prefs: self.store.get_compose_preferences().ok()?,
-            privacy_words: self.store.get_privacy_words().ok()?,
-            last_sync: self.store.get_last_sync().ok()?,
-        })
+        publish_state_snapshot(&self.store, &self.snapshots);
     }
 
     async fn restore_mcp(&mut self) {
@@ -1958,7 +2282,7 @@ fn collect_image_nodes(nodes: &[MailContentNode], sources: &mut BTreeSet<String>
 mod tests {
     use super::*;
     use emc2_core::{OutboxState, Provider, SyntheticDataset};
-    use emc2_mail::MockTransport;
+    use emc2_mail::{GmailOAuthOutcome, MockTransport};
 
     struct UnavailableSafeStorage;
 
@@ -2023,6 +2347,7 @@ mod tests {
                 imap_port: Some(993),
                 smtp_host: Some("smtp.example.org".into()),
                 smtp_port: Some(465),
+                oauth: None,
             })
             .expect("connect command accepted");
         let mut saw_connect = false;
@@ -2054,7 +2379,8 @@ mod tests {
                     assert!(last_sync.is_some());
                     assert_eq!(error, None);
                 }
-                BackendEvent::Notice { .. }
+                BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::McpStatus { .. }
                 | BackendEvent::RemoteImageLoaded { .. } => {}
@@ -2127,6 +2453,7 @@ mod tests {
                 imap_port: None,
                 smtp_host: None,
                 smtp_port: None,
+                oauth: None,
             })
             .expect("connect command accepted");
 
@@ -2143,6 +2470,7 @@ mod tests {
                 BackendEvent::ConnectAccountFinished { error } => connect_error = error,
                 BackendEvent::SyncStarted => sync_started = true,
                 BackendEvent::SyncFinished { .. }
+                | BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::Notice { .. }
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::McpStatus { .. }
@@ -2157,6 +2485,263 @@ mod tests {
             store.list_accounts().expect("list accounts").is_empty(),
             "invalid account must not be saved"
         );
+    }
+
+    struct FakeGmailOAuth {
+        email: String,
+        refresh_token: Option<String>,
+        error: Option<String>,
+        authorization_urls: Mutex<Vec<String>>,
+    }
+
+    impl FakeGmailOAuth {
+        fn success(email: &str, refresh_token: &str) -> Self {
+            Self {
+                email: email.into(),
+                refresh_token: Some(refresh_token.into()),
+                error: None,
+                authorization_urls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn cancelled() -> Self {
+            Self {
+                email: "unused@example.com".into(),
+                refresh_token: None,
+                error: Some("Google sign-in was cancelled.".into()),
+                authorization_urls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl GmailOAuthConnector for FakeGmailOAuth {
+        fn connect<'a>(
+            &'a self,
+            _request: GmailOAuthRequest,
+            on_authorization_url: Box<dyn FnOnce(String) + Send>,
+        ) -> emc2_mail::provider::BoxFuture<'a, MailResult<GmailOAuthOutcome>> {
+            Box::pin(async move {
+                on_authorization_url(
+                    "https://accounts.google.com/o/oauth2/v2/auth?synthetic=1".into(),
+                );
+                self.authorization_urls
+                    .lock()
+                    .expect("fake oauth lock")
+                    .push("opened".into());
+                if let Some(error) = &self.error {
+                    Err(MailError::InvalidInput(error.clone()))
+                } else {
+                    Ok(GmailOAuthOutcome {
+                        email: self.email.clone(),
+                        refresh_token: self.refresh_token.clone(),
+                    })
+                }
+            })
+        }
+    }
+
+    fn empty_store(name: &str) -> (Arc<MailStore>, PathBuf) {
+        let dir = test_profile(name);
+        let (key, _) = resolve_data_key(&dir, None).expect("create test key");
+        let store = Arc::new(MailStore::open_with_key(&dir, key).expect("open test store"));
+        (store, dir)
+    }
+
+    fn gmail_command() -> BackendCommand {
+        BackendCommand::ConnectAccount {
+            provider: Provider::Gmail,
+            email: "owner@gmail.com".into(),
+            name: Some("Owner".into()),
+            password: None,
+            imap_host: None,
+            imap_port: None,
+            smtp_host: None,
+            smtp_port: None,
+            oauth: Some(OAuthClientInput {
+                client_id: Some("synthetic-client.apps.googleusercontent.com".into()),
+                client_secret: Some("synthetic-client-secret".into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn gmail_oauth_connect_saves_refresh_token_not_password() {
+        let (store, dir) = empty_store("gmail-oauth-connect");
+        let transport = Arc::new(MockTransport::new());
+        let oauth = Arc::new(FakeGmailOAuth::success(
+            "owner@gmail.com",
+            "synthetic-refresh-token",
+        ));
+        let bridge = BackendBridge::with_shared_store_and_oauth(
+            Arc::clone(&store),
+            dir,
+            transport.clone(),
+            oauth.clone(),
+        );
+        bridge
+            .send(gmail_command())
+            .expect("connect command accepted");
+
+        let mut connect_error = None;
+        let mut saw_connect = false;
+        let mut saw_sync_finished = false;
+        let mut saw_oauth_url = false;
+        let mut sync_calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !(saw_connect && saw_sync_finished) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "Gmail OAuth connect did not finish");
+            let Some(event) = bridge.recv_event(remaining) else {
+                break;
+            };
+            match event {
+                BackendEvent::ConnectAccountFinished { error } => {
+                    connect_error = error;
+                    saw_connect = true;
+                }
+                BackendEvent::GmailOAuthStarted { .. } => saw_oauth_url = true,
+                BackendEvent::SyncStarted => {
+                    sync_calls = transport
+                        .calls()
+                        .iter()
+                        .filter(|call| matches!(call, emc2_mail::MockCall::Sync { .. }))
+                        .count();
+                }
+                BackendEvent::SyncFinished { error, .. } => {
+                    assert_eq!(error, None);
+                    saw_sync_finished = true;
+                }
+                BackendEvent::Notice { .. }
+                | BackendEvent::OutboxUpdated(_)
+                | BackendEvent::McpStatus { .. }
+                | BackendEvent::RemoteImageLoaded { .. } => {}
+            }
+        }
+
+        assert_eq!(connect_error, None);
+        assert!(saw_oauth_url);
+        assert!(saw_sync_finished);
+        assert!(sync_calls > 0, "account was validated through transport");
+        let account = store
+            .list_accounts()
+            .expect("list accounts")
+            .into_iter()
+            .find(|account| account.account.provider == Provider::Gmail)
+            .expect("Gmail account saved");
+        assert_eq!(account.account.email, "owner@gmail.com");
+        assert_eq!(
+            account.credentials.refresh_token.as_deref(),
+            Some("synthetic-refresh-token")
+        );
+        assert_eq!(account.credentials.password, None);
+        assert_eq!(account.credentials.username, None);
+        let config = store.get_config().expect("read encrypted config");
+        assert_eq!(
+            config.get(GOOGLE_CLIENT_ID_KEY).map(String::as_str),
+            Some("synthetic-client.apps.googleusercontent.com")
+        );
+        assert_eq!(
+            config.get(GOOGLE_CLIENT_SECRET_KEY).map(String::as_str),
+            Some("synthetic-client-secret")
+        );
+    }
+
+    #[test]
+    fn cancelled_gmail_oauth_is_not_saved_or_synced() {
+        let (store, dir) = empty_store("gmail-oauth-cancelled");
+        let transport = Arc::new(MockTransport::new());
+        let oauth = Arc::new(FakeGmailOAuth::cancelled());
+        let bridge =
+            BackendBridge::with_shared_store_and_oauth(Arc::clone(&store), dir, transport, oauth);
+        bridge
+            .send(gmail_command())
+            .expect("connect command accepted");
+
+        let mut connect_error = None;
+        let mut sync_started = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while connect_error.is_none() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "cancelled Gmail OAuth did not finish");
+            let Some(event) = bridge.recv_event(remaining) else {
+                break;
+            };
+            match event {
+                BackendEvent::ConnectAccountFinished { error } => connect_error = error,
+                BackendEvent::SyncStarted => sync_started = true,
+                BackendEvent::SyncFinished { .. }
+                | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::Notice { .. }
+                | BackendEvent::OutboxUpdated(_)
+                | BackendEvent::McpStatus { .. }
+                | BackendEvent::RemoteImageLoaded { .. } => {}
+            }
+        }
+
+        let error = connect_error.expect("cancel error");
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!sync_started);
+        assert!(store.list_accounts().expect("list accounts").is_empty());
+    }
+
+    #[test]
+    fn gmail_imap_app_password_connect_remains_password_based() {
+        let (store, dir) = empty_store("gmail-imap-password");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        bridge
+            .send(BackendCommand::ConnectAccount {
+                provider: Provider::GmailImap,
+                email: "owner@gmail.com".into(),
+                name: None,
+                password: Some("abcdefghijklmnop".into()),
+                imap_host: None,
+                imap_port: None,
+                smtp_host: None,
+                smtp_port: None,
+                oauth: None,
+            })
+            .expect("connect command accepted");
+
+        let mut connect_error = None;
+        let mut saw_connect = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !saw_connect {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "Gmail IMAP connect did not finish");
+            let Some(event) = bridge.recv_event(remaining) else {
+                break;
+            };
+            match event {
+                BackendEvent::ConnectAccountFinished { error } => {
+                    connect_error = error;
+                    saw_connect = true;
+                }
+                BackendEvent::SyncStarted
+                | BackendEvent::SyncFinished { .. }
+                | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::Notice { .. }
+                | BackendEvent::OutboxUpdated(_)
+                | BackendEvent::McpStatus { .. }
+                | BackendEvent::RemoteImageLoaded { .. } => {}
+            }
+        }
+
+        assert_eq!(connect_error, None);
+        let account = store
+            .list_accounts()
+            .expect("list accounts")
+            .into_iter()
+            .find(|account| account.account.provider == Provider::GmailImap)
+            .expect("Gmail IMAP account saved");
+        assert_eq!(
+            account.credentials.password.as_deref(),
+            Some("abcdefghijklmnop")
+        );
+        assert_eq!(account.credentials.refresh_token, None);
     }
 
     fn synthetic_store(name: &str) -> (Arc<MailStore>, PathBuf) {

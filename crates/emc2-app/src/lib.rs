@@ -440,7 +440,7 @@ fn app_key(state: &mut AppState, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     handled
 }
 
-fn poll_backend(state: &mut AppState, time: f64, _tx: &mut Tx) -> bool {
+fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
     let mut shell_changed = state.poll_shell(time as f32);
     shell_changed |= state.persist_shell_preferences_if_changed();
     let commands = state.drain_pending_commands();
@@ -461,7 +461,25 @@ fn poll_backend(state: &mut AppState, time: f64, _tx: &mut Tx) -> bool {
         state.status_note = Some("The backend stopped before every change could be saved.".into());
     }
     for event in events {
-        changed |= apply_backend_event(state, event);
+        match event {
+            BackendEvent::GmailOAuthStarted { url } => {
+                changed = true;
+                if let Err(error) = tx.open_url(&url) {
+                    state.status_note =
+                        Some("Could not open the browser for Google sign-in.".into());
+                    push_backend_toast(
+                        state,
+                        ToastKind::Error,
+                        format!("Could not open the system browser: {error}"),
+                    );
+                } else {
+                    state.status_note = Some("Finish Google sign-in in the browser.".into());
+                }
+            }
+            event => {
+                changed |= apply_backend_event(state, event);
+            }
+        }
     }
     if let Some(snapshot) = snapshot {
         apply_snapshot(state, snapshot);
@@ -490,6 +508,10 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     state.status_note = Some("Account connected. Syncing mail…".into());
                 }
             }
+        }
+        BackendEvent::GmailOAuthStarted { .. } => {
+            // poll_backend opens this URL because backend workers intentionally
+            // have no access to the platform Tx/browser bridge.
         }
         BackendEvent::SyncStarted => {
             state.syncing = true;

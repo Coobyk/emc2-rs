@@ -15,6 +15,7 @@ imap.workspace = true
 lettre.workspace = true
 mail-parser.workspace = true
 native-tls.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
