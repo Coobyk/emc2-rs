@@ -1478,6 +1478,13 @@ impl Default for GmailTransport {
 }
 
 impl MailTransport for GmailTransport {
+    fn validate_account<'a>(&'a self, account: &'a StoredAccount) -> BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            self.access_token(account).await?;
+            Ok(())
+        })
+    }
+
     fn sync_inbox<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1599,6 +1606,15 @@ impl MailTransport for LiveTransport {
             }
         })
     }
+    fn validate_account<'a>(&'a self, account: &'a StoredAccount) -> BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => inner.validate_account(account).await,
+                Self::Imap(inner) => inner.validate_account(account).await,
+            }
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,

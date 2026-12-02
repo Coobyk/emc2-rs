@@ -240,6 +240,16 @@ impl MailTransport for ProviderDispatch {
         })
     }
 
+    fn validate_account<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+    ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<()>> {
+        Box::pin(async move {
+            let transport = self.for_account(account);
+            transport.validate_account(account).await
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
