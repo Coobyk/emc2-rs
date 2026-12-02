@@ -26,9 +26,11 @@ emc2-mail = { path = "crates/emc2-mail" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc", default-features = false }
 
+aes = "0.8.4"
 aes-gcm = "0.10.3"
 axum = "0.8.3"
 base64 = "0.22.1"
+cbc = { version = "0.1.2", features = ["alloc"] }
 chrono = { version = "0.4.40", features = ["serde"] }
 futures-util = "0.3.31"
 dirs = "6.0.0"
@@ -37,12 +39,14 @@ keyring = "3.6.2"
 lettre = { version = "0.11.15", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 mail-parser = "0.10.1"
 native-tls = "0.2.14"
+pbkdf2 = "0.13.0"
 rand = "0.8.5"
 regex = "1.11.1"
 reqwest = { version = "0.12.15", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.41.0", default-features = false, features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
+sha1 = { version = "0.11.0", default-features = false }
 sha2 = "0.10.8"
 subtle = "2.6.1"
 thiserror = "2.0.12"

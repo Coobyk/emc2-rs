@@ -5,17 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
+cbc.workspace = true
 chrono.workspace = true
 
 emc2-core.workspace = true
 keyring = { workspace = true, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 scrypt = { version = "0.12.0", default-features = false }
+pbkdf2.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
