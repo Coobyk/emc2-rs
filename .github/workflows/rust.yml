@@ -37,8 +37,8 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-          rustup default 1.100.1
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.99.1
       - name: Cache Cargo registry, git checkouts and build output
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -38,6 +38,7 @@ test("only the budgeted CI, nightly, release and Rust workflows remain", () => {
   assert.match(job("checks"), /run: echo "version=\$\(node scripts\/release-version\.mjs\)" >> "\$GITHUB_OUTPUT"/);
 
   const rust = readFileSync(new URL("../.github/workflows/rust.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const toolchain = readFileSync(new URL("../rust-toolchain.toml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const rustTriggers = rust.split("\non:\n")[1].split("\npermissions:")[0];
   assert.match(rustTriggers, /^  pull_request:\n    branches: \[main\]\n    types: \[opened, synchronize, reopened, ready_for_review\]\n    paths:\n/);
   for (const path of ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/rust.yml"]) {
@@ -57,7 +58,9 @@ test("only the budgeted CI, nightly, release and Rust workflows remain", () => {
   for (const [, name, sha] of rust.matchAll(/uses: ([\w/-]+)@(\S+)/g)) {
     assert.match(sha, /^[0-9a-f]{40}$/, `${name} must be pinned to a full commit SHA`);
   }
-  assert.match(rust, /rustup toolchain install 1\.100\.1 --profile minimal --component rustfmt --component clippy/);
+  assert.match(toolchain, /^channel = "1\.99\.1"$/m);
+  assert.match(toolchain, /^components = \["clippy", "rustfmt"\]$/m);
+  assert.match(rust, /rustup toolchain install 1\.99\.1 --profile minimal --component rustfmt --component clippy/);
   assert.match(rust, /cargo fmt --all -- --check/);
   assert.match(rust, /cargo check --workspace --all-targets --locked/);
   assert.match(rust, /cargo clippy --workspace --all-targets --locked -- -D warnings/);
