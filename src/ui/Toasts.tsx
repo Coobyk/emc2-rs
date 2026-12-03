@@ -82,39 +82,39 @@ export function useToasts(preferences: NotificationPreferences = notificationDef
 // Matches the slot collapse in mail-features.css so neighbours finish moving first.
 const exitMs = 200;
 
-function ToastItem({ toast, leaving, onDismiss, preferences, onOpen, onUndo, undoDisabled, undoPending }: { toast: Toast; leaving: boolean; onDismiss: (id: number) => void; preferences: NotificationPreferences; onOpen?: (id: string) => void; onUndo?: (receipt: LocalMailUndo) => void; undoPending?: (receipt: LocalMailUndo) => boolean; undoDisabled?: boolean }) {
+function ToastItem({ toast, leaving, elapsed, onDismiss, preferences, onOpen, onUndo, undoDisabled, undoPending }: { toast: Toast; leaving: boolean; elapsed: Map<number, number>; onDismiss: (id: number) => void; preferences: NotificationPreferences; onOpen?: (id: string) => void; onUndo?: (receipt: LocalMailUndo) => void; undoPending?: (receipt: LocalMailUndo) => boolean; undoDisabled?: boolean }) {
   const { on: privacy } = useContext(PrivacyContext);
   const swipe = useSwipe(() => onDismiss(toast.id), !leaving);
   const isMail = toast.kind === "info" && (Boolean(toast.mail) || toast.eventId?.startsWith("arrival:"));
   const Icon = toast.kind === "error" ? Info : toast.kind === "success" ? Check : isMail ? Mail : Bell;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const remaining = useRef(toast.duration ?? 6000);
+  const remaining = useRef(elapsed.get(toast.id) ?? toast.duration ?? 6000);
   useEffect(() => {
     if (leaving || toast.kind === "error" || toast.duration === 0 || hovered || focused) return;
     const started = Date.now();
     const timer = setTimeout(() => onDismiss(toast.id), remaining.current);
-    return () => { clearTimeout(timer); remaining.current = Math.max(0, remaining.current - (Date.now() - started)); };
-  }, [toast.id, toast.kind, toast.duration, leaving, hovered, focused, onDismiss]);
+    return () => { clearTimeout(timer); remaining.current = Math.max(0, remaining.current - (Date.now() - started)); elapsed.set(toast.id, remaining.current); };
+  }, [toast.id, toast.kind, toast.duration, leaving, hovered, focused, onDismiss, elapsed]);
   const mail = toast.mail;
   const text = mail ? mailNotice(mail, preferences, privacy) : toast.text;
+  const lines = text.split("\n").filter(Boolean);
   const countOnly = isMail && /^\d+ new unread emails?\.$/.test(text);
+  const mailTitle = countOnly ? text.slice(0, -1) : privacy || !lines.length ? "1 new unread email" : lines.length === 1 ? lines[0] : lines.slice(0, 2).join(" · ");
+  const mailDetail = !countOnly && lines.length > 2 ? lines.slice(2).join(" ") : "";
+  const live = toast.kind === "error" ? "alert" : "status";
   return <div className={leaving ? "toast-slot leaving" : "toast-slot"} inert={leaving}><div>
-    <div ref={swipe} className={`toast toast-${toast.kind}`} onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
+    <div ref={swipe} className={`toast toast-${toast.kind}${isMail ? " toast-mail" : ""}`} onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
       onFocus={() => setFocused(true)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}>
-      <span className="toast-icon" aria-hidden="true"><Icon size={18} /></span>
-      <div className="toast-body">
-        {countOnly ? <strong role="status" aria-atomic="true" className="toast-title toast-text">{text.slice(0, -1)}</strong> : <>
-          <strong className={toast.kind === "success" ? "visually-hidden" : "toast-title"}>{toast.kind === "error" ? "Needs attention" : toast.kind === "success" ? "Done" : isMail ? "New email" : "Update"}</strong>
-          <div role={toast.kind === "error" ? "alert" : "status"} aria-atomic="true" className="toast-text">{mail ? text : <Redact text={text} />}</div>
-        </>}
-        {toast.undo && onUndo && <div className="toast-actions">
-          <button type="button" className="toast-open" disabled={undoDisabled || !!(toast.undo && undoPending?.(toast.undo))} onClick={() => { onUndo(toast.undo!); onDismiss(toast.id); }}>Undo</button>
-        </div>}
-        {mail && preferences.openMail && onOpen && <div className="toast-actions">
-          <button type="button" className="toast-open" onClick={() => { if (mail.id !== "sample") onOpen(mail.id); onDismiss(toast.id); }}>Open email<ChevronRight size={14} /></button>
-        </div>}
+      <span className="toast-icon" aria-hidden="true"><Icon size={17} /></span>
+      <div className="toast-body" role={live} aria-atomic="true">
+        <strong className={toast.kind === "success" ? "visually-hidden" : "toast-title"}>{isMail ? mailTitle : toast.kind === "error" ? "Needs attention" : toast.kind === "success" ? "Done" : "Update"}</strong>
+        {isMail ? mailDetail && <div className="toast-text">{mailDetail}</div> : <div className="toast-text"><Redact text={text} /></div>}
       </div>
+      {(toast.undo && onUndo) || (mail && preferences.openMail && onOpen) ? <div className="toast-actions">
+        {toast.undo && onUndo && <button type="button" className="toast-open" disabled={undoDisabled || !!(toast.undo && undoPending?.(toast.undo))} onClick={() => { onUndo(toast.undo!); onDismiss(toast.id); }}>Undo</button>}
+        {mail && preferences.openMail && onOpen && <button type="button" className="toast-open" onClick={() => { if (mail.id !== "sample") onOpen(mail.id); onDismiss(toast.id); }}>Open<ChevronRight size={13} /></button>}
+      </div> : null}
       <button type="button" className="toast-dismiss" aria-label="Dismiss notification" title="Dismiss notification" onClick={() => onDismiss(toast.id)}><Close size={14} /></button>
     </div>
   </div></div>;
@@ -143,15 +143,26 @@ export function ToastStack({ outbox, toasts, onDismiss, position = "bottom-right
       onDismiss(id);
     }, exitMs));
   }, [onDismiss]);
-  const queued = toasts.length - 4;
+  // Collapsing a notice into overflow keeps the display time it already used.
+  const [elapsed] = useState(() => new Map<number, number>());
+  useEffect(() => { for (const id of elapsed.keys()) if (!toasts.some((toast) => toast.id === id)) elapsed.delete(id); }, [toasts, elapsed]);
+  const [expanded, setExpanded] = useState(false);
+  // The newest three stay visible so an arrival is never hidden; older errors stay too.
+  const recent = new Set(toasts.slice(-3));
+  const visible = expanded ? toasts : toasts.filter((toast) => recent.has(toast) || toast.kind === "error");
+  const hidden = expanded ? 0 : toasts.length - visible.length;
+  const overflow = expanded ? toasts.length > 3 : hidden > 0;
+  useEffect(() => { if (toasts.length <= 3) setExpanded(false); }, [toasts.length]);
   const stack = <section className={`toast-stack toast-stack-${position}`} aria-label="Notifications">
     {outbox}
-    {toasts.length > 1 && <div className="toast-heading">
-      <span>{toasts.length} notifications</span>
-      {queued > 0 && <span className="toast-pending" role="status">{queued} more {queued === 1 ? "notification" : "notifications"}</span>}
-      <button type="button" onClick={() => toasts.forEach((toast) => close(toast.id))}>Dismiss all</button>
+    {visible.map((toast) => <ToastItem key={toast.id} toast={toast} leaving={leaving.has(toast.id)} elapsed={elapsed} onDismiss={close} preferences={preferences} onOpen={onOpen} onUndo={onUndo} undoDisabled={undoDisabled} undoPending={undoPending} />)}
+    {overflow && <div className="toast-overflow" data-expanded={expanded || undefined}>
+      <div className="toast-overflow-bar">
+        <span role="status">{expanded ? `Showing all ${toasts.length} individual notifications` : `${hidden} more individual ${hidden === 1 ? "notification" : "notifications"}`}</span>
+        <button type="button" onClick={() => setExpanded((current) => !current)}>{expanded ? "Collapse" : "Expand"}</button>
+        <button type="button" className="toast-dismiss-all" onClick={() => toasts.forEach((toast) => close(toast.id))}>Dismiss all</button>
+      </div>
     </div>}
-    {toasts.slice(0, 4).map((toast) => <ToastItem key={toast.id} toast={toast} leaving={leaving.has(toast.id)} onDismiss={close} preferences={preferences} onOpen={onOpen} onUndo={onUndo} undoDisabled={undoDisabled} undoPending={undoPending} />)}
   </section>;
   return container ? <><div ref={anchor} className="notification-host" />{createPortal(stack, container)}</> : stack;
 }
