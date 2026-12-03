@@ -6,8 +6,8 @@ use futures_util::StreamExt;
 
 use crate::error::{MailError, MailResult};
 
-/// Maximum encoded bytes admitted for one remote image. This matches the
-/// Electron service and is separate from Rune's decoded-pixel limits.
+/// Maximum encoded bytes admitted for one remote image. This transport cap is
+/// separate from Rune's decoded-pixel limits.
 pub const REMOTE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,9 +18,8 @@ pub struct RemoteImage {
 
 /// Fetch one HTTPS image after validating the URL and every DNS answer. The
 /// resolved public addresses are pinned into reqwest, redirects are disabled,
-/// and the encoded body is capped while streaming. This intentionally mirrors
-/// the Electron reader's fallback service rather than letting the UI fetch an
-/// arbitrary sender-controlled URL.
+/// and the encoded body is capped while streaming rather than letting the UI
+/// fetch an arbitrary sender-controlled URL.
 pub async fn fetch_remote_image(source: &str) -> MailResult<RemoteImage> {
     let without_fragment = source.split('#').next().unwrap_or(source);
     let canonical = image_source(without_fragment).ok_or_else(|| {

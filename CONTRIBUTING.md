@@ -48,8 +48,7 @@ Record blockers and confirm updates were saved. Report failed updates.
 
 ## Issues and labels
 
-Use the matching [issue template](.github/ISSUE_TEMPLATE/) for web, CLI and
-API submissions. Keep its sections and fill required fields. Mark fields
+Use the matching [issue template](.github/ISSUE_TEMPLATE/) for the submission. Keep its sections and fill required fields. Mark fields
 that do not apply; do not invent evidence. State the problem, expected result,
 scope, observable acceptance criteria and planned verification so a contributor
 or agent can act on the issue. Use Unknown for details that need investigation.
@@ -87,21 +86,20 @@ partially covered scope; describe remaining work in the existing task record.
 
 ## Set up
 
-Node 24.22.1 or a newer 24.x (see `.nvmrc`) and npm. From the repository root:
+Rust 1.99.1 is the only desktop application toolchain and is pinned by
+`rust-toolchain.toml`. The app does not use Node, npm, Electron or a browser
+runtime. From the repository root:
 
 ```sh
-npm ci
-npm run dev      # Electron with React/CSS hot reload; restart after desktop or server changes
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+cargo run -p emc2-app --locked
 ```
 
-`npm run dev:web` is the optional browser target. Follow the required password,
-external encryption-key and isolated-profile setup in
-[Local browser access](docs/browser-access.md#local-browser-access). Export these startup
-variables before launching; `.env` is not the browser security configuration.
-The browser gate authenticates browser requests; desktop requests retain their
-per-launch token. Never commit secrets. Other environment variables
-(Jev/`TYPESAFE_*`, `MAIL_*`) are described in [README.md](README.md) and
-[docs/KB.md](docs/KB.md).
+`rust-toolchain.toml` selects the pinned toolchain for subsequent Cargo
+commands; setting a global rustup default is not required. Use synthetic
+accounts and isolated profiles for development. `MAIL_DATA_KEY` and other
+secrets are described in [docs/KB.md](docs/KB.md); never commit them. Bun is not an application runtime, but remains the runner
+for `scripts/check-commit-emails.mjs` before pushing.
 
 ## Branches and commits
 
@@ -116,151 +114,88 @@ per-launch token. Never commit secrets. Other environment variables
 
 | Change | Run |
 | --- | --- |
-| Application | `npm test` and `npm run build` (build = strict `tsc`; there is no lint script) |
-| MCP | Also `node scripts/check-mcp.mjs` (isolated handshake and access check; not live delivery) |
-| Electron, preload, storage, packaging | Also `npm run check:desktop` with an isolated profile per [docs/KB.md](docs/KB.md); require startup result and exit |
-| Native Windows or macOS | Startup on the affected OS and architecture (macOS needs desktop and Keychain access) |
+| Rust workspace (`crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`) | `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `cargo run -p emc2-app --locked -- --list-scenes` |
+| Native Windows or macOS behavior | Startup on the affected OS and architecture, including the OS credential-store path |
 | Android (`android/`) | Bounded unit tests, lint, APK build and synthetic Device Hub smoke per [docs/android.md](docs/android.md); desktop checks still apply to shared/root application changes |
-| Native Rust client (`crates/`) | `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `cargo run -p emc2-app --locked -- --list-scenes`, each through the bounded wrapper below on shared Linux hosts |
+| Website (`website/`) | The commands in [website/AGENTS.md](website/AGENTS.md); keep it independent from the Rust workspace |
 | Documentation only | Relative links, command names, factual claims, `git diff --check` |
 
-- Tests use `tsx --test` over `server/`, `desktop/`, `src/` and `scripts/` test files.
-  `npm test` runs files serially so mounted UI checks do not compete for CPU;
-  individual test and CI step deadlines still apply.
-  Run one file with `node --import tsx --test <file>`.
+- `cargo test --workspace --locked` covers the Rust unit and integration tests,
+  including storage, provider/mail-action and MCP behavior. Focused Cargo test
+  filters may be used while diagnosing, but they do not replace the workspace
+  result.
+- `--list-scenes` is a headless debug-build smoke check that returns before
+  window or GPU setup. It does not prove interactive rendering or platform
+  credential-store behavior.
 - There is no `scripts/documentation.py`; do not invent doc commands.
 - Report live sign-in, mailbox changes, sending, interactive UI and
-  downloaded-app acceptance separately from automated results.
+  installed-app acceptance separately from automated results.
 - Follow the live-browser-testing restriction in PRODUCT.md.
-
-For phone-access changes, run `server/phone-access.test.ts`,
-`server/phone-passkeys.test.ts`, `server/browser-keyring.test.ts`,
-`src/phone-pairing.test.tsx`, `scripts/phone-auth.test.mjs`,
-`server/browser-access.test.ts` and `src/phone-access.test.tsx` serially through
-the bounded wrapper below, then the strict build. Use injected CLI/probes and
-synthetic DNS names and temporary profiles. OS-key tests inject fake credential
-entries and must not inspect saved host credentials. Do not mutate shared host routes as a unit test. Separate
-live TLS route proof from phone-device and provider OAuth acceptance.
 
 ### Bounded local verification
 
 On shared Linux hosts, the following wrapper is required for tests and builds.
 Set `FLEET_BIN` to the verified Fleet executable supplied by the host owner.
 Do not silently install a runner or run without containment when it is missing.
+Run one job at a time and limit parallel codegen:
 
 ```sh
 test -x "$FLEET_BIN" || exit 125
-"$FLEET_BIN" verification bounded --memory-mib 2048 --timeout 120 -- \
-  env NODE_OPTIONS=--max-old-space-size=1024 \
-  node --import tsx --test src/snooze.test.tsx
-"$FLEET_BIN" verification bounded --memory-mib 3072 --timeout 180 -- \
-  env NODE_OPTIONS=--max-old-space-size=2048 npm run build
-```
-
-Replace the test path with the affected file or add `--test-name-pattern`
-before it. Run files serially. For a required full-suite check, use a bounded
-serial run after checking existing evidence:
-
-```sh
-"$FLEET_BIN" verification bounded --memory-mib 2048 --timeout 900 -- \
-  env NODE_OPTIONS=--max-old-space-size=1024 \
-  node --import tsx --test --test-concurrency=1 --test-timeout=120000 \
-  server/*.test.ts desktop/*.test.ts src/*.test.tsx scripts/*.test.mjs
-```
-
-Rust workspace commands use the same wrapper. Install the pinned toolchain
-once with `rustup toolchain install 1.100.1 --profile minimal --component
-rustfmt --component clippy && rustup default 1.100.1`, then bound each cargo
-invocation; limit parallel codegen on shared hosts:
-
-```sh
-"$FLEET_BIN" verification bounded --memory-mib 6144 --timeout 3600 -- \
-  env CARGO_BUILD_JOBS=2 cargo test --workspace --locked
+"$FLEET_BIN" verification bounded --memory-mib 1024 --timeout 120 -- \
+  cargo fmt --all -- --check
+"$FLEET_BIN" verification bounded --memory-mib 4096 --timeout 1800 -- \
+  env CARGO_BUILD_JOBS=2 cargo check --workspace --all-targets --locked
 "$FLEET_BIN" verification bounded --memory-mib 4096 --timeout 1800 -- \
   env CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets --locked -- -D warnings
+"$FLEET_BIN" verification bounded --memory-mib 6144 --timeout 3600 -- \
+  env CARGO_BUILD_JOBS=2 cargo test --workspace --locked
+"$FLEET_BIN" verification bounded --memory-mib 6144 --timeout 1800 -- \
+  env CARGO_BUILD_JOBS=2 cargo run -p emc2-app --locked -- --list-scenes
 ```
 
-`cargo fmt --all -- --check` and `cargo run -p emc2-app --locked --
---list-scenes` are lighter; the scene listing is a headless debug-build smoke
-that needs no display. Adjust memory and jobs to the host; exit 125 still
-means containment failed.
-
-The wrapper sets the cgroup memory limit, disables swap, applies an external
-deadline and cleans up descendants. Exit 125 means containment or cleanup
-failed. Stop and report it. After a failed test, preserve its first log,
-diagnose the first failure and run only the affected check after one bounded
-fix. Never rerun a runaway mounted test unchanged. A new session or worktree
-does not invalidate matching evidence.
+Adjust memory and jobs to the host without removing containment. Exit 125 means
+containment or cleanup failed; stop and report it. After a failed test,
+preserve its first log, diagnose the first failure and run only the affected
+check after one bounded fix. Never rerun a runaway test unchanged. A new
+session or worktree does not invalidate matching evidence.
 
 Record command, exit status, source/input hashes and log path. Native checks
-also need OS, architecture, artifact digest, deadline and process cleanup.
-Fleet's Linux command is not a macOS or Windows runner; use the platform's
-reviewed bounded lifecycle. Keep npm scripts portable for the CI OS matrix.
-The [journey map](docs/user-journeys.md) identifies focused checks; the
-[installed smoke recipe](docs/installed-smoke.md) defines acceptance beyond them.
+also need OS, architecture, artifact digest when applicable, deadline and
+process cleanup. Fleet's Linux command is not a macOS or Windows runner; use
+the platform's reviewed bounded lifecycle. Keep Cargo and Gradle commands
+portable for the supported host matrix. The [journey map](docs/user-journeys.md)
+identifies focused checks; the [installed smoke recipe](docs/installed-smoke.md)
+defines acceptance beyond them.
 
 ## CI and releases
 
-- [Nightly build](.github/workflows/nightly.yml) runs daily and on manual
-  dispatch. It builds the `nightly` branch only when that branch has moved
-  since the last nightly, then replaces the rolling `nightly` prerelease.
-  Pushing to `nightly` therefore publishes an unreviewed installer within a
-  day. See [ADR 0142](docs/adr/0142-nightly-prerelease-from-nightly-branch.md).
-- [Build installers and release](.github/workflows/release.yml) runs on eligible
-  pushes to `main` and manual dispatch on an existing stable version tag.
-  A main push can publish automatically. Include `[skip release]` in the PR
-  title when merging must not publish; squash merges use that title.
-  Documentation-only paths and commit subjects starting with `Release ` also
-  skip automatic publication. Keep merge and release authorization explicit.
-- Push runs choose the next unused patch version and create its tag only after
-  all four installer jobs pass. Manual dispatch requires an existing stable
-  `v<major>.<minor>.<patch>` tag resolving to the run commit and matching the
-  source version. Tag pushes alone do not start this workflow.
-- Release checks include actionlint, tests, strict builds and installers for
-  Windows x64, macOS arm64, macOS x64 and Linux x64. Windows and macOS run
-  isolated startup checks. Every job uses a GitHub-hosted runner; macOS x64
-  keeps its x64 Node guard. Tests run once on Linux.
-- Publishing waits for every platform job, validates the complete installer
-  and updater manifest set, rejects artifact digest mismatches and generates
-  checksums. Existing tags must match the run commit and cannot be moved or
-  deleted. The workflow creates no source version commit.
-- Pull-request CI runs automatically on ready pull requests and skips
-  documentation-only changes. It is free while the repository is public and
-  capped if it becomes private ([ADR 0105](docs/adr/0105-automatic-public-pr-ci.md)).
-  Skipped or absent checks are not passing application verification. Review dependency advisories, licenses
-  and updates manually.
-- [Rust CI](.github/workflows/rust.yml) runs on ready pull requests that touch
-  `crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or the
-  workflow itself, and on manual dispatch. It installs the pinned Rust
-  1.100.1 toolchain, caches Cargo registry, git and target output, and runs
+- [CI](.github/workflows/ci.yml) is the consolidated Rust workflow. It installs
+  Rust 1.99.1 from `rust-toolchain.toml` on GitHub-hosted Ubuntu and runs
   `cargo fmt --all -- --check`, `cargo check --workspace --all-targets
   --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked`, a headless `emc2 --list-scenes` smoke and
-  `cargo audit`, all on `ubuntu-latest`. Like ci.yml it uses GitHub-hosted
-  standard runners at no cost while the repository is public; it has no
-  release or packaging authority and does not dispatch or authorize releases.
+  `cargo test --workspace --locked`, the headless `emc2 --list-scenes` smoke
+  and `cargo audit`. It has no packaging, release or publishing
+  authority.
+- The legacy Electron `nightly.yml` and `release.yml` workflows were removed
+  with the Electron/Node application stack. There is no automated installer or
+  updater publication in the Rust-only tree; adding native packaging, signing,
+  release automation or an updater is separate scope and needs explicit review.
 - Repository protections and Actions enablement are separate settings. Deleting
-  workflows does not remove required checks, merge-queue rules or approvals.
-  A maintainer must reconcile any requirements for removed CI before merging;
-  do not fabricate passing statuses or bypass protections. Direct pushes,
-  force pushes and deleting `main` remain prohibited.
+  or replacing workflows does not remove required checks, merge-queue rules or
+  approvals. A maintainer must reconcile any requirements for removed CI before
+  merging; do not fabricate passing statuses or bypass protections. Direct
+  pushes, force pushes and deleting `main` remain prohibited.
 - Local verification in the table above and independent review remain required
   unless the task owner explicitly prohibits execution. Report such checks as
   unrun. Do not dispatch Actions as a substitute without authorization.
-- Workflow changes normally use actionlint 1.7.12 and the release/workflow source
-  tests locally. PR creation does not authorize hosted execution or publishing.
-- Use Node 24.22.1 (`.nvmrc`; `nvm use` picks it up) for local builds and tests.
+- Workflow changes normally use actionlint 1.7.12 locally. PR creation does not
+  authorize hosted execution or publishing.
 - Commits must use your GitHub noreply email. Enable GitHub's **Keep my email
   addresses private** and **Block command line pushes that expose my email**,
   then set `git config user.email <id>+<login>@users.noreply.github.com`.
-  Before pushing, run `node scripts/check-commit-emails.mjs origin/main..HEAD`.
+  Before pushing, run `bun scripts/check-commit-emails.mjs origin/main..HEAD`.
   Commit privacy is no longer checked automatically by a PR workflow.
-- Local packaging: `npm run package` (Windows NSIS), `npm run package:mac`
-  (DMG and ZIP), `npm run package:mac:dir` (app bundle, source-install route).
-  Mac builds need Xcode Command Line Tools. Output goes to `release/`.
-- `npm run release` builds and publishes the Windows installer locally. It and
-  manual workflow dispatch require explicit release authorization.
-- Never commit generated output or local app data.
+- Never commit generated output, local app data, keystores or credentials.
 
 ## Changelog and release notes
 
@@ -272,20 +207,18 @@ The [journey map](docs/user-journeys.md) identifies focused checks; the
 - Before a release, compare with the previous published tag. Move only new
   changes into a dated version section, newest first, and leave `Unreleased`
   available for the next change. Do not carry already-released changes forward.
-- The release workflow publishes that version section as the release body
-  ([ADR 0106](docs/adr/0106-changelog-release-notes.md)). A manual tag release
-  fails before publishing without it; push releases fall back to Unreleased.
-  The release owner reads the body back after publication and fixes it with
-  `gh release edit <tag> --notes-file <file>` if needed. Verify the saved text
-  and links before reporting the release complete.
+- When a maintainer publishes a release, use that version section as the
+  release body. The release owner reads the saved body back after publication,
+  fixes it with `gh release edit <tag> --notes-file <file>` if needed, and
+  verifies the text and links before reporting the release complete.
 - Keep test receipts and internal implementation notes in the PR or relevant
   repository docs. They do not replace user-facing release notes.
 
 ## Pull requests
 
-- Use [the PR template](.github/PULL_REQUEST_TEMPLATE.md) for web, CLI and API
-  submissions. Keep its headings, collapsed blocks and checklist, fill the
-  fields, and mark missing proof or fields that do not apply. Delete Stack
+- Use [the PR template](.github/PULL_REQUEST_TEMPLATE.md). Keep its headings,
+  collapsed blocks and checklist, fill the fields, and mark missing proof or
+  fields that do not apply. Delete Stack
   for a single PR. Check only verified items.
 - Explain the problem, resulting behavior and checks; include repro steps for
   bugs and before/after evidence. Add a diagram or sketch when helpful.
@@ -319,7 +252,7 @@ The [journey map](docs/user-journeys.md) identifies focused checks; the
   source, dependency and configuration inputs, command, result and log location.
   Reuse a passing check only when its relevant inputs match; a new session alone
   does not invalidate it. A changed base, head or diff requires current review.
-  Verify the combined stack with the full synthetic suite and strict build;
+  Verify the combined stack with the complete Rust workspace checks;
   isolated layer checks alone do not prove the integration.
 - Before merge, a reviewer other than the author reviews the current base,
   head and full diff. Required approvals must be current and blocking feedback

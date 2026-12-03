@@ -44,9 +44,8 @@ personal Gmail and Workspace accounts.
 
 1. Create a project in [Google Cloud](https://console.cloud.google.com/apis/credentials) and enable the Gmail API.
 2. Configure the consent screen and add your Google accounts as test users.
-3. Create an OAuth client of type Web application.
-4. Register `http://127.0.0.1:32145/api/oauth/google/callback` as its authorized redirect URI.
-5. In Emc², save the client ID and secret under Settings, Google and connections. A ticked `Saved` line under each field shows what is on disk, so an existing client ID never needs re-entering. Use Continue with Google for each account.
+3. Create an OAuth client of type **Desktop app** (Emc² binds an ephemeral loopback listener on `127.0.0.1` at `/oauth/google/callback` during sign-in).
+4. In Emc², enter the client ID and secret in the Gmail connection dialog (or configure `EMC2_GOOGLE_CLIENT_ID` / `EMC2_GOOGLE_CLIENT_SECRET` in the environment). Saved values stay in encrypted connection settings so an existing client ID does not need re-entering. Use **Continue with Google** for each account.
 
 Sign-in opens in your default browser. After consent, the desktop app refreshes
 and syncs the account. Access includes reading mail, marking it read, archiving

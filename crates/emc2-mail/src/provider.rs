@@ -126,8 +126,8 @@ pub fn valid_account_email(email: &str) -> bool {
 }
 
 /// Input needed for one interactive Gmail connection. `existing_refresh_token`
-/// is only a re-consent fallback, matching the Electron flow; a first-time
-/// connection must receive a fresh offline token from Google.
+/// is only a re-consent fallback; a first-time connection must receive a fresh
+/// offline token from Google.
 pub struct GmailOAuthRequest {
     pub config: GoogleOAuthConfig,
     pub login_hint: Option<String>,
@@ -1038,10 +1038,9 @@ fn smtp_response_is_rejection(status: Option<u16>) -> bool {
 }
 
 fn smtp_error(error: lettre::transport::smtp::Error) -> MailError {
-    // lettre does not expose nodemailer's EAUTH/EENVELOPE labels. Its explicit
-    // negative SMTP replies are the protocol rejections those labels wrap, so
-    // every 4xx/5xx response is definite; client, network, TLS and timeout
-    // failures remain uncertain transport outcomes.
+    // Explicit negative SMTP replies are definite protocol rejections, so every
+    // 4xx/5xx response is definite; client, network, TLS and timeout failures
+    // remain uncertain transport outcomes.
     if smtp_response_is_rejection(error.status().map(u16::from)) {
         MailError::rejected(error)
     } else {
@@ -1069,10 +1068,10 @@ fn smtp_transport(account: &StoredAccount) -> MailResult<AsyncSmtpTransport<Toki
     Ok(builder
         .port(port)
         .credentials(Credentials::new(username, password))
-        // Match nodemailer's partial-recipient acceptance. lettre can tolerate
-        // rejected RCPTs, but its final DATA Response carries no accepted or
-        // rejected recipient breakdown, so Emc² cannot surface the TypeScript
-        // path's partial-rejection warning without inventing data.
+        // Allow delivery to continue when only some recipients are accepted.
+        // lettre can tolerate rejected RCPTs, but its final DATA response carries
+        // no accepted or rejected recipient breakdown, so Emc² cannot surface a
+        // partial-rejection warning without inventing data.
         .allow_partial_recipients(true)
         .timeout(Some(Duration::from_secs(20)))
         .build())

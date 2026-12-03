@@ -9,12 +9,12 @@
 One inbox for every account, on Windows, macOS and Linux.
 
 Emc² brings Gmail, iCloud, Fastmail, Yahoo and other IMAP accounts into one
-desktop email client. Read, search and reply across accounts without switching
-between mail apps. The installed app includes its runtime, so you do not need
-a browser, terminal or separate Node installation.
+native desktop email client. Read, search and reply across accounts without
+switching between mail apps. The desktop app is written in Rust with the
+Rune/wgpu interface toolkit; it does not use Electron, Node or a browser
+runtime.
 
-[Download Emc²](https://github.com/collection-of-things/emc2/releases/latest)
-· [Visit the website](https://emc2.collection-of-devs.workers.dev/)
+[Visit the website](https://emc2.collection-of-devs.workers.dev/)
 · [Read the changelog](CHANGELOG.md)
 · [Contribute](CONTRIBUTING.md)
 
@@ -25,17 +25,25 @@ a browser, terminal or separate Node installation.
 - Archive, pin, snooze and select messages with the keyboard or mouse.
 - Write replies with templates and signatures, use Undo send, or schedule a send.
 - Import contacts, review unsubscribe destinations and keep local calendar events.
-- Add AI sorting or connect an AI client through scoped MCP permissions when you choose.
-- Bring an OpenAI, Anthropic, OpenRouter, DeepSeek, Groq, Mistral or xAI API key to [prepare replies for review](docs/ai-and-agents.md#configure-a-reply-provider).
+- Add AI sorting or connect an AI client through scoped MCP permissions and [reviewed proposals](docs/ai-and-agents.md#proposal-and-review-contract) when you choose.
 
 ## Get started
 
-1. [Download the latest release](https://github.com/collection-of-things/emc2/releases/latest)
-   for your system and [install it](docs/install.md#install).
-2. Open Emc² and [connect an account](docs/accounts.md#connect-an-account). The connection
-   dialog guides you through Google sign-in or an app password.
-3. Read and sort your mail. Local sorting works without an AI key; use Teach
-   to make rules for a sender or group of messages.
+The current desktop implementation is the Rust workspace in `crates/`. Rust
+1.99.1 is pinned by `rust-toolchain.toml`.
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+cargo run -p emc2-app --locked
+```
+
+Open Emc² and [connect an account](docs/accounts.md#connect-an-account). The
+connection flow guides you through Google sign-in or an app password. Read and
+sort your mail with local sorting, or use Teach to make rules for a sender or
+group of messages.
+
+Use synthetic accounts and isolated profiles for development. Do not test with
+another person's saved mailbox or credentials.
 
 ## Your mail and optional AI
 
@@ -47,27 +55,18 @@ AI sorting is optional. When you enable it, the app sends the sender, subject
 and a short message preview to your configured AI provider. MCP access is off
 by default and requires explicit account and tool permissions. An approved
 `reply_to_email` request saves a local draft; only your own Send action in the
-composer delivers it. See [local storage](docs/storage-and-backups.md#local-storage),
-[AI sorting](docs/ai-and-agents.md#jev-sorting) and
-[MCP](docs/ai-and-agents.md#mcp) for the details.
+composer delivers it. See [local storage](docs/storage-and-backups.md#native-profile-storage),
+[AI sorting](docs/ai-and-agents.md#local-and-jev-compatible-sorting) and
+[MCP](docs/ai-and-agents.md#mcp-boundary) for the details.
 
-## Install
+## Native packaging status
 
-Download the [latest release](https://github.com/collection-of-things/emc2/releases/latest)
-for your system. The installed app includes its runtime.
+The legacy Electron implementation, its Node service and its installer/update
+workflows have been removed. This tree currently documents source builds of the
+Rust-native client. Native installers, signing and update distribution are
+separate release scope and are not recreated by the build commands above.
 
-| System | Download | Open it |
-| --- | --- | --- |
-| Windows x64 | `.exe` setup installer | Run setup, then open Emc² from Start. |
-| macOS, Apple silicon | `mac-arm64.dmg` | Drag Emc² into Applications, then open it there. |
-| macOS, Intel | `mac-x64.dmg` | Drag Emc² into Applications, then open it there. |
-| Linux x64 | `.AppImage` | Allow it to run as a program, then open it. |
-
-Windows may show an unknown-publisher warning. macOS releases are ad-hoc
-signed and not notarized, so macOS may block the first launch. See the
-[installation guide](docs/install.md) for source builds, updates and platform details.
-
-<!-- Keep existing README section links working after the guide split. -->
+<!-- Keep existing README section anchors working after guide reorganizations. -->
 <a id="contents"></a>
 <a id="windows"></a>
 <a id="macos"></a>
@@ -102,16 +101,15 @@ Pick the guide for what you want to do.
 | --- | --- |
 | [Accounts](docs/accounts.md) | Google sign-in, app passwords, custom IMAP and sync recovery. |
 | [Using your inbox](docs/mail-guide.md) | Search, saved views, compose, contacts, unsubscribe review and shortcuts. |
-| [Browser and phone access](docs/browser-access.md) | Local hosting, profile protection, Tailscale and passkey pairing. |
 | [AI sorting and agents](docs/ai-and-agents.md) | Optional Jev sorting, MCP permissions and draft review. |
 | [Storage and backups](docs/storage-and-backups.md) | Encryption, local data, backup contents and restore limits. |
-| [Command line](docs/cli.md) | Connect the CLI to the running app with scoped permissions. |
+| [Development](docs/development.md) | Source commands, workspace layout and verification. |
 
 ## Build and contribute
 
 Start with [Contributing](CONTRIBUTING.md) for setup and required checks.
-The [development guide](docs/development.md) covers source commands,
-packaging and verification. See [releases](CONTRIBUTING.md#ci-and-releases)
+The Rust workspace uses `cargo run -p emc2-app --locked` for the desktop app;
+no Node or Electron installation is needed. See [releases](CONTRIBUTING.md#ci-and-releases)
 for publishing rules and [the changelog](CHANGELOG.md) for changes.
 
 Report problems through [Issues](https://github.com/collection-of-things/emc2/issues).

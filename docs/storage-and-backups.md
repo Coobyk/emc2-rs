@@ -2,104 +2,113 @@
 
 [Back to the README](../README.md#guides)
 
-Understand where Emc² stores data, how it protects credentials and what an
-encrypted workspace backup can restore.
+Understand where the native Rust client stores data, how it protects keys, and
+what the encrypted backup implementation currently supports.
 
-## Local storage
+## Native profile storage
 
-Mail, account credentials, rules and sync metadata are AES-256-GCM encrypted in
-the app-data folder's `mail` directory. The app-data folder is `%APPDATA%/Emc²` on
-Windows, `~/Library/Application Support/Emc²` on macOS and
-`$XDG_CONFIG_HOME/Emc²` (normally `~/.config/Emc²`) on Linux. Renamed from
-Aggregate Mail in `0.1.4`.
+`emc2-store` uses `rusqlite` with a bundled SQLite build. A selected profile is
+a directory containing `mail.sqlite` plus its key artifacts. Records in the
+database are JSON values encrypted with AES-256-GCM; the implementation retains
+the Node/Electron wire layout (`iv || tag || ciphertext`, base64 encoded) for
+compatibility. SQLite uses WAL mode and synchronous `FULL` writes. Attachment
+bytes are encrypted in bounded chunks.
 
-The first launch under the new name moves the `mail` directory, `settings.env` and
-`Local State` from the old app-data folder into the new one, leaves the old folder
-behind, and records `.renamed-to-emc2` so it never runs twice. Electron
-safeStorage protects the database key using Windows DPAPI, the macOS Keychain or
-an available Linux system keyring. The renderer is sandboxed and has no Node
-access.
+The application does not open a saved mailbox by default. `emc2` starts with a
+synthetic in-memory demo unless you pass `--profile` or set `MAIL_DATA_DIR`.
+`--profile default` selects the platform's native local data directory for
+Emc². A custom profile path is the safer choice for tests.
 
-On Linux, when system encryption is unavailable, a fresh profile may store its
-database key in `mail/key.local` with mode `0600` and display a persistent
-weaker-protection warning. The database stays encrypted, but anyone who can read
-that key can decrypt it. An existing local-key profile keeps using that fallback;
-an existing `key.protected` is never replaced or bypassed. See
-[the Linux fallback decision](adr/0027-linux-local-key-fallback.md).
+## Data-key protection
 
-Mail/configuration endpoints require a random desktop-session token, in addition
-to origin and CSRF checks.
+Desktop startup resolves the data key in this order:
 
-### Managed connection settings
+1. `MAIL_DATA_KEY`, when present, as a canonical base64 encoding of exactly 32
+   bytes. This is a controlled test override and remains a secret.
+2. `key.protected`, wrapped by the OS credential store through the Rust
+   `keyring` backend. Version 2 keyring payloads name a fresh random wrapping
+   credential and never write the mail data key directly.
+3. For a fresh profile with an available OS credential store, a new protected
+   key is created after readback verification.
 
-Managed Google OAuth and Typesafe connection settings are encrypted in the
-mail database with the existing installation key. Startup migrates managed entries
-from `settings.env` after committed encrypted readback and preserves unrelated
-settings. Launch-environment values retain precedence.
+Existing protected profiles fail closed when the OS credential store or key is
+unavailable. Startup never rewrites, replaces or bypasses `key.protected`.
+`key.current.json` records the active protected-key digest so orphaned or
+inconsistent state is detected.
 
-Earlier filesystem or backup copies are not securely erased by migration. Protect
-your operating-system account and app-data folder. Never commit them or attach
-them to issues.
+On Linux only, when OS-backed encryption is unavailable and the profile is
+fresh or already uses the fallback, the data key may be stored in `key.local`
+with mode `0600`. The database remains encrypted, but protection is only file
+permissions. The native shell shows a persistent warning in this state. An
+existing `key.protected` is never replaced or bypassed. See
+[ADR 0027](adr/0027-linux-local-key-fallback.md).
 
-Ignore rules and packaging exclusions cover local environment files, private keys
-and mail databases. `.env.example` contains placeholders only. Review source
-changes, commit metadata, logs, screenshots and packaged contents before sharing;
-exclusions cannot detect every secret embedded in source.
+Do not commit, print or attach key files, `MAIL_DATA_KEY`, OS credential
+entries, `settings.env`, database files or unencrypted profile copies.
 
-### Legacy data and development profiles
+## Legacy profile movement and Electron import planning
 
-The first development launch copies the earlier `.data` database using SQLite's
-backup API and preserves the original files. Packaged and development desktop
-builds share the app-data folder. `.data` and `.env` remain available to the
-earlier browser development target.
+`crates/emc2-store/src/migration.rs` preserves the one-time pre-rename move of
+`mail`, `settings.env` and `Local State` from Aggregate Mail to Emc². It uses
+the `.renamed-to-emc2` marker, never overwrites existing target entries and
+leaves unrelated legacy entries behind.
 
-### Service lifetime
+`crates/emc2-store/src/electron_import.rs` and
+`crates/emc2-store/src/electron_safe_storage.rs` implement read-only inspection
+and import planning for copied Electron profiles. They understand the documented
+Windows v10 AES-GCM/DPAPI shape, macOS v10 CBC key derivation and Linux v11 CBC
+secret-store formats, plus the weak Linux local-key artifact. The planner:
 
-This is a single-user desktop client. Its mail service runs while its window is
-open or hidden and stops when you quit. Updates require an explicit action through
-the update icon; browser hosting uses the separate profile described in the
-[browser guide](browser-access.md#local-browser-access).
+- validates file shape, ciphertext layout and key-artifact relationships;
+- reports which original OS-bound master secret or backend input is required;
+- detects conflicting, malformed, symlinked or unsupported artifacts;
+- never opens a maintainer's real credential store in tests;
+- never rewrites, repairs or weakens source Electron artifacts.
+
+A copied profile is not enough when its key is bound to the original user,
+Keychain, DPAPI context, libsecret or KWallet backend. Without that external
+secret, import is blocked by design. Planning support is not proof of completed
+migration for every legacy profile.
+
+## Settings and credentials
+
+Current account, provider, MCP, rule, contact and workspace records live in the
+encrypted store. `settings.env` is legacy data carried for migration; the Rust
+desktop does not use it as its normal unencrypted settings file. Environment
+variables still affect only explicitly documented startup or provider behavior,
+and secret values must not be written to the repository or logs.
 
 ## Encrypted workspace backups
 
-In the desktop app, open **Settings → About and storage → Encrypted workspace
-backup**. Enter and confirm a passphrase of at least 12 characters, then choose
-**Export encrypted backup** and a destination. Keep the passphrase separately; it
-cannot be recovered.
+`crates/emc2-store/src/backup.rs` implements a passphrase-based backup format.
+A passphrase must be 12 to 1024 characters. The file uses scrypt and AES-256-GCM,
+a format checksum and a 128 MiB encoded-size limit. It is independent of the
+computer's protected database key.
 
-The file works independently of the original computer's protected storage key.
-Files are limited to 128 MiB.
+Backups can contain local commitments, projects, decisions, Teach rules,
+drafts, templates, signatures, proposal history and workspace mail state. They
+exclude account credentials, OAuth tokens, agent/provider keys, MCP secrets and
+cached provider mail bodies. Draft attachments are exported as encrypted backup
+content and restored as fresh account-bound uploads.
 
-### What a backup contains
+Restore is preview-first: counts and missing accounts are reported, exactly one
+matching connected account is required for required mail state, existing record
+IDs and active local state win, and merge does not send mail or mutate the
+provider mailbox.
 
-Backups contain local commitments, projects, decisions, Teach rules, pins,
-snoozes, drafts, templates, signatures and agent history. They exclude account
-credentials, OAuth tokens, agent/MCP secrets and cached provider mail bodies.
-Drafts and history can contain private text.
+Important current limitation: the store and backend expose passphrase-based
+backup operations, and synthetic tests cover their format. The Settings UI
+currently states that export is intentionally not callable because secure
+passphrase collection is not wired; the direct backend command refuses to write
+a backup rather than using the database key. Do not describe the UI backup flow
+as available until that gap is closed and verified.
 
-This does not back up your mailbox or calendar and does not replace your
-provider's own recovery options.
+## Backup and handling practice
 
-### Preview and restore
-
-To restore, connect the same accounts first. Enter the backup passphrase, choose
-**Open backup and preview**, inspect the counts, then choose **Merge into current
-profile**. Exactly one connected account must match each required email address
-and provider.
-
-Existing record IDs, templates, signatures and active pin/snooze flags win;
-nothing is deleted. Pending/interrupted agent actions return as inactive, unknown
-history. Import does not send mail or change your provider mailbox.
-
-Reload afterward to refresh all views. Missing source mail can stay unavailable
-after resync, especially if provider message IDs changed.
-
-### Attachment limits
-
-Draft attachments are carried as encrypted backup content and restored as new
-account-bound encrypted uploads. Device upload IDs, received attachment caches and
-queued/scheduled outbox actions are excluded. Missing or corrupt referenced bytes
-stop export.
-
-The encrypted file limit is 128 MiB, including both encoding layers; an oversized
-workspace must be reduced before export.
+- Copy a profile only while the app is fully quit, and preserve key artifacts
+  with the database. Copying `mail.sqlite` alone is not a usable protected
+  backup.
+- Never weaken encryption to make a copy open.
+- Keep test profiles temporary, private and synthetic.
+- A backup is not a provider mailbox backup and does not replace provider-side
+  recovery.

@@ -214,8 +214,7 @@ impl MailService {
         Ok(mail)
     }
 
-    /// Agent-aware unhandle. The permission grant is shared with
-    /// mark_handled, exactly like the TypeScript MCP tool pair.
+    /// Agent-aware unhandle. The permission grant is shared with mark_handled.
     pub fn clear_handled_by(&self, id: &str, agent_id: &str) -> MailResult<Mail> {
         let mut mail = self
             .store

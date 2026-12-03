@@ -8,7 +8,7 @@ Windows, macOS and Linux desktop, plus an experimental standalone Android IMAP/S
 
 ## Stack
 
-Electron with React and TypeScript. Bundled mail service and local SQLite persistence. The user explicitly corrected the initial browser implementation and requested a desktop app matching the video frames.
+Native Rust with the Rune/wgpu desktop interface in `crates/emc2-app`. Shared mail behavior lives in `crates/emc2-core`, provider and MCP operations in `crates/emc2-mail`, and local encrypted SQLite persistence in `crates/emc2-store` (`rusqlite`) with OS-keyring key protection. The user explicitly corrected the initial browser implementation and requested a desktop app matching the video frames.
 
 ## Product Purpose
 
@@ -16,25 +16,23 @@ Build the email aggregation client demonstrated in Ryan Vogel's supplied video. 
 
 ## Capabilities and Constraints
 
-One inbox across accounts, split into Primary, Social, Promotions, Newsletters, Transactions and Updates tabs. A small importance marker flags high-relevance mail. Keyboard navigation and account filtering. Teachable sorting. Optional Inbox autopilot uses local or Jev classification to move only new lowest-relevance mail in user-selected non-Primary categories into reversible Handled; it is off by default, skips the first import and never changes provider read or archive state. Gmail OAuth and IMAP providers. Installable Windows application with its own runtime and local app-data storage. Optional local MCP access lets AI clients read cached mail and reply through the running app. MCP is off by default, uses an encrypted persistent bearer token, and requires a separate opt-in for sending replies. Settings includes Interaction controls for keyboard shortcuts and single-click or double-click opening, plus Accounts, Sorting, Connection, MCP and About. Double-click remains the default. The reader preserves supported sender formatting through a bounded safe subset; remote images load by default and a toolbar button beside Privacy hides them. While personal text is hidden, images start hidden and the same button shows them for that session; image URLs containing detected private information stay blocked.
+One inbox across accounts, split into Primary, Social, Promotions, Newsletters, Transactions and Updates tabs. A small importance marker flags high-relevance mail. Keyboard navigation and account filtering. Teachable sorting. Optional Inbox autopilot uses local or Jev classification to move only new lowest-relevance mail in user-selected non-Primary categories into reversible Handled; it is off by default, skips the first import and never changes provider read or archive state. Gmail OAuth and IMAP providers. Native desktop builds carry their application runtime and use local app-data storage. Optional local MCP access lets AI clients read cached mail and reply through the running app. MCP is off by default, uses an encrypted persistent bearer token, and requires a separate opt-in for sending replies. Settings includes Interaction controls for keyboard shortcuts and single-click or double-click opening, plus Accounts, Sorting, Connection, MCP and About. Double-click remains the default. The reader preserves supported sender formatting through a bounded safe subset; remote images load by default and a toolbar button beside Privacy hides them. While personal text is hidden, images start hidden and the same button shows them for that session; image URLs containing detected private information stay blocked.
 
-macOS updates can download the published architecture-matching DMG and verify
-its size and SHA256 against the same release. The app drains pending mail and
-drafts, replaces the app in its writable installed location, retains the previous
-app and requests a restart through macOS. Manual dragging is not required by this
-update route. Failed or uncertain launches retain recovery copies. This route
-needs no developer tools or Apple Developer account; the built-in downloader must support bounded transfers. Local source
-installation remains available for maintainers. The app uses explicit ad-hoc
-signing, without a developer certificate or notarization. Downloaded-app trust
-acceptance remains a macOS decision; the updater does not bypass it. Native menus,
-Command editing shortcuts and Keychain-backed database-key protection remain.
-See [the installer-update decision](docs/adr/0080-macos-automatic-replacement.md)
-and [the source-installation decision](docs/adr/0011-macos-source-installation.md).
+Native packaging and updates must preserve local data, OS credential-store
+key protection, operating-system trust decisions and recovery behavior. Any
+future updater must verify the artifact version, architecture, size and digest,
+drain pending mail and drafts before installation, and never retry or replace
+an uncertain installation automatically. The removed Electron packaging,
+signing and updater implementation is historical context only. Native
+packaging, signing, notarization, release automation and updater behavior need
+separate scope and a current ADR before implementation. See
+[the Rust-only client decision](docs/adr/0151-rust-only-native-client.md).
 
 This is a maintainer-led open-source project. Public contributions must exclude
 personal information, local machine details, credentials and private runtime
-data. See [the desktop packaging decision](docs/adr/0001-unsigned-macos-packaging.md)
-and [the macOS signature correction](docs/adr/0010-ad-hoc-macos-signatures.md).
+data. Historical Electron packaging and signing ADRs remain evidence of prior
+constraints; they do not authorize reintroducing that stack after
+[ADR 0151](docs/adr/0151-rust-only-native-client.md).
 
 ## Evidence on Hand
 
@@ -82,7 +80,7 @@ Supported actions send an HTTPS request, prepare an unsent mailto draft or check
 a manual browser link. Sender-supplied destinations are not authenticated;
 unsafe destinations are blocked and uncertain outcomes never retry automatically.
 See the [user guide](docs/mail-guide.md#review-unsubscribe-requests) and
-[implementation limits](docs/KB.md#reviewed-unsubscribe).
+[implementation limits](docs/KB.md#mail-behavior-retained-in-rust).
 
 ## Undo send
 

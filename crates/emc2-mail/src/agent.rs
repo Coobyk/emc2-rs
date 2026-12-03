@@ -28,9 +28,8 @@ fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
-// zod 4.7 string min/max/length checks count Unicode code points. Keep UTF-16
-// accounting only for repository refinements that explicitly use JavaScript
-// string `.length`, such as the joined draft-recipient bound.
+// String limits count Unicode code points, except the joined draft-recipient
+// bound, which counts UTF-16 units.
 fn codepoint_len(value: &str) -> usize {
     value.chars().count()
 }
@@ -103,12 +102,13 @@ fn imap_remote_part_shape(value: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-// TypeScript fingerprints retain object insertion order. IMAP metadata creates
-// sizeIsEstimate before remotePart, and the download update appends uploadId.
-// Typed fields cannot distinguish that history from a producer that first
-// introduced sizeIsEstimate during the same update, so only numeric MIME part
-// syntax uses the IMAP ordering here; other shapes keep their existing order.
-// A non-IMAP opaque remotePart consisting only of that syntax remains
+// Attachment fingerprints depend on serialized key order, so this manual
+// serializer reproduces the order produced when metadata is accumulated. IMAP
+// metadata creates sizeIsEstimate before remotePart, and the download update
+// appends uploadId. Typed fields cannot distinguish that history from a producer
+// that first introduced sizeIsEstimate during the same update, so only numeric
+// MIME part syntax uses the IMAP ordering here; other shapes keep their existing
+// order. A non-IMAP opaque remotePart consisting only of that syntax remains
 // indistinguishable without persisting producer key-order metadata.
 fn mail_attachment_json(file: &MailAttachment) -> String {
     let mut out = String::from("{");

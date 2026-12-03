@@ -227,23 +227,22 @@ fn create_draft_uses_zod_codepoint_bounds_and_utf16_joined_recipient_refine() {
         send_unknown: Some(false),
     };
 
-    // Two BMP recipients reach exactly 10,000 JavaScript UTF-16 units when
-    // joined. Their UTF-8 byte length is much larger and must not matter.
+    // Two BMP recipients reach exactly 10,000 UTF-16 units when joined. Their
+    // UTF-8 byte length is much larger and must not matter.
     store
         .create_draft("a", content(vec!["é".repeat(5000), "é".repeat(4999)]))
         .unwrap();
 
-    // z.string().max(320) uses Unicode code points in zod 4.7. Two hundred
-    // astral characters are therefore valid CC text even though they occupy
-    // 400 UTF-16 units.
+    // The CC recipient limit counts Unicode code points. Two hundred astral
+    // characters are therefore valid CC text even though they occupy 400 UTF-16
+    // units.
     let mut codepoint_content = content(vec!["person@example.com".into()]);
     codepoint_content.cc = Some(vec!["😀".repeat(200)]);
     store.create_draft("a", codepoint_content).unwrap();
 
-    // An individual z.string().max(10000) recipient uses Unicode code points
-    // in zod 4.7, so 10,000 astral characters remain valid despite being
-    // 20,000 UTF-16 units. The explicit joined refine still rejects the same
-    // input because it uses JavaScript string length.
+    // An individual recipient limit counts Unicode code points, so 10,000
+    // astral characters remain valid despite being 20,000 UTF-16 units. The
+    // joined recipient limit counts UTF-16 units and rejects the same input.
     let astral = "😀".repeat(10_000);
     assert_eq!(astral.chars().count(), 10_000);
     assert_eq!(astral.encode_utf16().count(), 20_000);

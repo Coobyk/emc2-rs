@@ -189,8 +189,7 @@ fn priority(rule: &Rule) -> u8 {
 }
 
 /// Return the highest-trust matching rule. A user's Teach rule always outranks
-/// an assistant's rule; ties use newest creation and then lexical id, exactly
-/// like the TypeScript implementation.
+/// an assistant's rule; ties use newest creation and then lexical id.
 pub fn matching_rule<'a, M: RuleMail + ?Sized>(mail: &M, rules: &'a [Rule]) -> Option<&'a Rule> {
     let mut matches: Vec<&Rule> = rules
         .iter()

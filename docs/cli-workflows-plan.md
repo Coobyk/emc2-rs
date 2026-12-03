@@ -30,7 +30,7 @@ The draft schema is in server/drafts.ts. No new dependency or service is needed.
 ### Steps
 - [x] Add projects/commitments and confirmed file-based create-project/track-commitment. Validate strict input before connecting. Files: scripts/emc2.mjs, scripts/emc2-input.mjs, scripts/emc2.test.mjs · verify: `node --test scripts/emc2.test.mjs`
 - [x] Add confirmed propose-draft using plain-text content only. Test missing tools, denied grants, pending output and lost responses without retries. Files: scripts/emc2.mjs, scripts/emc2-input.mjs, scripts/emc2.test.mjs · verify: `node --test scripts/emc2.test.mjs`
-- [x] Update docs/cli.md, docs/KB.md and CHANGELOG.md · verify: `git diff --check && npm run build`
+- [x] Update the CLI documentation, docs/KB.md and CHANGELOG.md · verify: `git diff --check && npm run build`
 
 ### Assumptions and proof limits
 Tool discovery proves availability, never grant authorization. Synthetic fixtures

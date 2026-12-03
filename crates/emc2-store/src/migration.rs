@@ -1,23 +1,19 @@
 //! One-time migration of pre-rename user data.
 //!
-//! This ports `desktop/migrate.ts` with conservative filesystem behavior.
-//! Target existence checks deliberately strengthen Node's `existsSync`
-//! semantics by using symlink metadata, so even a dangling symlink counts as
-//! an existing entry.
-//! Copy destinations are created without overwriting existing entries,
-//! symlinks are recreated rather than followed, with relative targets resolved
-//! lexically as `cpSync` does. Unsupported non-regular entries fail the copy,
-//! and a partial copy is removed before an error is returned. Permission bits
-//! are reapplied after copying. Ownership, ACLs and extended attributes are
-//! not copied because the standard library exposes no portable API for them;
-//! timestamps are not copied, matching `cpSync`'s default behavior. Rust's
-//! standard library has no cross-platform no-overwrite rename operation, so
-//! the initial rename still has the same small replacement race as the
-//! TypeScript implementation if another process creates the destination first.
-//! All copy fallback writes fail instead of overwriting, and the marker is
-//! created without replacing a concurrently created marker. On Windows, copying
-//! a dangling symlink fails closed because the standard symlink API requires
-//! knowing whether the target is a file or directory.
+//! Target existence checks use symlink metadata, so even a dangling symlink
+//! counts as an existing entry. Copy destinations are created without
+//! overwriting existing entries, symlinks are recreated rather than followed,
+//! and relative symlink targets are resolved lexically. Unsupported non-regular
+//! entries fail the copy, and a partial copy is removed before an error is
+//! returned. Permission bits are reapplied after copying. Ownership, ACLs and
+//! extended attributes are not copied because the standard library exposes no
+//! portable API for them; timestamps are not copied. Rust's standard library
+//! has no cross-platform no-overwrite rename operation, so the initial rename
+//! has a small replacement race if another process creates the destination
+//! first. All copy fallback writes fail instead of overwriting, and the marker
+//! is created without replacing a concurrently created marker. On Windows,
+//! copying a dangling symlink fails closed because the standard symlink API
+//! requires knowing whether the target is a file or directory.
 
 use std::error::Error;
 use std::fmt;

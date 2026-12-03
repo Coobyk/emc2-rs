@@ -9,10 +9,10 @@ working on this project. Use the references that match the task.
 | Work tracked on git.cafe | Keep [task State](CONTRIBUTING.md#keep-gitcafe-task-state-current) current. |
 | Change code | Reuse existing helpers and keep the change within scope. Follow [change rules](AGENTS.md#change-rules). |
 | Change a user workflow | Select checks from [docs/user-journeys.md](docs/user-journeys.md). |
-| Change the interface | Follow [DESIGN.md](DESIGN.md), [UX feedback](docs/ux-feedback-2026-10-12.md) and [.impeccable/design.json](.impeccable/design.json). |
+| Change the interface | Follow [DESIGN.md](DESIGN.md), [UX feedback](docs/ux-feedback-2026-10-12.md), [.impeccable/design.json](.impeccable/design.json) and the native scenes in `crates/emc2-app/`. |
 | Change mail, storage, authentication or MCP | Follow [mail and privacy rules](AGENTS.md#mail-and-privacy) and the affected [ADRs](docs/adr/). Use synthetic data and isolated profiles from [docs/KB.md](docs/KB.md). |
-| Change the version display or update status | Reuse the About and storage facts-row layout and existing update checks. Follow [version and update status](docs/KB.md#about-version-and-update-status) for the package version, browser host comparison and unknown states; verify with `src/about-version.test.tsx`. |
-| Change desktop packaging, Keychain, migration or updates | Read the area-specific ADRs named in [AGENTS.md](AGENTS.md#change-rules) and its [reading list](AGENTS.md#read-for-the-affected-area). |
+| Change the version display or key/storage status | Reuse the About implementation in `crates/emc2-app/src/settings/about.rs` and storage facts in `crates/emc2-store/`; verify with focused Rust tests plus the workspace checks. |
+| Change native packaging, keyring, migration or updater design | Read [ADR 0151](docs/adr/0151-rust-only-native-client.md), the area-specific ADRs named in [AGENTS.md](AGENTS.md#change-rules) and its [reading list](AGENTS.md#read-for-the-affected-area). |
 | Change Android | Follow [docs/android.md](docs/android.md). |
 | Change the website | Follow [website/AGENTS.md](website/AGENTS.md). |
 | Change documentation | Check links, commands and facts. Use direct wording and remove repeated rules and filler. |

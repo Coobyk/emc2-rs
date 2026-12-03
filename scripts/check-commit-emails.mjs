@@ -3,7 +3,7 @@
 // GitHub noreply addresses, GitHub's own web-flow committer, and fixed
 // no-reply addresses of tools that co-author commits.
 //
-// Usage: node scripts/check-commit-emails.mjs <base>..<head>
+// Usage: bun scripts/check-commit-emails.mjs <base>..<head>
 import { execFileSync } from "node:child_process";
 
 const allowed = [
@@ -31,7 +31,7 @@ if (import.meta.main) {
   const range = process.argv[2];
   // Git receives the range as one argument without a shell; refuse options.
   if (!range || !/^[^\s-][^\s]*\.\.[^\s]+$/.test(range)) {
-    console.error("Usage: node scripts/check-commit-emails.mjs <base>..<head>, e.g. origin/main..HEAD");
+    console.error("Usage: bun scripts/check-commit-emails.mjs <base>..<head>, e.g. origin/main..HEAD");
     process.exit(2);
   }
   const log = execFileSync("git", ["log", "--format=%H%x00%ae%x00%ce%x00%B%x1e", range], { encoding: "utf8" });

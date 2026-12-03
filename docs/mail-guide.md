@@ -9,10 +9,13 @@ cover the desktop mail workflow.
 
 Custom account names can be edited in Settings, Accounts. Privacy keeps these
 labels visible while hiding email addresses. Back returns from an email to the
-list; immediate Forward restores that email.
+list; immediate Forward restores that email. All cached mail remains reachable
+through the windowed list.
 
-The update icon opens dismissible details without a banner. All cached mail
-remains reachable through the windowed list.
+Some settings surfaces described below (such as custom-theme authoring, remote
+AI key entry, and inbox autopilot controls) reflect target mail behavior that is
+partially unported in the current native Rust shell; see
+[current native-shell gaps](KB.md#current-native-shell-gaps) for exact status.
 
 ### Accounts and category tabs
 

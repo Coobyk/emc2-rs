@@ -41,9 +41,9 @@ fn percent_decode_cid(value: &str) -> Option<String> {
     String::from_utf8(output).ok()
 }
 
-/// Resolve a CID image exactly as the Electron reader does: one unambiguous
-/// matching attachment, an embedded image MIME type, and bytes marked as
-/// available. Ambiguous or unavailable inline parts never fall back to a guess.
+/// Resolve a CID image only when it matches one unambiguous attachment with
+/// an embedded image MIME type and bytes marked as available. Ambiguous or
+/// unavailable inline parts never fall back to a guess.
 pub fn embedded_attachment<'a>(
     source: &str,
     attachments: &'a [MailAttachment],
@@ -69,9 +69,9 @@ pub fn embedded_attachment<'a>(
     Some(attachment)
 }
 
-/// Collect the text the formatted-mail renderer will actually lay out. The
-/// original formatter uses this readable-text test, together with supported
-/// images, to decide whether HTML can replace the plain-text fallback.
+/// Collect the text the formatted-mail renderer will actually lay out. This
+/// readable-text test, together with supported images, decides whether HTML
+/// can replace the plain-text fallback.
 pub fn content_parts(nodes: &[MailContentNode]) -> Vec<String> {
     let mut parts = Vec::new();
     fn visit(node: &MailContentNode, parts: &mut Vec<String>) {
@@ -150,9 +150,8 @@ pub fn has_supported_image(nodes: &[MailContentNode], attachments: &[MailAttachm
 }
 
 /// Formatted content is meaningful when it has readable text or a supported
-/// image. Otherwise the reader uses the same plain-text fallback as the
-/// Electron implementation instead of presenting a blank or separator-only
-/// formatted surface.
+/// image. Otherwise the reader uses the plain-text fallback instead of
+/// presenting a blank or separator-only formatted surface.
 pub fn is_formatted_content(nodes: &[MailContentNode], attachments: &[MailAttachment]) -> bool {
     let text = normalized_spaces(&content_parts(nodes).concat());
     !text.is_empty() || has_supported_image(nodes, attachments)

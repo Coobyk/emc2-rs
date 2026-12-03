@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "Emc²",
   "mode": "operate",
-  "source": "DESIGN.md; src/styles/tokens.css; src/styles/frontend-rebuild.css; src/styles/responsive.css",
+  "source": "DESIGN.md",
   "colors": {
     "background": "#0c0c0e",
     "text": "#f5f5f7",

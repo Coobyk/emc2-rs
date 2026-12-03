@@ -2,134 +2,112 @@
 
 [Back to the README](../README.md#guides)
 
-Run source commands from the repository root. CONTRIBUTING.md is the authority for
-setup, required checks, coordination and releases.
+Run source commands from the repository root. CONTRIBUTING.md is the authority
+for coordination, required checks and pull requests. The desktop application is
+a Rust-only native client; there is no Electron, React, Vite, Express or Node
+application runtime in this checkout.
 
-## Development
+## Workspace
 
-The desktop app uses Electron, React and TypeScript, with a bundled mail service
-and encrypted SQLite storage. Its original interface was based on Ryan Vogel's
-video.
+The desktop is a Cargo workspace pinned to Rust 1.99.1 by
+`rust-toolchain.toml`:
 
-Use Node 24.22.1 or a newer 24.x from `.nvmrc` for development:
+| Path | Responsibility |
+| --- | --- |
+| `crates/emc2-core` | Mail and workspace domain types, safe formatted content, privacy, search, inbox tabs and sorting |
+| `crates/emc2-store` | AES-256-GCM encrypted SQLite storage, key protection, backups, maintenance and legacy migration support |
+| `crates/emc2-mail` | IMAP/SMTP/Gmail access, mail actions, MIME parsing, remote-image and unsubscribe guards, AI sorting, agent proposals and loopback MCP |
+| `crates/emc2-app` | Native Rune desktop shell and the `emc2` binary |
+| `crates/emc2-app/assets` | Native application icon assets |
 
-```powershell
-npm ci
-npm run dev
+Install the pinned toolchain once, with the components used by CI:
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
 ```
 
-`npm run dev` launches the desktop app with React Fast Refresh and live CSS
-updates. Choose Quit in the macOS application menu or the Windows/Linux tray menu
-to stop its development server. Restart this command after changing desktop or
-backend code. UI changes that require a full reload can reset an unsent draft.
-OAuth uses the same [callback registration](accounts.md#advanced-google-oauth-setup)
-in development. `npm start` opens the last
-production build, created with `npm run build`. `npm run package` creates the
-Windows installer. `npm run check:desktop` checks production startup, database
-access and API isolation without driving the UI; `npm run dev -- --check-startup`
-also checks the hot reload client and development API proxy. `npm run dev:web`
-retains the earlier browser development target; it is not needed to use the app.
+`rustup` selects the pinned toolchain automatically in this repository. Update
+the lockfile only through Cargo and commit the resulting `Cargo.lock` with the
+dependency change.
+
+## Run the app
+
+From the repository root:
+
+```sh
+cargo run -p emc2-app --locked
+```
+
+The safe default is a synthetic in-memory demo profile. It does not open a
+saved mailbox. To open an encrypted local profile explicitly, pass `--profile`
+or set `MAIL_DATA_DIR`:
+
+```sh
+cargo run -p emc2-app --locked -- --profile /path/to/isolated-profile
+cargo run -p emc2-app --locked -- --profile default
+```
+
+`--profile default` uses the native app-data profile directory. Use an isolated
+temporary directory for tests. `MAIL_DATA_KEY` accepts a canonical base64
+32-byte key for controlled test profiles; treat it as a secret and never write
+it to files, logs, commits or issue reports. Without that explicit key, desktop
+profile startup uses the OS credential store, with only the narrow Linux
+local-file fallback described in [local storage](storage-and-backups.md).
+
+For a release-mode executable:
+
+```sh
+cargo build --release -p emc2-app --locked
+```
+
+The binary is `target/release/emc2` (`target/release/emc2.exe` on Windows).
+There is no published installer or automatic updater for the Rust client yet.
+
+## Verify
+
+Run the active workspace checks before claiming a code change:
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo run -p emc2-app --locked -- --list-scenes
+```
+
+On a shared Linux host, run these through the bounded wrapper required by
+[CONTRIBUTING.md](../CONTRIBUTING.md#bounded-local-verification). Do not use a
+Node heap limit or a bare timeout as a substitute for containment.
+
+`--list-scenes` prints the registered Rune scene names and exits before window
+or GPU setup. It is a useful headless smoke check, but it does not prove
+rendering, storage, provider sync, MCP or delivery. For installed-binary
+acceptance use the [installed smoke recipe](installed-smoke.md); for workflow
+coverage use the [journey map](user-journeys.md).
+
+Before pushing, check commit author and trailer privacy with:
+
+```sh
+bun scripts/check-commit-emails.mjs origin/main..HEAD
+```
+
+Bun is retained for repository scripts such as this check and the independent
+website tests; it is not an application runtime.
 
 ## CI
 
-[CI](../.github/workflows/ci.yml) runs type checks and tests on ready pull
-requests to `main` and on later updates. Drafts and documentation-only changes are
-skipped. Manual dispatch is also available.
+[CI](../.github/workflows/ci.yml) is the consolidated Rust workflow for the
+workspace. It is pull-request feedback, not a release or packaging lane. The
+Electron nightly and installer workflows were removed with the Electron stack,
+and no automated Rust installer publishing workflow exists yet.
 
-Local verification remains documented in [CONTRIBUTING.md](../CONTRIBUTING.md).
+Repository Actions enablement, required checks and merge protections are hosting
+settings. Do not fabricate passing checks or bypass protections when workflow
+lanes change.
 
-[Build installers and release](../.github/workflows/release.yml) runs on eligible
-pushes to `main`. It tests, builds and packages Windows x64, macOS arm64, macOS
-x64 and Linux x64, then publishes after all four platforms and asset validation
-pass. Windows and macOS also run isolated startup checks.
+## Contributing and releasing
 
-[Nightly build](../.github/workflows/nightly.yml) packages the `nightly` branch
-for Linux x64, Windows x64 and macOS arm64 once a day when the branch has
-moved, and replaces the `nightly` prerelease. Nightly installers share the
-stable app's identity and data and do not update themselves.
-
-Use `[skip release]` in the merge title when a change must not publish a release.
-The workflow also supports an authorized manual run on an existing stable version
-tag. See [CI and releases](../CONTRIBUTING.md#ci-and-releases) for the conditions
-and merge requirements.
-
-Installer artifacts expire after one day. Manual release execution consumes runner
-time and artifact storage, so dispatch requires explicit authorization. Repository
-Actions enablement and required-check settings are separate from these source
-files.
-
-See [the workflow contract](KB.md#ci).
-
-## Contributing
-
-See [CONTRIBUTING.md](../CONTRIBUTING.md) for setup, verification and pull
-requests. AI contributors must also read the project instructions in
-[AGENTS.md](../AGENTS.md).
-
-## Releasing
-
-Release and publish commands require explicit authorization. Follow [CI and
-releases](../CONTRIBUTING.md#ci-and-releases) for the current procedure. Eligible
-pushes to `main` can publish automatically; use `[skip release]` when merging must
-not publish.
-
-Manual dispatch requires an existing stable `v<major>.<minor>.<patch>` tag
-matching `package.json`. A tag push alone starts no workflow.
-
-New installer filenames use the GitHub-safe `Emc2-` prefix; the application name
-stays Emc². Linux x64 installers end in `linux-x86_64.AppImage`. CI validates the
-Windows/Linux manifest version, filename, size and SHA512 against the packaged
-installer before upload. See [ADR 0039](adr/0039-release-update-assets.md).
-
-To cut a Windows build locally:
-
-```powershell
-node scripts/release.mjs --patch
-```
-
-That bumps the version, packages, prints the installer's SHA-256, and uploads it
-to the GitHub release when a GitHub remote exists. Delete the superseded
-installers in `release/`, which is ignored by git, so nothing there reaches either
-host.
-
-The installer is unsigned, so Windows SmartScreen can warn on first run.
-Compatible Windows and Linux AppImage builds offer updates through the update icon
-when a newer stable release supplies verified metadata. Installation requires an
-explicit action and waits for mail operations and draft saves.
-
-On macOS, the update action verifies the matching published DMG and staged app,
-drains mail and drafts, then replaces the app after normal quit and requests a
-restart through macOS. It preserves quarantine and retains the previous app for
-recovery. No source build or developer tools are involved.
-
-See [the macOS replacement decision](adr/0080-macos-automatic-replacement.md).
-Installing a newer version over an older one keeps your mail and settings. Native
-update/restart acceptance requires separate testing.
-
-## Verification
-
-The following notes describe earlier checks, not passing evidence for your current
-checkout or installed app. For current work, follow [required
-verification](../CONTRIBUTING.md#verify) and the [installed smoke
-recipe](installed-smoke.md).
-
-The macOS Apple silicon candidate builds as a DMG and ZIP. Its packaged startup
-check passed through the desktop launch path, including encrypted database access,
-renderer loading, native menu roles and API isolation. A maintainer confirmed the
-inbox window was visible. Intel runtime, live account operations and
-downloaded-app Gatekeeper acceptance remain unverified.
-
-Strict TypeScript and production builds pass. Tests cover sender-rule precedence,
-visual classification, header validation, message-link rendering and privacy,
-desktop navigation restrictions, configuration preservation, and MCP
-authentication, mail reads and mocked reply operations. `node
-scripts/check-mcp.mjs` checks an MCP initialize/tools-list handshake against a
-separate temporary server and verifies requests without a token get 401.
-Development and packaged native startup checks passed, including encrypted
-database access and rejection of requests outside the desktop session.
-
-The email-link repair was tested in a browser with synthetic mail: mouse and
-keyboard activation, quoted URLs, address privacy and escaped HTML. Native Windows
-and macOS browser handoff were not tested for this repair. Real account sign-in,
-mailbox operations and delivery remain unverified until provider credentials are
-supplied.
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for coordination, bounded local
+verification, commit privacy and pull-request requirements. A Rust packaging,
+signing, updater or release workflow requires separate explicit scope; do not
+rely on superseded Electron release procedures.

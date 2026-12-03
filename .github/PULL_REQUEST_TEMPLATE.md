@@ -26,7 +26,7 @@ Merge order (bottom first):
 
 <!-- List each applicable command or target, platform, exit status or observed result, and tested revision. Mark missing proof unknown and explain checks that do not apply. -->
 
-- [ ] For application changes, `npm test` and `npm run build` pass; list the checks that apply to this change.
+- [ ] For application changes, `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `cargo run -p emc2-app --locked -- --list-scenes` pass; list the checks that apply to this change.
 - [ ] No mail content, addresses, account names, credentials or local paths in the diff, fixtures, logs or screenshots.
 - [ ] Documentation that this change makes wrong is updated in the same pull request.
 

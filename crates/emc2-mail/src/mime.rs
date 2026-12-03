@@ -18,8 +18,7 @@ pub const ATTACHMENT_COUNT_LIMIT: usize = 128;
 pub const HEADER_COUNT_LIMIT: usize = 512;
 
 /// Decoded byte length of canonical padded base64, or None for non-canonical
-/// input. This mirrors the TypeScript transport guard exactly, including the
-/// unused low-bit checks in the final quantum.
+/// input. Unused low bits in the final quantum must be zero.
 pub fn canonical_base64_size(value: &str) -> Option<usize> {
     if !value.len().is_multiple_of(4)
         || !value

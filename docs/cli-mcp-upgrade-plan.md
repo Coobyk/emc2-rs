@@ -26,7 +26,7 @@ Add no dependency, credential file or service.
   replyAll and cc. Require an exact proposal-to-draft contract before invoking
   reply_to_email. Approval saves an editable draft and never delivers mail.
 
-Read [CLI behavior](cli.md), [reply approval](adr/0053-agent-replies-open-as-drafts.md)
+Read the historical CLI behavior documentation revision, [reply approval](adr/0053-agent-replies-open-as-drafts.md)
 and [work grants](adr/0047-agent-local-work-creation.md) before coding.
 
 ## Version 1 contract

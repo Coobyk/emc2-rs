@@ -235,9 +235,8 @@ impl SentMail for MailSummary {
 fn address_list(input: &str) -> Vec<String> {
     static ADDRESS: OnceLock<Regex> = OnceLock::new();
     let address = ADDRESS.get_or_init(|| regex(r#"[^\s<>,;"'()]+@[^\s<>,;"'()]+\.[^\s<>,;"'()]+"#));
-    // The take below bounds by characters; the TypeScript slice bounds UTF-16
-    // code units. Mail addresses are ASCII in practice, but regex over the
-    // bounded string keeps pathological headers linear either way.
+    // Bound the header before running the regex so pathological headers cannot
+    // produce unbounded scan input.
     let bounded: String = input.chars().take(20_000).collect();
     address
         .find_iter(&bounded)

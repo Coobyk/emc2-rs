@@ -568,9 +568,9 @@ pub fn resolve_data_key(
     Ok((create_local_key(&key_path)?, KeySource::LocalFile))
 }
 
-/// Decode `MAIL_DATA_KEY` exactly as the TypeScript service does: canonical
-/// base64 encoding 32 bytes. This helper does not read the environment itself,
-/// keeping tests and callers explicit about secret handling.
+/// Decode a `MAIL_DATA_KEY` value as canonical base64 encoding 32 bytes. This
+/// helper does not read the environment itself, keeping tests and callers
+/// explicit about secret handling.
 pub fn explicit_key_from_env_value(value: &str) -> Result<DataKey, StoreError> {
     DataKey::from_base64(value)
 }

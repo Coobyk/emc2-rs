@@ -1,111 +1,120 @@
-# Installed candidate smoke recipe
+# Native candidate smoke recipe
 
-This recipe records what the installed app actually does. It is not a release
-command. Use [the journey map](user-journeys.md) for expected states and failure
-branches, and [bounded verification](../CONTRIBUTING.md#bounded-local-verification)
-for Linux commands. Never run against saved accounts without explicit scope.
+This recipe records what an exact Rust `emc2` binary actually does. It is not a
+release command. Use [the journey map](user-journeys.md) for expected states and
+failure branches, and [bounded verification](../CONTRIBUTING.md#bounded-local-verification)
+for commands on shared Linux hosts. Never run against saved accounts without
+explicit scope.
+
+There is no packaged installer or updater for the Rust client yet. "Installed"
+here means the exact compiled binary under evaluation, copied or staged in the
+location from which it will run. A successful Cargo build is not installed
+acceptance.
 
 ## Identify and isolate
 
 1. Coordinate the native slot with other owners. Confirm no competing build,
-   startup check or live verifier. Quit the current app normally only with
-   authority; an occupied port is a blocker, not permission to kill a process.
-2. Freeze the integrated source file/hash manifest and archive. Record their
-   SHA256 values, branch/HEAD, lockfile hash, Node/Electron versions, OS and
-   architecture. Reuse matching checks; do not rerun them for a new session.
-3. Record the candidate executable and `resources/app.asar` SHA256 before
-   startup. On macOS, use `Contents/MacOS/Emc²` and
-   `Contents/Resources/app.asar`; run `codesign --verify --deep --strict` on
-   the app bundle. On Linux, hash the AppImage and record its extracted
-   `resources/app.asar` digest as well.
-4. Create a private temporary profile. Never copy a saved profile to a test,
-   expose keys, change credentials, bypass encryption or suppress sandboxing.
-   A Keychain prompt requires the user at the Mac. Preserve rollback copies.
+   startup check or live verifier. Quit an existing app normally only with
+   authority; do not kill unrelated processes.
+2. Freeze the source revision, `Cargo.lock` hash, Rust version, target OS and
+   architecture. Record the candidate binary SHA256 before startup. Reuse only
+   evidence whose source, inputs and artifact digest match exactly.
+3. Create a private temporary profile owned by the test account. Never copy a
+   saved profile, expose keys, bypass the OS credential store or suppress the
+   Linux fallback warning.
+4. Keep synthetic, installed and real-account evidence separate. Provider
+   sign-in, mailbox mutation and sending need separate authority.
 
-## Packaged startup
+## Build and identify the candidate
 
-On Linux, set `CANDIDATE` to the installed AppImage, then run in a desktop
-session. The existing startup mode disables update traffic and exits itself.
+From the tested revision:
+
+```sh
+cargo build --release -p emc2-app --locked
+sha256sum target/release/emc2 2>/dev/null || shasum -a 256 target/release/emc2
+```
+
+On Windows, hash `target/release/emc2.exe` with an equivalent SHA256 tool.
+Record the exact path used for subsequent checks. If the binary changes, start
+over with a new candidate identity.
+
+## Headless scene smoke
+
+Run the scene listing against the exact candidate when invoking it directly,
+or through Cargo for a build-tree smoke:
+
+```sh
+target/release/emc2 --list-scenes
+cargo run -p emc2-app --locked -- --list-scenes
+```
+
+Require exit status 0 and the registered scene names, including `inbox`,
+`reader`, `compose`, `today`, `calendar`, `settings`, `command-palette`,
+`privacy` and `light`. This check must return before window or GPU setup. It
+proves scene registration and binary startup only; it does not prove rendering,
+profile access, provider sync, MCP or delivery.
+
+## Isolated profile startup
+
+Use a graphical desktop session on the target OS. Create an empty private
+profile and start the candidate against it:
 
 ```sh
 smoke_dir=$(mktemp -d)
 chmod 700 "$smoke_dir"
-"$FLEET_BIN" verification bounded --memory-mib 2048 --timeout 120 -- \
-  "$CANDIDATE" --check-startup --user-data-dir="$smoke_dir/profile" \
-  > "$smoke_dir/startup.log" 2>&1
+target/release/emc2 --profile "$smoke_dir/profile"
 ```
 
-On macOS, set `CANDIDATE` to the installed `.app` bundle and use the logged-in
-desktop session. Use the install owner's bounded process supervisor with a
-120-second deadline and identity-scoped cleanup around this command. Do not
-substitute Linux `timeout` or kill every Electron process.
+Required observations:
 
-```sh
-smoke_dir=$(mktemp -d)
-chmod 700 "$smoke_dir"
-mkdir "$smoke_dir/profile"
-open -n -W "$CANDIDATE" \
-  --stdout "$smoke_dir/stdout.log" --stderr "$smoke_dir/stderr.log" \
-  --args --check-startup --user-data-dir="$smoke_dir/profile"
-```
+- the process starts without a profile-open error;
+- the main Emc² window appears as the native Rune application, not a browser or
+  Electron window;
+- no synthetic demo banner/state is required for the isolated profile;
+- on a Linux host without OS-backed encryption, the persistent local-key
+  warning is visible rather than hidden;
+- no real account is connected and no provider traffic is required;
+- the app quits normally through its window or application control.
 
-Require the structured `startup: passed` result with `packaged: true`, renderer
-loaded, database opened, isolated API and background close, followed by process
-exit. macOS also requires native-menu success and protected-key storage. Inspect
-only this test's sanitized log. Require the port and owned processes to close.
-An `open` exit, window appearance or source `check:desktop` does not pass this gate.
+After normal quit, require process exit and cleanup of owned helper threads or
+processes. Inspect only this test's sanitized log and profile shape. Do not
+print key material. The profile should contain `mail.sqlite` and the expected
+key artifact for the platform; SQLite WAL sidecars can exist while or after the
+store is used.
 
-## UI sequence on that artifact
+For controlled storage tests, `MAIL_DATA_KEY` may supply a canonical base64
+32-byte key to a disposable profile. That path is a test override and does not
+prove OS-credential protection. Never record or reuse the key.
 
-Run at 1280×800 and 900×650, in light and dark appearance. Use accessible control
-names for automation, refreshing locators after navigation. Drive browser
-previews only through T3's preview tools; a preview must serve the identified
-artifact's assets to count as artifact-renderer evidence. It still does not
-prove native gestures, audio, Keychain or the installed window.
+## Interface sequence on that binary
 
-For the installed app, use an authorized native driver or record owner-observed
-results. If neither is available, leave installed UI UNRUN. Keep automation
-fixtures separate from saved accounts. A read-only fixture cannot prove writes.
+Use the same candidate, isolated profile and OS user. Drive the native UI with
+an authorized platform driver or record owner-observed results. If neither is
+available, leave installed UI UNRUN. Do not substitute web-preview or historical
+Electron evidence.
+
+At minimum, verify these states at desktop and narrow widths, in light and dark
+appearance where the OS permits:
 
 | ID | Actions | Required observation |
 | --- | --- | --- |
-| connect | Add account → provider → cancel; use a synthetic provider adapter for success/failure branches | Correct fields and help; cancel preserves accounts; successful fixture connection appears once |
-| read | Inbox → search a known subject → open result → Back → Forward | Exact message opens; context returns; one row-action group; sender identity stays in the reader header with no separate panel |
-| rename | Settings → Accounts → rename synthetic account → Save → leave and reopen | New name persists in both Settings and sidebar; cancel and failed-save paths retain correct values |
-| snooze | Click row Snooze → Tomorrow morning → Snoozed → Calendar | Menu stays at clicked control; one save; same email/time appears in both views; unsnooze removes both entries |
-| drafts | New message → enter synthetic recipient/subject/body → Keep draft → Drafts → open draft | Count and row details match; exact content recovers; no send; repeat after restart |
-| reply | Open synthetic mail → Reply → drop a small test file | Original text remains visible; one attachment is added; invalid/oversized drop reports error without replacing text |
-| scheduled-send | Synthetic Send later → Scheduled → reschedule, cancel and Edit; repeat across sleep/restart/offline | Exact snapshot, one due attempt, all missed mail held for review; running/online explanation; no automatic uncertain resend |
-| undo-send | With synthetic delivery only, Send → Undo; repeat through delay expiry, restart pending and quit/update | Exact draft returns before any provider call; expiry submits once; recovered pending requires review; submitting becomes unknown; quit holds pending and drains submission; no recall claim |
-| today | Track work → Needs work → Save → Today → select work | Prefilled source and reason; one saved item; source opens inline; failed save retains input |
-| projects | Choose a synthetic project → open email → close → Add task → save | One compact project header; tasks before emails; sender, subject, account and date readable; email stays in Projects; focus returns to its row; new task belongs to the chosen project |
-| settings | Visit all ten sections → scroll → switch and Back; edit signature → leave Settings → reopen → fail save → retry | Destination starts at the top; unsaved text survives navigation and failure; successful save persists; no clipped controls |
-| calendar | Set a local follow-up; inspect agenda and month; clear reminder | Correct local day/time; deadline remains independent; no duplicate snoozed item |
-| agents | Settings → AI and agents → Manage assistants; Agent review → review queue | Management stays in Settings; review has proposals/activity; removal requires confirmation; revoked permission stays denied |
-| agent-journey | Connect synthetic MCP client → cached read → denied reader-only tracking → explicit tracking grant → create → Today | Correct denial, then exactly one local item and inline source; no mail mutation or send; see `src/agent-journey.test.tsx` |
-| notifications | Settings → Notifications → choose switches/details → Preview; repeat with both delivery switches off and privacy on | Summary matches enabled choices; disabled delivery produces no notice; privacy removes details; sample opens no real mail |
-| navigation | Page Down/Up in mail; type in reply; Ctrl/Cmd +, −, 0; Back/Forward; Mac trackpad gesture | Mail changes in list order; editors retain ownership; text scales and resets; menu history restores view without extra header rows |
-| update | Open update details → close; test error/drain/restart in disposable platform fixture only | Supported state is accurate; closing does not install; pending draft is protected; macOS replaces a writable disposable app, retains backup/quarantine and records dispatch separately from startup |
-
-For responsiveness, record five Inbox → Drafts → Today → Settings cycles after
-initial load. Measure each click to the expected visible heading/control and
-report median, maximum and any spinner lasting over two seconds. Verify typing,
-scrolling to the last cached mail and closing a reader during background state
-refresh. Report dataset size, window dimensions and host load. Do not report a
-performance improvement without a comparable baseline.
+| navigation | Inbox → reader → Back/Forward → Today → Settings | Correct route each time; Settings is modal over the return route; focus and keyboard navigation remain usable |
+| privacy | Toggle privacy and remote images with synthetic/demo content only | Personal text is redacted; images start hidden in privacy mode; reveal is session-scoped |
+| compose | Open compose, enter synthetic recipient/subject/body, close as a draft, reopen from Drafts | Exact local draft survives; nothing is sent |
+| schedule | Use Send later with a synthetic draft, inspect Scheduled, then cancel/edit | One authoritative outbox entry; cancellation restores the exact draft; no automatic resend |
+| rules | Teach a synthetic sender rule and reopen Settings → Sorting | Rule is stored once, affects matching mail and is redacted appropriately in privacy mode |
+| workspace | Create or inspect synthetic commitments/projects/calendar rows | Today, Projects and Calendar agree on local state without provider writes |
+| mcp | Enable MCP only in the isolated profile, inspect endpoint, then disable it | Loopback endpoint appears only while enabled; disabling blocks later access |
 
 ## Receipt and stop conditions
 
-For each ID, record `{ layer, status, artifactSha256, evidence, gap }`, where
-`layer` is synthetic, installed or real-account. Record timestamp, OS/arch and
-candidate identity once. Never include tokens, account IDs or mail contents.
-Record all failures and leave later dependent checks UNRUN. After a diagnosed
-fix, rerun affected checks only; freeze a new candidate if shipped bytes change.
+For each check, record `{ layer, status, artifactSha256, evidence, gap }`, where
+`layer` is synthetic, installed or real-account. Record timestamp, OS/arch,
+Rust version, source revision and lockfile hash once. Never include tokens,
+account IDs, key material or mail contents.
 
-Do not mark a journey fixed until its required installed check passes on the
-exact artifact. A reversible copy is an installation action, not acceptance.
-Verify installed hashes after replacement, preserve the previous bundle and
-profile backup, and prove startup/exit before launching for user testing.
-End with owned-process cleanup, native-slot release and explicit unverified
-areas. Sending, provider sync, real-account tracking and updater installation
-need their own authority and evidence.
+Stop on key destruction, unexpected access to a saved profile, mailbox mutation,
+an unexpected send attempt, or a process that cannot be cleaned up. After one
+diagnosed fix, rerun only affected checks on the corrected candidate. Do not
+claim installed acceptance until startup, the relevant UI journey and normal
+exit all pass on the exact same binary.

@@ -2,8 +2,7 @@
 
 ## Supported versions
 
-Security fixes land on `main` and ship in the next tagged release. Installers are
-published as `Emc²-<version>-<os>-<arch>.<ext>`.
+Security fixes land on `main` and ship in the next tagged release.
 
 | Version | Supported |
 | --- | --- |
@@ -26,13 +25,18 @@ a few days and either a fix or an explanation of the risk in the next release.
 
 ## In scope
 
-- The desktop app: Electron main process, preload bridge and React renderer.
-- The bundled mail service and its local HTTP and MCP endpoints, including their
-  authentication and CSRF handling.
-- Credential and storage handling: OAuth tokens, `settings.env`,
-  `key.protected`, and the encrypted mail store.
-- The release installers, the update path between versions, and the one-time
-  app-data migration that carries an installation across the Emc² rename.
+- The native Rust desktop application: interface, backend bridge, mail parsing,
+  provider synchronization and sending in `crates/emc2-core`,
+  `crates/emc2-store`, `crates/emc2-mail` and `crates/emc2-app`.
+- The loopback MCP endpoint, including bearer authentication, agent grants,
+  account/tool scoping and sending controls.
+- Credential and storage handling: OAuth tokens, `MAIL_DATA_KEY`, OS-keyring
+  entries, `key.protected`, the limited Linux `key.local` fallback, migrated
+  `settings.env` content and the encrypted mail store.
+- Legacy profile migration and read-only Electron-profile import planning in
+  `crates/emc2-store/`.
+- Rust dependency, build and CI configuration whose compromise could change the
+  application users run.
 
 ## Out of scope
 
@@ -41,6 +45,8 @@ a few days and either a fix or an explanation of the risk in the next release.
   machine, or to hold the key that decrypts the local mail store.
 - Missing hardening with no path to exploit, and reports from automated scanners
   with no reproduction.
+- The historical Electron implementation and release artifacts, except for the
+  current tree's read-only legacy migration/import behavior.
 
 ## Threat model
 
@@ -49,31 +55,36 @@ findings. It supplements the scope above and does not widen it.
 
 ### Trust boundaries
 
-1. **Mail content → app.** Bodies, headers, sender formatting, images and links
-   are attacker-controlled. They render only through the allowlist in
-   `shared/mail-content.ts` and `src/mail/FormattedMail.tsx`. Remote images need
-   activation for each opening ([ADR 0020](docs/adr/0020-explicit-images-with-hidden-text.md)).
-2. **Local software and web pages → loopback mail service.** The bundled service
-   listens on `127.0.0.1` only. `/api/*` checks the Host header, an Origin
-   allowlist, the per-launch desktop token and, for mutations, a CSRF token.
-   The browser target instead requires a per-launch session cookie set by the
-   link the server prints at startup.
-   Google sign-in starts with an authenticated `POST /api/oauth/google/start`
-   that returns a single-use, two-minute launch link. Only that link and the
-   callback skip the session check; the callback also needs OAuth `state` bound
-   to a cookie. Pending launches and states are capped at eight each.
-3. **Local AI clients → MCP endpoint.** Off by default, behind timing-safe bearer
-   tokens or per-agent grants. Sending needs its own opt-in. Read and archive
-   tools change mailbox state even with sending off. Agent replies open as
-   drafts ([ADR 0053](docs/adr/0053-agent-replies-open-as-drafts.md)).
-4. **Renderer → Electron main.** The renderer is sandboxed and context-isolated
-   with no Node integration. The preload bridge exposes enum-validated IPC.
-   Navigation stays on the app origin and permission requests are denied.
-5. **Release channel → installed app.** The updater checks version,
-   architecture, size and SHA512. macOS replacement also verifies the code
-   signature ([ADR 0019](docs/adr/0019-app-update-prompt.md),
-   [ADR 0080](docs/adr/0080-macos-automatic-replacement.md)).
-6. **App → third parties.** Logo and favicon lookups use sender domains. AI
+1. **Mail content → parser and interface.** Bodies, headers, sender formatting,
+   images and links are attacker-controlled. Formatted content is parsed only
+   through the bounded allowlist in `crates/emc2-core/src/content.rs` and
+   rendered by the native reader in `crates/emc2-app/`; sender HTML, scripts,
+   stylesheets, fonts and active elements are not executed. Remote-image
+   loading is bounded, consent-aware and privacy-aware in
+   `crates/emc2-mail/src/remote_image.rs`.
+2. **Provider responses → sync and send logic.** Gmail, IMAP and SMTP responses
+   are untrusted input even though providers are selected by the user. Sync and
+   send operations must retain message-size, depth, part and timeout limits and
+   must not turn provider data into local authority.
+3. **Local AI clients → MCP endpoint.** The axum MCP server binds only to
+   loopback and is off by default. Bearer authentication is timing-safe, agent
+   grants are account- and tool-scoped, and sending needs its own opt-in. Read
+   and archive tools change mailbox state even with sending off. Agent replies
+   open as drafts ([ADR 0053](docs/adr/0053-agent-replies-open-as-drafts.md)).
+4. **Interface/backend → encrypted store.** UI actions cross into storage and
+   network work only through typed backend operations in `crates/emc2-app` and
+   `crates/emc2-mail`. `crates/emc2-store` owns encrypted SQLite persistence,
+   transactions, recovery and key handling.
+5. **OS credential store/profile → data key.** `key.protected` is unwrapped only
+   through the OS-keyring boundary in `crates/emc2-store`. Existing protected
+   profiles are never replaced or weakened. The Linux `key.local` fallback is
+   limited to fresh or already-fallback Linux profiles and remains lower
+   assurance ([ADR 0027](docs/adr/0027-linux-local-key-fallback.md)).
+6. **Legacy Electron profile → migration/import.** Migration and import code in
+   `crates/emc2-store` treats copied artifacts as untrusted input. It never
+   rewrites legacy OS credential artifacts or bypasses a required original
+   master secret.
+7. **App → third parties.** Logo and favicon lookups use sender domains. AI
    sorting and agent providers receive mail content when the user configures
    them.
 
@@ -81,23 +92,24 @@ findings. It supplements the scope above and does not widen it.
 
 | Component | Code |
 | --- | --- |
-| Renderer | `src/`, `shared/mail-content.ts` |
-| Desktop shell | `desktop/main.ts`, `desktop/preload.ts`, `desktop/navigation.ts`, `desktop/notifications.ts`, `desktop/migrate.ts` |
-| Mail service API | `server/index.ts`, `server/mail-actions.ts`, `server/drafts.ts`, `server/workspace.ts`, `server/calendar*.ts`, `server/config.ts` |
-| Providers & sync | `server/providers.ts`, `server/imap-watch.ts`, `server/gmail-watch.ts`, `server/google-*.ts`, `server/ical.ts`, `server/sorting.ts`, `server/logos.ts`, `server/avatars.ts`, `server/agent-provider.ts` |
-| MCP & agents | `server/mcp.ts`, agent grants in `server/workspace.ts`, `desktop/opencode.ts`, `scripts/emc2*.mjs` |
-| Storage & keys | `server/store.ts`, `server/storage-maintenance.ts`, `desktop/keychain*.ts`, key handling in `desktop/main.ts` |
-| Updates & release | `desktop/updates.ts`, `desktop/mac-*.ts`, `scripts/`, `.github/workflows/` |
+| Native interface | `crates/emc2-app/` |
+| Mail model, content parsing, search, rules and privacy | `crates/emc2-core/`, especially `crates/emc2-core/src/content.rs` |
+| Encrypted storage, keyring, migration and legacy import | `crates/emc2-store/` |
+| Providers, sync, send, remote images, assistants and MCP | `crates/emc2-mail/` |
+| Native application assets | `crates/emc2-app/assets/` |
+| Build and dependency definitions | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, crate manifests |
 | Satellite clients | `android/`, `website/` |
+| Repository automation | `scripts/`, `.github/workflows/` |
 
 ### Attackers
 
 All of these matter:
 
 - A malicious email sender.
-- A web page or unprivileged local process reaching the loopback service or MCP.
+- A malicious or compromised mail provider endpoint returning crafted protocol data.
+- An unprivileged local process reaching the loopback MCP endpoint.
 - Prompt injection through mail that reaches MCP clients or the AI features.
-- A compromised release or update channel.
+- A compromised dependency, build input or future distribution channel.
 - Another non-administrator user on the same machine.
 
 ### Assets
@@ -107,9 +119,10 @@ These assets weigh equally:
 - Account credentials and OAuth tokens.
 - Mail content and personal data.
 - The ability to send mail or change mailbox state as the user.
-- `MAIL_DATA_KEY`, `MAIL_DESKTOP_TOKEN` and MCP tokens.
-- `settings.env`.
-- The integrity of the installed app and its updates.
+- `MAIL_DATA_KEY`, MCP bearer/agent tokens and OS credential-store secrets.
+- Migrated `settings.env` content.
+- `key.protected` and the limited Linux `key.local` fallback.
+- The integrity of the installed app and its dependencies.
 
 ### Lower priority
 
@@ -117,7 +130,5 @@ These areas are ranked lower:
 
 - The experimental Android client (`android/`).
 - The project website (`website/`).
-- Developer and release scripts and CI workflows (`scripts/`, `.github/`).
-  The installed app's own update verification (`desktop/updates.ts`,
-  `desktop/mac-*.ts`) keeps full weight.
+- Developer scripts and CI workflows (`scripts/`, `.github/`).
 - The Linux `key.local` fallback ([ADR 0027](docs/adr/0027-linux-local-key-fallback.md)).

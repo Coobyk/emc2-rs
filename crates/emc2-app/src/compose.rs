@@ -410,11 +410,10 @@ fn parse_recipients(value: &str, label: &str) -> Result<Vec<String>, String> {
     Ok(parsed)
 }
 
-// Recipient completion mirrors src/compose/recipients.ts and the server's
-// suggestContacts: the query is the raw segment after the last comma, listed
-// addresses are excluded, and ranking prefers the sending account, saved
-// contacts, then prefix matches. Electron does not treat semicolons, quotes or
-// angle brackets specially in these field helpers.
+// Recipient completion uses the raw segment after the last comma as the query
+// and excludes addresses already listed in the field. Ranking prefers the
+// sending account, then saved contacts, then prefix matches. Semicolons,
+// quotes and angle brackets are ordinary characters in these field helpers.
 
 fn active_recipient_range(value: &str) -> (usize, usize) {
     let start = value.rfind(',').map(|index| index + 1).unwrap_or(0);

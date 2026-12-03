@@ -312,7 +312,7 @@ pub fn run() {
 }
 
 fn install_app_icon() {
-    const ICON_PNG: &[u8] = include_bytes!("../../../build/icon.png");
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
     if let Err(error) = rune::set_app_icon(ICON_PNG.to_vec()) {
         tracing::warn!("Unable to install the Emc² application icon: {error}");
     }

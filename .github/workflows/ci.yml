@@ -1,18 +1,17 @@
 name: CI
 
-# Runs automatically on ready (non-draft) pull requests to main and on later
-# pushes, plus manual dispatch. Documentation-only changes are skipped and a
-# newer push cancels the older run.
+# Runs the Rust workspace checks on ready (non-draft) pull requests to main,
+# on later pushes, and on manual dispatch. Documentation-only, website-only
+# and Android-only changes are skipped, and a newer push cancels the older run.
 #
 # Budget: every job runs on GitHub-hosted standard runners, which GitHub does
 # not bill for public repositories. The gate checks visibility on every run:
 # while the repository is public it always passes. If the repository becomes
-# private, or its visibility cannot be read, the cap applies: the budget gate,
-# typecheck, test and Windows test jobs are capped at 2, 8, 15 and 15 minutes,
-# and after MAX_RUNS executed runs in a calendar month CI jobs are skipped.
-# Windows minutes bill at twice the Linux rate, so a month stays under about
-# 8250 billed minutes. A private repository also disables this workflow; re-enable it in
-# the Actions tab the next month.
+# private, or its visibility cannot be read, the cap applies: after MAX_RUNS
+# executed runs in a calendar month the Rust checks are skipped. The Rust
+# job's 60-minute timeout is the per-run cap. A private repository also
+# disables this workflow when the monthly cap is reached; re-enable it in the
+# Actions tab the next month.
 on:
   pull_request:
     branches: [main]
@@ -20,6 +19,8 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'website/**'
+      - 'android/**'
   workflow_dispatch:
 
 permissions:
@@ -69,56 +70,43 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
 
-  typecheck:
-    name: Typecheck (GitHub)
+  rust:
+    name: Rust workspace (GitHub)
     needs: budget
     if: needs.budget.outputs.ok == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.99.1
+      - name: Cache Cargo registry, git checkouts and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npx tsc --noEmit
-
-  test:
-    name: Test (GitHub)
-    needs: budget
-    if: needs.budget.outputs.ok == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      # Debug builds enable Rune's dev tooling, and --list-scenes returns
+      # before window or GPU setup, so this runs without a display.
+      - name: Headless scene listing smoke
+        run: |
+          scenes="$(cargo run -p emc2-app --locked -- --list-scenes)"
+          printf '%s\n' "$scenes"
+          grep -qx 'inbox' <<< "$scenes"
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm test
-
-  # Contributors also run the suite on Windows. These files previously failed
-  # there on line endings, link permissions and disk allocation; Linux-only
-  # deployment tests skip themselves on Windows with a stated reason.
-  windows:
-    name: Windows tests (GitHub)
-    needs: budget
-    if: needs.budget.outputs.ok == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npx tsx --test --test-concurrency=1 --test-timeout=120000 desktop/mac-source-update.test.ts scripts/auto-release-workflow.test.mjs scripts/web-deploy.test.mjs scripts/web-startup.test.mjs server/browser-access.test.ts
+          tool: cargo-audit@0.23.0
+      - run: cargo audit

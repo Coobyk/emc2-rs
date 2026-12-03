@@ -102,8 +102,8 @@ fn tool_name(tool: AgentTool) -> &'static str {
     }
 }
 
-// This inventory mirrors server/mcp.ts. manage_inbox_rules remains accepted as
-// an unadvertised compatibility alias for the Rust implementation's first rule tool.
+// The advertised inventory omits manage_inbox_rules; that aggregate name stays
+// accepted as an unadvertised compatibility alias for the individual rule tools.
 const TOOLS: &[&str] = &[
     "get_connection_status",
     "list_accounts",

@@ -573,9 +573,8 @@ pub fn work_owner_names(
     learned_owner_names(accounts, mails, WORK_OWNER_NAMES_MAX, 1)
 }
 
-/// Return the previous list when it holds the same names in order, otherwise
-/// the next list. This mirrors TypeScript's identity-preserving helper at the
-/// value level.
+/// Return a copy of the previous list when it holds the same names in order,
+/// otherwise a copy of the next list.
 pub fn same_names(previous: &[String], next: &[String]) -> Vec<String> {
     if previous == next {
         previous.to_vec()
@@ -697,7 +696,7 @@ pub fn message_private_names(
 
 /// Names for one surface. The inherited list (already carrying Always hide)
 /// stays whole, while Keep visible applies separately to owner names and the
-/// other names added by this message, as in `shared/privacy.ts`.
+/// other names added by this message.
 pub fn scoped_message_names(
     inherited: &[String],
     accounts: &[PrivacyAccount<'_>],
@@ -783,8 +782,8 @@ fn percent_byte(input: &[u8], at: usize) -> Option<u8> {
 }
 
 /// Decode percent triplets and map every decoded byte back to the source byte
-/// range. Malformed UTF-8 becomes U+FFFD one triplet at a time, matching the
-/// TypeScript privacy matcher while retaining valid Rust string data.
+/// range. Malformed UTF-8 becomes U+FFFD one triplet at a time while the
+/// result remains valid Rust string data.
 fn decoded_text(text: &str) -> (String, Vec<(usize, usize)>) {
     let input = text.as_bytes();
     let mut decoded = Vec::with_capacity(input.len());
@@ -1077,8 +1076,7 @@ pub fn redact_private_text(text: &str, names: &[String]) -> String {
         .collect()
 }
 
-/// Redact text using the bounded privacy matcher. This is the Rust snake_case
-/// spelling of TypeScript `redactPrivateText`.
+/// Redact text using the bounded privacy matcher.
 pub fn redact_text(text: &str, names: &[String]) -> String {
     redact_private_text(text, names)
 }
@@ -1159,8 +1157,8 @@ fn percent_decode_component_or_byte_fallback(value: &str) -> String {
         return decoded;
     }
 
-    // JavaScript falls back to String.fromCharCode(byte) for every percent
-    // triplet when decodeURIComponent rejects malformed UTF-8.
+    // When percent decoding rejects malformed UTF-8, interpret every percent
+    // triplet as a byte-valued character instead.
     let positions: HashSet<usize> = percent_bytes
         .iter()
         .map(|(position, _)| *position)
@@ -1185,7 +1183,8 @@ fn percent_decode_component_or_byte_fallback(value: &str) -> String {
 }
 
 /// Check literal and repeatedly decoded URL text for private names or addresses.
-/// This is the exact TypeScript `privateMailLink` loop shape.
+/// Each round also tests `+` as a space; input that keeps decoding through all
+/// five rounds is treated as private.
 pub fn private_mail_link(value: &str, redact: impl Fn(&str) -> String) -> bool {
     let mut value = value.to_string();
     for _ in 0..5 {
