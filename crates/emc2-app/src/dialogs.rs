@@ -48,7 +48,6 @@ struct SnoozeUiState {
 
 thread_local! {
     static PALETTE_ACTIVE: RefCell<Option<String>> = const { RefCell::new(None) };
-    static CONNECT_FORM_VISIBLE: RefCell<bool> = const { RefCell::new(false) };
     static SNOOZE_UI: RefCell<SnoozeUiState> = RefCell::new(SnoozeUiState::default());
     static TEACH_UI: RefCell<TeachUiState> = RefCell::new(TeachUiState::default());
     static UNSUBSCRIBE_REVEALED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -57,7 +56,7 @@ thread_local! {
 
 fn close_dialog(s: &mut AppState) {
     if matches!(s.dialog, Some(DialogKind::ConnectAccount)) {
-        CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow_mut() = false);
+        s.connect_form.form_visible = false;
     }
     if matches!(s.dialog, Some(DialogKind::CommandPalette)) {
         PALETTE_ACTIVE.with(|active| *active.borrow_mut() = None);
@@ -1547,7 +1546,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         Provider::Yahoo,
         Provider::Imap,
     ];
-    let form_visible = CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow());
+    let form_visible = form.form_visible;
     if !form_visible {
         let mut chooser = col()
             .key("connect-provider-chooser")
@@ -1585,7 +1584,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                             s.connect_form.smtp_port.replace_text("465");
                         }
                     }
-                    CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow_mut() = true);
+                    s.connect_form.form_visible = true;
                 },
             ));
         }
@@ -1817,38 +1816,45 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             close_dialog,
         )
     };
-    body = body.child(
-        row()
-            .key("connect-actions")
-            .w_full()
-            .justify_end()
-            .center_y()
-            .gap(6.0)
-            .child(text_button(
-                "Back",
-                "connect-back",
-                kit,
-                ButtonVariant::GhostMuted,
-                |s: &mut AppState| {
-                    s.connect_form.error = None;
-                    CONNECT_FORM_VISIBLE.with(|visible| *visible.borrow_mut() = false);
-                },
-            ))
-            .child(cancel_button)
-            .child(text_button(
-                if form.pending {
-                    "Connecting…"
-                } else if form.provider == Provider::Gmail {
-                    "Continue with Google"
-                } else {
-                    "Connect"
-                },
-                "connect-submit",
-                kit,
-                ButtonVariant::Submit,
-                connect_account,
-            )),
-    );
+    let actions = row()
+        .key("connect-actions")
+        .w_full()
+        .justify_end()
+        .center_y()
+        .gap(6.0)
+        .px(14.0)
+        .pb(14.0)
+        .child(text_button(
+            "Back",
+            "connect-back",
+            kit,
+            ButtonVariant::GhostMuted,
+            |s: &mut AppState| {
+                s.connect_form.error = None;
+                s.connect_form.form_visible = false;
+            },
+        ))
+        .child(cancel_button)
+        .child(text_button(
+            if form.pending {
+                "Connecting…"
+            } else if form.provider == Provider::Gmail {
+                "Continue with Google"
+            } else {
+                "Connect"
+            },
+            "connect-submit",
+            kit,
+            ButtonVariant::Submit,
+            connect_account,
+        ));
+    let body = col()
+        .key("connect-dialog-content")
+        .w_full()
+        .child(body.max_h(548.0).scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        }))
+        .child(actions);
     dialog_frame("connect-dialog", "Connect account", 520.0, theme, kit, body)
 }
 
@@ -2938,6 +2944,8 @@ mod tests {
         let mut rt = runtime(state);
 
         click(&mut rt, "connect-choice-gmail-oauth");
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
         rt.update(|state, _| {
             state
                 .connect_form
@@ -2973,6 +2981,8 @@ mod tests {
         state.dialog = Some(DialogKind::ConnectAccount);
         let mut rt = runtime(state);
         click(&mut rt, "connect-choice-gmail-oauth");
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
         rt.update(|state, _| {
             state.connect_form.pending = true;
         });

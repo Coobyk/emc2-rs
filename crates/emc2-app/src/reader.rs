@@ -19,6 +19,13 @@ use crate::state::{
 };
 use crate::theme::{Emc2Theme, RADIUS_CONTROL, READER_MEASURE};
 
+const THREAD_CHEVRON_WIDTH: f32 = 24.0;
+const THREAD_AVATAR_WIDTH: f32 = 36.0;
+const THREAD_COLUMN_GAP: f32 = 10.0;
+const THREAD_CONTENT_INDENT: f32 =
+    THREAD_CHEVRON_WIDTH + THREAD_AVATAR_WIDTH + THREAD_COLUMN_GAP * 2.0;
+const THREAD_INDENT_MIN_WIDTH: f32 = 720.0;
+
 pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit, full_width: bool) -> El {
     let Some(open_id) = state.open_mail_id.as_deref() else {
         return col().key("reader-empty");
@@ -43,7 +50,14 @@ pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit, full_width: b
         .min_h(0.0)
         .fill(theme.surface)
         .child(reader_toolbar(state, theme, open_mail, full_width))
-        .child(reader_scroll(state, theme, kit, open_mail, conversation))
+        .child(reader_scroll(
+            state,
+            theme,
+            kit,
+            open_mail,
+            conversation,
+            full_width,
+        ))
 }
 
 fn reader_toolbar(state: &AppState, theme: &Emc2Theme, mail: &Mail, full_width: bool) -> El {
@@ -242,12 +256,11 @@ fn reader_action_groups(
         ));
     } else {
         let action_id = id.clone();
-        left = left.child(toolbar_button(
+        left = left.child(toolbar_caption_button(
             theme,
             &icons::ARCHIVE,
             "reader-archive",
             "Archive",
-            labelled,
             move |s: &mut AppState| s.archive_mail(&action_id),
         ));
     }
@@ -264,12 +277,11 @@ fn reader_action_groups(
         ));
     } else {
         let action_id = id.clone();
-        left = left.child(toolbar_button(
+        left = left.child(toolbar_caption_button(
             theme,
             &icons::HANDLED,
             "reader-handled",
-            "Handled",
-            labelled,
+            "Done",
             move |s: &mut AppState| s.mark_handled(&action_id),
         ));
     }
@@ -309,6 +321,21 @@ fn reader_action_groups(
         ));
     }
 
+    let read_id = id.clone();
+    let unread = mail.unread;
+    let read_label = if unread {
+        "Mark as read"
+    } else {
+        "Mark as unread"
+    };
+    left = left.child(toolbar_caption_button(
+        theme,
+        &icons::UNREAD,
+        "reader-read-toggle",
+        read_label,
+        move |s: &mut AppState| s.set_mail_unread(&read_id, !unread),
+    ));
+
     let reply_id = id.clone();
     left = left.child(toolbar_button(
         theme,
@@ -331,7 +358,7 @@ fn reader_action_groups(
     let mut right = row().center_y().gap(3.0);
     right = right.child(toolbar_button(
         theme,
-        &icons::CHEVRON_LEFT,
+        &icons::CHEVRON_UP,
         "reader-previous",
         "Previous",
         false,
@@ -342,7 +369,7 @@ fn reader_action_groups(
     ));
     right = right.child(toolbar_button(
         theme,
-        &icons::CHEVRON_RIGHT,
+        &icons::CHEVRON_DOWN,
         "reader-next",
         "Next",
         false,
@@ -404,6 +431,34 @@ fn toolbar_button(
         .child(icon(glyph, 16.0).color(theme.text_secondary).a11y_hidden())
 }
 
+fn toolbar_caption_button(
+    theme: &Emc2Theme,
+    glyph: &'static rune::Icon,
+    key: &'static str,
+    label: &'static str,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(32.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(RADIUS_CONTROL)
+        .hover(theme.hover)
+        .on_press(action)
+        .child(icon(glyph, 14.0).color(theme.text_secondary).a11y_hidden())
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, 500.0))
+                .color(theme.text_secondary)
+                .a11y_hidden(),
+        )
+}
+
 fn unhandle_mail(state: &mut AppState, id: &str) {
     let Some(mail) = state.messages.iter_mut().find(|mail| mail.id == id) else {
         return;
@@ -452,7 +507,13 @@ fn reader_scroll(
     kit: &Kit,
     open_mail: &Mail,
     conversation: Vec<&Mail>,
+    full_width: bool,
 ) -> El {
+    let reader_width = rune::memo::layout_size("reader-scroll")
+        .map(|size| size[0])
+        .unwrap_or(if full_width { 900.0 } else { 640.0 });
+    let indent_content = reader_width >= THREAD_INDENT_MIN_WIDTH;
+    let collapsible = conversation.len() > 1;
     let mut measure = col()
         .key("reader-measure")
         .w_full()
@@ -468,13 +529,22 @@ fn reader_scroll(
         measure = measure.child(conversation_summary(state, theme, open_mail, &conversation));
     }
     for mail in &conversation {
+        let selected = mail.id == open_mail.id;
         let expanded = conversation.len() == 1
-            || mail.id == open_mail.id
-            || state.expanded_thread_ids.contains(&mail.id);
+            || state.expanded_thread_ids.contains(&mail.id)
+            || (selected && !state.collapsed_thread_ids.contains(&mail.id));
         measure = measure.child(if expanded {
-            expanded_message(state, theme, kit, mail, mail.id == open_mail.id)
+            expanded_message(
+                state,
+                theme,
+                kit,
+                mail,
+                selected,
+                collapsible,
+                indent_content,
+            )
         } else {
-            collapsed_message(state, theme, mail)
+            collapsed_message(state, theme, mail, selected)
         });
     }
 
@@ -592,8 +662,26 @@ fn unsubscribe_banner(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Optio
     )
 }
 
-fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bool) -> El {
     let id = mail.id.clone();
+    let unread_marker = if mail.unread {
+        el().size(8.0, 8.0)
+            .radius(4.0)
+            .fill(theme.accent)
+            .label("Unread")
+    } else {
+        el().size(8.0, 8.0)
+    };
+    let mut timestamp = row().gap(6.0).center_y();
+    if selected {
+        timestamp = timestamp.child(selected_for_actions(theme));
+    }
+    timestamp = timestamp.child(
+        text(short_date(mail.date, state.now_ms()))
+            .font(TextStyle::new(12.0, 400.0))
+            .color(theme.text_faint),
+    );
+
     row()
         .key(format!("thread-collapsed-{id}"))
         .role("button")
@@ -602,24 +690,28 @@ fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
             state.display_text(&mail.sender, Some(mail))
         ))
         .w_full()
-        .h(36.0)
-        .gap(8.0)
+        .h(38.0)
+        .gap(THREAD_COLUMN_GAP)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
         .border_layout()
         .focusable(true)
         .hover(theme.hover)
         .on_press(move |s: &mut AppState| {
-            if s.expanded_thread_ids.contains(&id) {
-                s.expanded_thread_ids.remove(&id);
-            } else {
-                s.expanded_thread_ids.insert(id.clone());
-            }
+            s.collapsed_thread_ids.remove(&id);
+            s.expanded_thread_ids.insert(id.clone());
         })
         .child(
-            icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(theme.text_muted)
-                .a11y_hidden(),
+            el().size(THREAD_CHEVRON_WIDTH, 24.0).center().child(
+                icon(&icons::CHEVRON_RIGHT, 14.0)
+                    .color(theme.text_muted)
+                    .a11y_hidden(),
+            ),
+        )
+        .child(
+            el().size(THREAD_AVATAR_WIDTH, THREAD_AVATAR_WIDTH)
+                .center()
+                .child(unread_marker),
         )
         .child(
             text(state.display_text(&mail.sender, Some(mail)))
@@ -638,11 +730,7 @@ fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(
-            text(short_date(mail.date, state.now_ms()))
-                .font(TextStyle::new(12.0, 400.0))
-                .color(theme.text_faint),
-        )
+        .child(timestamp)
 }
 
 fn conversation_summary(
@@ -651,30 +739,76 @@ fn conversation_summary(
     open_mail: &Mail,
     conversation: &[&Mail],
 ) -> El {
-    let mut notes = col().gap(2.0).child(
-        text(format!(
-            "{} messages in this conversation",
-            conversation.len()
-        ))
-        .font(TextStyle::new(12.0, 500.0))
-        .color(theme.text_secondary),
+    let ids: Vec<String> = conversation.iter().map(|mail| mail.id.clone()).collect();
+    let all_expanded = conversation.iter().all(|mail| {
+        state.expanded_thread_ids.contains(&mail.id)
+            || (mail.id == open_mail.id && !state.collapsed_thread_ids.contains(&mail.id))
+    });
+    let action_label = if all_expanded {
+        "Collapse other messages"
+    } else {
+        "Expand all messages"
+    };
+    let summary = format!("{} messages in this conversation", conversation.len());
+    let toggle_ids = ids.clone();
+    let open_id = open_mail.id.clone();
+    let mut block = col().key("conversation-notes").w_full().gap(3.0).child(
+        row()
+            .key("conversation-expand-toggle")
+            .role("button")
+            .label(format!("{summary}. {action_label}"))
+            .focusable(true)
+            .h(28.0)
+            .gap(6.0)
+            .center_y()
+            .hover(theme.hover)
+            .on_press(move |s: &mut AppState| {
+                if all_expanded {
+                    for id in &toggle_ids {
+                        if id != &open_id {
+                            s.expanded_thread_ids.remove(id);
+                        }
+                    }
+                } else {
+                    s.expanded_thread_ids.extend(toggle_ids.iter().cloned());
+                    for id in &toggle_ids {
+                        s.collapsed_thread_ids.remove(id);
+                    }
+                }
+            })
+            .child(
+                icon(
+                    if all_expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    13.0,
+                )
+                .color(theme.text_muted)
+                .a11y_hidden(),
+            )
+            .child(
+                text(summary)
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.text_secondary),
+            )
+            .child(
+                text(action_label)
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.link),
+            ),
     );
     for gap in conversation_gaps(conversation).into_iter().take(4) {
-        notes = notes.child(
+        block = block.child(
             text(state.display_text(&gap, Some(open_mail)))
                 .font(TextStyle::new(11.5, 400.0))
                 .color(theme.text_muted)
-                .wrap(),
+                .wrap()
+                .pl(THREAD_CHEVRON_WIDTH),
         );
     }
-    col()
-        .key("conversation-notes")
-        .w_full()
-        .padding(8.0)
-        .radius(RADIUS_CONTROL)
-        .fill(theme.raised)
-        .border(1.0, theme.line_subtle)
-        .child(notes)
+    block
 }
 
 fn expanded_message(
@@ -683,6 +817,8 @@ fn expanded_message(
     kit: &Kit,
     mail: &Mail,
     selected: bool,
+    collapsible: bool,
+    indent_content: bool,
 ) -> El {
     let mut article = col()
         .key(format!("thread-message-{}", mail.id))
@@ -691,28 +827,44 @@ fn expanded_message(
         .py(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
         .border_layout();
-    article = article.child(message_header(state, theme, mail));
+    article = article.child(message_header(state, theme, mail, selected, collapsible));
+
+    let mut details = col().w_full().gap(12.0);
     if let Some(notices) = mail_notices(state, theme, mail, selected) {
-        article = article.child(notices);
+        details = details.child(notices);
     }
-    article = article.child(mail_body(state, theme, mail));
+    details = details.child(mail_body(state, theme, mail));
     if let Some(invitation) = invitation_panel(state, theme, mail) {
-        article = article.child(invitation);
+        details = details.child(invitation);
     }
     if let Some(attachments) = mail.attachments.as_ref().filter(|items| !items.is_empty()) {
-        article = article.child(attachment_list(theme, attachments));
+        details = details.child(attachment_list(theme, attachments));
     }
-    if selected {
-        if let Some(labels) = provider_label_chips(state, theme, mail) {
-            article = article.child(labels);
-        }
-        if let Some(inline) = compose::view_inline_reply(state, theme, kit, &mail.id) {
-            article = article.child(inline);
-        } else {
-            article = article.child(reply_strip(state, theme, kit, mail));
-        }
+    if selected && let Some(labels) = provider_label_chips(state, theme, mail) {
+        details = details.child(labels);
     }
-    article
+    if let Some(inline) = compose::view_inline_reply(state, theme, kit, &mail.id) {
+        details = details.child(inline);
+    } else {
+        details = details.child(reply_strip(state, theme, kit, mail));
+    }
+    article.child(indented_message_content(details, indent_content))
+}
+
+fn indented_message_content(content: El, indent: bool) -> El {
+    if !indent {
+        return content;
+    }
+    row()
+        .w_full()
+        .child(el().w(THREAD_CONTENT_INDENT).shrink())
+        .child(col().grow(1.0).min_w(0.0).child(content))
+}
+
+fn selected_for_actions(theme: &Emc2Theme) -> El {
+    text("Selected for actions")
+        .font(TextStyle::new(11.5, 600.0))
+        .color(theme.accent)
 }
 
 fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<El> {
@@ -802,7 +954,13 @@ fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<
     )
 }
 
-fn message_header(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+fn message_header(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    selected: bool,
+    collapsible: bool,
+) -> El {
     let id = mail.id.clone();
     let sender = state.display_text(&mail.sender, Some(mail));
     let address = state.display_text(&mail.address, Some(mail));
@@ -815,11 +973,60 @@ fn message_header(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
             state.display_text(mail.cc.as_deref().unwrap_or(""), Some(mail))
         )
     };
+
+    let chevron: El = if collapsible {
+        let toggle_id = id.clone();
+        row()
+            .key(format!("thread-collapse-{id}"))
+            .role("button")
+            .label(format!(
+                "Collapse message from {}",
+                state.display_text(&mail.sender, Some(mail))
+            ))
+            .focusable(true)
+            .size(THREAD_CHEVRON_WIDTH, 24.0)
+            .center()
+            .radius(6.0)
+            .hover(theme.hover)
+            .on_press(move |s: &mut AppState| {
+                s.expanded_thread_ids.remove(&toggle_id);
+                if selected {
+                    s.collapsed_thread_ids.insert(toggle_id.clone());
+                }
+            })
+            .child(
+                icon(&icons::CHEVRON_DOWN, 14.0)
+                    .color(theme.text_muted)
+                    .a11y_hidden(),
+            )
+    } else {
+        el().size(THREAD_CHEVRON_WIDTH, 24.0).center().child(
+            icon(&icons::CHEVRON_DOWN, 14.0)
+                .color(if collapsible {
+                    theme.text_faint
+                } else {
+                    Color::TRANSPARENT
+                })
+                .a11y_hidden(),
+        )
+    };
+
+    let mut timestamp = row().gap(6.0).center_y();
+    if selected {
+        timestamp = timestamp.child(selected_for_actions(theme));
+    }
+    timestamp = timestamp.child(
+        text(short_date(mail.date, state.now_ms()))
+            .font(TextStyle::new(12.0, 400.0))
+            .color(theme.text_muted),
+    );
+
     row()
         .key(format!("reader-header-{id}"))
         .w_full()
-        .gap(10.0)
+        .gap(THREAD_COLUMN_GAP)
         .center_y()
+        .child(chevron)
         .child(reader_avatar(state, theme, mail))
         .child(
             col()
@@ -854,48 +1061,42 @@ fn message_header(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
                 ),
         )
         .child(
-            col()
-                .items_end()
-                .gap(2.0)
-                .child(
-                    text(short_date(mail.date, state.now_ms()))
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(theme.text_muted),
-                )
-                .child(
-                    row()
-                        .gap(2.0)
-                        .child(header_action(
-                            theme,
-                            &icons::PIN,
-                            format!("reader-pin-{id}"),
-                            "Pin",
-                            {
-                                let id = id.clone();
-                                move |s: &mut AppState| s.toggle_pin(&id)
-                            },
-                        ))
-                        .child(header_action(
-                            theme,
-                            &icons::REPLY,
-                            format!("reader-message-reply-{id}"),
-                            "Reply",
-                            {
-                                let id = id.clone();
-                                move |s: &mut AppState| s.open_reply(&id, false, true)
-                            },
-                        ))
-                        .child(header_action(
-                            theme,
-                            &icons::TEACH,
-                            format!("reader-teach-{id}"),
-                            "Teach sorting",
-                            {
-                                let id = id.clone();
-                                move |s: &mut AppState| s.open_teach_dialog(&id)
-                            },
-                        )),
-                ),
+            col().items_end().gap(2.0).child(timestamp).child(
+                row()
+                    .gap(2.0)
+                    .child(header_action(
+                        theme,
+                        &icons::PIN,
+                        format!("reader-pin-{id}"),
+                        "Pin",
+                        {
+                            let id = id.clone();
+                            move |s: &mut AppState| s.toggle_pin(&id)
+                        },
+                    ))
+                    .child(header_action(
+                        theme,
+                        &icons::REPLY,
+                        format!("reader-message-reply-{id}"),
+                        "Reply",
+                        {
+                            let id = id.clone();
+                            move |s: &mut AppState| s.open_reply(&id, false, true)
+                        },
+                    ))
+                    .child(header_action(
+                        theme,
+                        &icons::MORE,
+                        format!("reader-message-more-{id}"),
+                        "More message actions",
+                        {
+                            let id = id.clone();
+                            move |s: &mut AppState| {
+                                s.dialog = Some(DialogKind::ReaderMoreMenu(id.clone()))
+                            }
+                        },
+                    )),
+            ),
         )
 }
 
@@ -1086,6 +1287,13 @@ const GMAIL_SYSTEM_LABELS: &[&str] = &[
     "PURPLE_CIRCLE",
 ];
 
+fn natural_label_text(id: &str) -> String {
+    id.split('-')
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn provider_label_chips(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<El> {
     let account = state
         .accounts
@@ -1100,7 +1308,7 @@ fn provider_label_chips(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Opt
         if id.is_empty() || GMAIL_SYSTEM_LABELS.contains(&id) {
             continue;
         }
-        let shown = state.display_text(id, Some(mail));
+        let shown = state.display_text(&natural_label_text(id), Some(mail));
         if !labels.contains(&shown) {
             labels.push(shown);
         }
@@ -1394,7 +1602,12 @@ fn mail_body(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
         return body;
     }
     let mut body = plain_body(state, theme, mail);
-    if mail.html.is_some() {
+    if mail.html.is_some()
+        || mail
+            .images
+            .as_deref()
+            .is_some_and(|images| !images.is_empty())
+    {
         body = body.child(image_gallery(state, theme, mail));
     }
     body
@@ -3159,5 +3372,78 @@ mod tests {
                 .lines()
                 .any(|line| line.trim() == "Label_9")
         );
+    }
+
+    #[test]
+    fn expanded_thread_messages_have_scoped_reply_controls_and_selection_marker() {
+        let runtime = runtime_with("work-001");
+        for key in [
+            "footer-reply-work-001",
+            "footer-forward-work-001",
+            "footer-reply-work-003",
+            "footer-forward-work-003",
+            "thread-collapse-work-003",
+            "conversation-expand-toggle",
+            "reader-message-more-work-001",
+        ] {
+            assert!(runtime.find(key).is_some(), "missing {key}");
+        }
+        assert!(runtime.find("reader-teach-work-001").is_none());
+        let text = visible_text(&runtime);
+        assert!(text.contains("Selected for actions"), "{text}");
+        assert!(text.contains("Expand all messages"), "{text}");
+    }
+
+    #[test]
+    fn selected_message_collapses_and_expands_again() {
+        let mut runtime = runtime_with("work-001");
+        let (x, y) = runtime
+            .find("thread-collapse-work-001")
+            .expect("selected chevron is interactive");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.find("thread-collapsed-work-001").is_some(),
+            "selected message renders collapsed"
+        );
+        assert!(
+            runtime.find("thread-collapse-work-001").is_none(),
+            "expanded header unmounts while collapsed"
+        );
+        assert!(
+            runtime.state.collapsed_thread_ids.contains("work-001"),
+            "collapse is recorded in state"
+        );
+
+        let (x, y) = runtime
+            .find("thread-collapsed-work-001")
+            .expect("collapsed row mounted");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("thread-collapse-work-001").is_some());
+        assert!(!runtime.state.collapsed_thread_ids.contains("work-001"));
+    }
+
+    #[test]
+    fn gmail_kebab_labels_display_as_natural_text() {
+        let runtime = runtime_with("work-001");
+        let text = visible_text(&runtime);
+        assert!(text.contains("label clients"), "{text}");
+        assert!(
+            !text.lines().any(|line| line.trim() == "label-clients"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn reader_toolbar_exposes_done_archive_and_read_state_captions() {
+        let runtime = runtime_with("work-001");
+        assert!(runtime.find("reader-read-toggle").is_some());
+        let text = visible_text(&runtime);
+        assert!(text.contains("Archive"), "{text}");
+        assert!(text.contains("Done"), "{text}");
+        assert!(text.contains("Mark as unread"), "{text}");
     }
 }

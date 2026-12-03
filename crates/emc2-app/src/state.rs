@@ -677,6 +677,7 @@ pub struct ComposeState {
     /// "Send later" mode: when open, `schedule_edit` holds a UTC `YYYY-MM-DD HH:MM` value.
     pub schedule_open: bool,
     pub schedule_edit: TextEdit,
+    pub account_menu_open: bool,
     pub recipient_completion: RecipientCompletion,
     pub send_phase: ComposeSendPhase,
 }
@@ -701,6 +702,7 @@ impl ComposeState {
             save_status: String::new(),
             schedule_open: false,
             schedule_edit: TextEdit::new(""),
+            account_menu_open: false,
             recipient_completion: RecipientCompletion::default(),
             send_phase: ComposeSendPhase::Editing,
         }
@@ -765,6 +767,7 @@ pub struct ConnectAccountForm {
     pub smtp_port: TextEdit,
     pub error: Option<String>,
     pub pending: bool,
+    pub form_visible: bool,
 }
 
 impl Default for ConnectAccountForm {
@@ -782,6 +785,7 @@ impl Default for ConnectAccountForm {
             smtp_port: TextEdit::new(""),
             error: None,
             pending: false,
+            form_visible: false,
         }
     }
 }
@@ -1084,6 +1088,9 @@ pub struct AppState {
     pub open_mail_id: Option<String>,
     pub selected_mail_ids: BTreeSet<String>,
     pub expanded_thread_ids: BTreeSet<String>,
+    /// Messages the user explicitly collapsed while they were the open
+    /// (selected) message, which wins over the default expanded state.
+    pub collapsed_thread_ids: BTreeSet<String>,
     pub expanded_quote_ids: BTreeSet<String>,
     pub privacy_mode: bool,
     pub remote_images_default: bool,
@@ -1234,6 +1241,7 @@ impl AppState {
             open_mail_id: None,
             selected_mail_ids: BTreeSet::new(),
             expanded_thread_ids: BTreeSet::new(),
+            collapsed_thread_ids: BTreeSet::new(),
             expanded_quote_ids: BTreeSet::new(),
             privacy_mode: false,
             remote_images_default: true,
@@ -2345,6 +2353,8 @@ impl AppState {
         self.expanded_thread_ids
             .retain(|expanded| !conversation_ids.contains(expanded));
         self.expanded_thread_ids.insert(latest_id);
+        self.collapsed_thread_ids
+            .retain(|collapsed| !conversation_ids.contains(collapsed));
         self.request_open_remote_images();
     }
 

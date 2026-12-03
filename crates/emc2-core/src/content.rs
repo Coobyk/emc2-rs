@@ -417,6 +417,8 @@ fn build_plain_blocks(
         }
         None
     };
+    static WROTE: OnceLock<Regex> = OnceLock::new();
+    let wrote = WROTE.get_or_init(|| Regex::new(r"(?i)\bwrote:$").unwrap());
     let mut i = start;
     while i < end {
         let line = &lines[i];
@@ -440,8 +442,6 @@ fn build_plain_blocks(
         }
         let trimmed = line.text.trim();
         let following = next_content(i + 1);
-        static WROTE: OnceLock<Regex> = OnceLock::new();
-        let wrote = WROTE.get_or_init(|| Regex::new(r"(?i)\bwrote:$").unwrap());
         if trimmed.chars().count() <= QUOTE_ATTRIBUTION_LIMIT
             && wrote.is_match(trimmed)
             && following.is_some_and(|line| line.effective > depth)
@@ -601,6 +601,8 @@ pub fn reply_preview(body: &str, preview: &str) -> String {
         let mut collected = 0usize;
         let mut pos = 0isize;
         let mut adjacent = false;
+        static WROTE: OnceLock<Regex> = OnceLock::new();
+        let wrote = WROTE.get_or_init(|| Regex::new(r"(?i)\bwrote:$").unwrap());
         let mut scanned = 0usize;
         while pos >= 0
             && (pos as usize) < body.len()
@@ -615,8 +617,6 @@ pub fn reply_preview(body: &str, preview: &str) -> String {
                 adjacent = false;
                 continue;
             }
-            static WROTE: OnceLock<Regex> = OnceLock::new();
-            let wrote = WROTE.get_or_init(|| Regex::new(r"(?i)\bwrote:$").unwrap());
             if trimmed.chars().count() <= QUOTE_ATTRIBUTION_LIMIT
                 && wrote.is_match(trimmed)
                 && next_is_quoted(body, pos, scanned + 1)
@@ -1611,6 +1611,8 @@ fn collect_sender_rules(
     max_width: Option<f32>,
     rules: &mut Vec<SenderRule>,
 ) {
+    static WIDTH: OnceLock<Regex> = OnceLock::new();
+    let width = WIDTH.get_or_init(|| Regex::new(r"\((min|max)-width:\s*(\d{1,4})px\)").unwrap());
     let mut at = 0usize;
     while at < input.len() && rules.len() < 128 {
         let Some(open) = input[at..].find('{').map(|pos| at + pos) else {
@@ -1633,9 +1635,6 @@ fn collect_sender_rules(
         let body = &input[open + 1..close - 1];
         at = close;
         if head.to_ascii_lowercase().starts_with("@media") {
-            static WIDTH: OnceLock<Regex> = OnceLock::new();
-            let width =
-                WIDTH.get_or_init(|| Regex::new(r"\((min|max)-width:\s*(\d{1,4})px\)").unwrap());
             let mut min = min_width;
             let mut max = max_width;
             for capture in width.captures_iter(&head.to_ascii_lowercase()) {
@@ -1871,6 +1870,14 @@ pub fn parse_styled_mail_content(html: &str, width: f32) -> Option<StyledMailCon
 pub fn mail_style(value: &str) -> BTreeMap<String, String> {
     static FONT_WEIGHT: OnceLock<Regex> = OnceLock::new();
     let font_weight = FONT_WEIGHT.get_or_init(|| Regex::new(r"^(normal|bold|[1-9]00)$").unwrap());
+    static LINE_HEIGHT: OnceLock<Regex> = OnceLock::new();
+    let numeric = LINE_HEIGHT.get_or_init(|| Regex::new(r"^\d+(?:\.\d+)?$").unwrap());
+    static SPACING: OnceLock<Regex> = OnceLock::new();
+    let spacing = SPACING
+        .get_or_init(|| Regex::new(r"^(margin|padding)(-(top|right|bottom|left))?$").unwrap());
+    static BORDER_NAME: OnceLock<Regex> = OnceLock::new();
+    let border_name =
+        BORDER_NAME.get_or_init(|| Regex::new(r"^border-(top|right|bottom|left)$").unwrap());
     let mut style = BTreeMap::new();
     for declaration in value.chars().take(8_000).collect::<String>().split(';') {
         let Some(colon) = declaration.find(':') else {
@@ -1940,8 +1947,6 @@ pub fn mail_style(value: &str) -> BTreeMap<String, String> {
             output = Some(input.clone())
         }
         if name == "line-height" {
-            static LINE_HEIGHT: OnceLock<Regex> = OnceLock::new();
-            let numeric = LINE_HEIGHT.get_or_init(|| Regex::new(r"^\d+(?:\.\d+)?$").unwrap());
             if numeric.is_match(&input)
                 && input
                     .parse::<f64>()
@@ -1970,9 +1975,6 @@ pub fn mail_style(value: &str) -> BTreeMap<String, String> {
                 output = None;
             }
         }
-        static SPACING: OnceLock<Regex> = OnceLock::new();
-        let spacing = SPACING
-            .get_or_init(|| Regex::new(r"^(margin|padding)(-(top|right|bottom|left))?$").unwrap());
         if spacing.is_match(&name) {
             let parts: Vec<Option<String>> = input
                 .split_whitespace()
@@ -1994,9 +1996,6 @@ pub fn mail_style(value: &str) -> BTreeMap<String, String> {
                 );
             }
         }
-        static BORDER_NAME: OnceLock<Regex> = OnceLock::new();
-        let border_name =
-            BORDER_NAME.get_or_init(|| Regex::new(r"^border-(top|right|bottom|left)$").unwrap());
         if name == "border" || border_name.is_match(&name) {
             output = border(&input)
         }

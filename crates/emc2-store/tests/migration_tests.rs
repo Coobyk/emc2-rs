@@ -371,14 +371,23 @@ fn dangling_target_symlink_counts_as_existing_and_is_not_replaced() {
 fn copy_fallback_rejects_nonregular_entries_and_removes_partial_copy() {
     use std::os::unix::net::UnixListener;
 
-    let sandbox = MigrationSandbox::new("copy-nonregular");
-    let source = sandbox.legacy.join("mail");
-    fs::create_dir(&source).unwrap();
+    // Unix socket paths are limited to SUN_LEN (108 bytes on Linux including
+    // the terminator), which the deep MigrationSandbox layout exceeds even
+    // under `/tmp`, so this test copies a shallow tree instead.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!("emc2m-{}", Uuid::new_v4()));
+    let _cleanup = Cleanup(root.clone());
+    let source = root.join("s");
+    fs::create_dir_all(&source).unwrap();
     fs::write(source.join("mail.sqlite"), b"store").unwrap();
     let socket_path = source.join("control.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
-    fs::create_dir_all(&sandbox.target).unwrap();
-    let destination = sandbox.target.join("mail");
+    let destination = root.join("d");
 
     let result = migration::copy_entry_no_overwrite(&source, &destination);
 

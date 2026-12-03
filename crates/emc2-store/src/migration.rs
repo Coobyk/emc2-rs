@@ -379,6 +379,7 @@ fn relax_copied_directory(path: &Path) {
         return;
     }
     let mut permissions = metadata.permissions();
+    #[cfg(not(unix))]
     permissions.set_readonly(false);
     #[cfg(unix)]
     {

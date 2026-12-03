@@ -431,6 +431,8 @@ pub fn compile_mail_search(query: &str, accounts: &[Account], typos: bool) -> Co
     let mut needs_document = false;
     let mut allows_drafts = true;
     let mut typo_eligible = false;
+    static LETTERS: OnceLock<Regex> = OnceLock::new();
+    let letters = LETTERS.get_or_init(|| Regex::new(r"^\p{L}{4,32}$").unwrap());
 
     for Token { text: raw, phrase } in tokens {
         let mut token = raw.as_str();
@@ -520,8 +522,6 @@ pub fn compile_mail_search(query: &str, accounts: &[Account], typos: bool) -> Co
                 _ => vec![0, 1, 2, 3, 4, 5, 6],
             };
             needs_document = true;
-            static LETTERS: OnceLock<Regex> = OnceLock::new();
-            let letters = LETTERS.get_or_init(|| Regex::new(r"^\p{L}{4,32}$").unwrap());
             let eligible = !negative && !phrase && colon < 0 && letters.is_match(&needle);
             typo_eligible |= eligible;
             Term::Text {

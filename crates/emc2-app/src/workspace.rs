@@ -93,6 +93,58 @@ fn danger_badge(value: impl Into<String>, theme: &Emc2Theme) -> El {
     badge(value, theme.danger_soft, theme.danger)
 }
 
+fn workspace_button(
+    theme: &Emc2Theme,
+    key: String,
+    label: &'static str,
+    height: f32,
+    active: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let compact = height < 30.0;
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(height)
+        .px(if compact { 9.0 } else { 12.0 })
+        .center()
+        .radius(RADIUS_CONTROL)
+        .fill(if active {
+            theme.accent_soft
+        } else {
+            theme.raised
+        })
+        .border(
+            1.0,
+            if active {
+                theme.accent
+            } else {
+                theme.control_border
+            },
+        )
+        .hover(if active {
+            theme.selected_soft
+        } else {
+            theme.hover
+        })
+        .press(theme.selected)
+        .on_press(action)
+        .child(
+            text(label)
+                .font(
+                    TextStyle::new(
+                        if compact { 11.5 } else { 12.5 },
+                        if active { 600.0 } else { 500.0 },
+                    )
+                    .lh(15.0),
+                )
+                .color(if active { theme.accent_ink } else { theme.text })
+                .a11y_hidden(),
+        )
+}
+
 fn mutation_lifecycle_notice(theme: &Emc2Theme) -> El {
     col()
         .key("workspace-mutation-lifecycle")
@@ -102,12 +154,12 @@ fn mutation_lifecycle_notice(theme: &Emc2Theme) -> El {
         .radius(RADIUS_CONTROL)
         .fill(theme.warning_soft)
         .child(
-            text("Review-safe local writes")
+            text("Review local changes")
                 .font(TextStyle::new(11.0, 650.0).lh(14.0))
                 .color(theme.warning),
         )
         .child(faint(
-            "This shell validates edits before saving, but the backend does not yet report acknowledgement, stale-revision or unknown-write outcomes to the workspace. Refresh and review saved work before repeating a write.",
+            "Edits are checked before saving on this device. Refresh and review saved work before repeating an edit.",
             theme,
         ))
 }
@@ -170,8 +222,9 @@ fn status_name(status: CommitmentStatus) -> &'static str {
 
 fn status_chip(status: CommitmentStatus, theme: &Emc2Theme) -> El {
     match status {
-        CommitmentStatus::NeedsReply | CommitmentStatus::NeedsWork => {
-            accent_badge(status_name(status), theme)
+        CommitmentStatus::NeedsReply => accent_badge(status_name(status), theme),
+        CommitmentStatus::NeedsWork => {
+            badge(status_name(status), theme.reason_bg, theme.reason_ink)
         }
         CommitmentStatus::Waiting => warning_badge(status_name(status), theme),
         CommitmentStatus::Done => success_badge(status_name(status), theme),
@@ -236,6 +289,8 @@ fn commitment_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, item: &Commitm
         CommitmentStatus::Done | CommitmentStatus::Cancelled
     );
     let selected = state.selected_commitment_id.as_deref() == Some(item.id.as_str());
+    let today = day_string(state.now_ms());
+    let overdue = is_open(item.status) && due_day(item).is_some_and(|day| day < today);
     row()
         .key(format!("commitment-row-{id}"))
         .w_full()
@@ -290,8 +345,12 @@ fn commitment_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, item: &Commitm
         .child(
             text(due_label(item))
                 .w(104.0)
-                .font(TextStyle::new(11.0, 500.0).lh(14.0))
-                .color(theme.text_secondary),
+                .font(TextStyle::new(11.0, if overdue { 650.0 } else { 500.0 }).lh(14.0))
+                .color(if overdue {
+                    theme.danger
+                } else {
+                    theme.text_secondary
+                }),
         )
 }
 
@@ -302,6 +361,7 @@ fn commitment_section(
     name: &str,
     items: &[&Commitment],
 ) -> El {
+    let overdue = name == "Overdue" && !items.is_empty();
     let mut out = col()
         .key(format!("today-section-{name}"))
         .w_full()
@@ -310,8 +370,16 @@ fn commitment_section(
             row()
                 .center_y()
                 .gap(8.0)
-                .child(heading(name, theme))
-                .child(neutral_badge(items.len().to_string(), theme)),
+                .child(
+                    text(name)
+                        .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                        .color(if overdue { theme.danger } else { theme.text }),
+                )
+                .child(if overdue {
+                    danger_badge(items.len().to_string(), theme)
+                } else {
+                    neutral_badge(items.len().to_string(), theme)
+                }),
         );
     if items.is_empty() {
         out = out.child(faint("Nothing in this group.", theme));
@@ -406,7 +474,7 @@ fn save_commitment_patch(state: &mut AppState, id: &str, patch: CommitmentPatch)
                 .pending_commands
                 .push(BackendCommand::SaveCommitment(next));
             state.status_note = Some(
-                "Commitment change queued. Refresh and review saved work before repeating this write."
+                "Commitment updated in this workspace. Refresh and review it before editing again."
                     .into(),
             );
         }
@@ -415,19 +483,16 @@ fn save_commitment_patch(state: &mut AppState, id: &str, patch: CommitmentPatch)
 }
 
 fn patch_button(
-    kit: &Kit,
+    theme: &Emc2Theme,
     key: String,
     label: &'static str,
     id: String,
     patch: CommitmentPatch,
-    variant: ButtonVariant,
+    active: bool,
 ) -> El {
-    Button::new(label)
-        .variant(variant)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut AppState| save_commitment_patch(s, &id, patch.clone()))
-        .build(kit)
-        .key(key)
+    workspace_button(theme, key, label, 26.0, active, move |s: &mut AppState| {
+        save_commitment_patch(s, &id, patch.clone())
+    })
 }
 
 fn commitment_context(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -484,48 +549,129 @@ fn commitment_context(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .child(hairline(theme))
         .child(heading("Edit work", theme))
         .child(
-            row().key("commitment-status-editor").gap(6.0).center_y()
-                .child(patch_button(kit, format!("status-needs-reply-{}", item.id), "Needs reply", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), status: Some(CommitmentStatus::NeedsReply), ..Default::default() }, if item.status == CommitmentStatus::NeedsReply { ButtonVariant::Contrast } else { ButtonVariant::Outline }))
-                .child(patch_button(kit, format!("status-needs-work-{}", item.id), "Needs work", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), status: Some(CommitmentStatus::NeedsWork), ..Default::default() }, if item.status == CommitmentStatus::NeedsWork { ButtonVariant::Contrast } else { ButtonVariant::Outline }))
-                .child(patch_button(kit, format!("status-waiting-{}", item.id), "Waiting", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), status: Some(CommitmentStatus::Waiting), ..Default::default() }, if item.status == CommitmentStatus::Waiting { ButtonVariant::Contrast } else { ButtonVariant::Outline })),
+            row()
+                .key("commitment-status-editor")
+                .gap(6.0)
+                .center_y()
+                .child(patch_button(
+                    theme,
+                    format!("status-needs-reply-{}", item.id),
+                    "Needs reply",
+                    item.id.clone(),
+                    CommitmentPatch {
+                        expected_revision: Some(item.revision),
+                        status: Some(CommitmentStatus::NeedsReply),
+                        ..Default::default()
+                    },
+                    item.status == CommitmentStatus::NeedsReply,
+                ))
+                .child(patch_button(
+                    theme,
+                    format!("status-needs-work-{}", item.id),
+                    "Needs work",
+                    item.id.clone(),
+                    CommitmentPatch {
+                        expected_revision: Some(item.revision),
+                        status: Some(CommitmentStatus::NeedsWork),
+                        ..Default::default()
+                    },
+                    item.status == CommitmentStatus::NeedsWork,
+                ))
+                .child(patch_button(
+                    theme,
+                    format!("status-waiting-{}", item.id),
+                    "Waiting",
+                    item.id.clone(),
+                    CommitmentPatch {
+                        expected_revision: Some(item.revision),
+                        status: Some(CommitmentStatus::Waiting),
+                        ..Default::default()
+                    },
+                    item.status == CommitmentStatus::Waiting,
+                )),
         )
         .child(
-            row().key("commitment-deadline-editor").gap(6.0).center_y()
-                .child(patch_button(kit, format!("due-today-{}", item.id), "Due today", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), due_date: Some(Some(day_string(state.now_ms()))), ..Default::default() }, ButtonVariant::Outline))
-                .child(patch_button(kit, format!("clear-deadline-{}", item.id), "Clear deadline", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), due_date: Some(None), ..Default::default() }, ButtonVariant::Ghost)),
+            row()
+                .key("commitment-deadline-editor")
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(patch_button(
+                    theme,
+                    format!("due-today-{}", item.id),
+                    "Due today",
+                    item.id.clone(),
+                    CommitmentPatch {
+                        expected_revision: Some(item.revision),
+                        due_date: Some(Some(day_string(state.now_ms()))),
+                        ..Default::default()
+                    },
+                    false,
+                ))
+                .child(patch_button(
+                    theme,
+                    format!("clear-deadline-{}", item.id),
+                    "Clear deadline",
+                    item.id.clone(),
+                    CommitmentPatch {
+                        expected_revision: Some(item.revision),
+                        due_date: Some(None),
+                        ..Default::default()
+                    },
+                    false,
+                )),
         )
         .child(
-            row().key("commitment-project-editor").gap(6.0).center_y()
+            row()
+                .key("commitment-project-editor")
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
                 .children(state.selected_project_id.clone().map(|project_id| {
-                    patch_button(kit, format!("assign-project-{}", item.id), "Assign selected project", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), project_id: Some(Some(project_id)), ..Default::default() }, ButtonVariant::Outline)
+                    patch_button(
+                        theme,
+                        format!("assign-project-{}", item.id),
+                        "Assign selected project",
+                        item.id.clone(),
+                        CommitmentPatch {
+                            expected_revision: Some(item.revision),
+                            project_id: Some(Some(project_id)),
+                            ..Default::default()
+                        },
+                        false,
+                    )
                 }))
-                .child(patch_button(kit, format!("clear-project-{}", item.id), "Remove project", item.id.clone(), CommitmentPatch { expected_revision: Some(item.revision), project_id: Some(None), ..Default::default() }, ButtonVariant::Ghost)),
+                .child(patch_button(
+                    theme,
+                    format!("clear-project-{}", item.id),
+                    "Remove project",
+                    item.id.clone(),
+                    CommitmentPatch {
+                        expected_revision: Some(item.revision),
+                        project_id: Some(None),
+                        ..Default::default()
+                    },
+                    false,
+                )),
         )
-        .child(faint(
-            "Edits use the revision captured when this pane was drawn. Stale writes are rejected locally; acknowledgement is still a backend integration gap.",
-            theme,
-        ))
         .child(hairline(theme))
         .child(heading("History", theme))
         .child(history)
         .child(hairline(theme))
-        .child(
-            Button::new(if done { "Reopen" } else { "Mark complete" })
-                .variant(if done {
-                    ButtonVariant::Outline
+        .child(workspace_button(
+            theme,
+            format!("commitment-action-{}", item.id),
+            if done { "Reopen" } else { "Mark complete" },
+            32.0,
+            false,
+            move |s: &mut AppState| {
+                if done {
+                    s.reopen_commitment(&action_id)
                 } else {
-                    ButtonVariant::Submit
-                })
-                .on_press(move |s: &mut AppState| {
-                    if done {
-                        s.reopen_commitment(&action_id)
-                    } else {
-                        s.complete_commitment(&action_id)
-                    }
-                })
-                .build(kit)
-                .key(format!("commitment-action-{}", item.id)),
-        )
+                    s.complete_commitment(&action_id)
+                }
+            },
+        ))
         .child(
             col()
                 .key("local-evidence-caveat")
@@ -533,11 +679,12 @@ fn commitment_context(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .padding(10.0)
                 .gap(4.0)
                 .radius(RADIUS_CONTROL)
-                .fill(theme.warning_soft)
+                .fill(theme.raised)
+                .border(1.0, theme.line)
                 .child(
                     text("Evidence scope")
                         .font(TextStyle::new(11.0, 650.0).lh(14.0))
-                        .color(theme.warning),
+                        .color(theme.text_secondary),
                 )
                 .child(faint(LOCAL_EVIDENCE_CAVEAT, theme)),
         )
@@ -555,7 +702,7 @@ fn today_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .min_h(52.0)
         .px(16.0)
         .center_y()
-        .gap(10.0)
+        .gap(18.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
         .child(
             SegmentedControl::new(&["Open", "Waiting", "Completed"], Some(selected))
@@ -572,24 +719,32 @@ fn today_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .key("today-filter"),
         )
         .child(
-            TextInput::new(&state.quick_track_edit)
-                .placeholder("Track a commitment…")
-                .label("Quick track commitment")
-                .width(None)
-                .on_edit(|s: &mut AppState| &mut s.quick_track_edit)
-                .on_submit(|s: &mut AppState, _| quick_add_commitment_validated(s))
-                .build(kit)
-                .key("quick-track-input")
+            row()
+                .key("quick-track-group")
                 .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            Button::new("Track")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| quick_add_commitment_validated(s))
-                .build(kit)
-                .key("quick-track-button"),
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(
+                    TextInput::new(&state.quick_track_edit)
+                        .placeholder("Track a commitment…")
+                        .label("Quick track commitment")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.quick_track_edit)
+                        .on_submit(|s: &mut AppState, _| quick_add_commitment_validated(s))
+                        .build(kit)
+                        .key("quick-track-input")
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(workspace_button(
+                    theme,
+                    "quick-track-button".into(),
+                    "Track",
+                    28.0,
+                    false,
+                    |s: &mut AppState| quick_add_commitment_validated(s),
+                )),
         );
     let today = day_string(state.now_ms());
     let mut overdue = Vec::new();
@@ -1972,14 +2127,14 @@ fn contacts_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .child(row().gap(8.0).center_y()
                 .child(TextInput::new(&state.contacts_search_edit).placeholder("Find contacts…").label("Find contacts").leading_icon(&icons::SEARCH).width(Some(240.0))
                     .on_edit(|s: &mut AppState| &mut s.contacts_search_edit).build(kit).key("contacts-search"))
-                .child(Button::new("Import CSV / vCard").variant(ButtonVariant::Outline).icon(&icons::UPLOAD).disabled(true).help("Disabled until import state and atomic backend execution exist").build(kit).key("contacts-import-toggle"))))
+                .child(Button::new("Import CSV / vCard").variant(ButtonVariant::Outline).icon(&icons::UPLOAD).disabled(true).help("Import is not available in this workspace yet").build(kit).key("contacts-import-toggle"))))
         .child(filters)
         .child(mutation_lifecycle_notice(theme))
         .child(col().key("contacts-import-preview").w_full().padding(10.0).gap(3.0).radius(RADIUS_CONTROL).fill(theme.raised)
             .child(heading("Import preview", theme))
             .child(muted(
                 format!(
-                    "CSV and vCard imports require a {} byte file, an exact contacts-revision preview and one atomic transaction ({} contacts per account maximum). The core parser and apply planner are implemented, but this shell has no dedicated import buffer/file-picker state and the backend has no atomic contact-import command, so file selection and apply stay disabled instead of being emulated with independent writes.",
+                    "CSV and vCard import is unavailable in this workspace yet. When available, files up to {} bytes and {} contacts per account will be checked before anything changes.",
                     MAX_CONTACT_FILE_BYTES,
                     MAX_SAVED_CONTACTS_PER_ACCOUNT
                 ),
@@ -1987,8 +2142,7 @@ fn contacts_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             ))
             .child(row().key("contacts-import-actions").gap(8.0).center_y()
                 .child(Button::new("Choose contact file").variant(ButtonVariant::Outline).control_size(ControlSize::Small).disabled(true).build(kit).key("contacts-import-file-disabled"))
-                .child(Button::new("Apply import").variant(ButtonVariant::Submit).control_size(ControlSize::Small).disabled(true).build(kit).key("contacts-import-apply-disabled"))
-                .child(faint("Blocked on state/backend integration", theme))));
+                .child(Button::new("Apply import").variant(ButtonVariant::Submit).control_size(ControlSize::Small).disabled(true).build(kit).key("contacts-import-apply-disabled"))));
     let mut saved = col().key("saved-contacts-section").w_full().gap(7.0).child(
         row()
             .center_y()

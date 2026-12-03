@@ -316,7 +316,7 @@ fn base64_alphabet_value(byte: u8) -> Option<u32> {
 
 fn canonical_base64_size(value: &str) -> Option<u64> {
     let bytes = value.as_bytes();
-    if bytes.len() % 4 != 0
+    if !bytes.len().is_multiple_of(4)
         || !bytes
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
@@ -1135,7 +1135,7 @@ pub fn list_agent_rules(
         .into_iter()
         .filter(|rule| rule.account_id.as_deref() == Some(account_id))
         .collect::<Vec<_>>();
-    rules.sort_by(|a, b| b.created_at.unwrap_or(0).cmp(&a.created_at.unwrap_or(0)));
+    rules.sort_by_key(|rule| std::cmp::Reverse(rule.created_at.unwrap_or(0)));
     Ok(rules.iter().map(agent_rule_view).collect())
 }
 
@@ -1147,8 +1147,8 @@ pub fn set_agent_rule(store: &MailStore, agent_id: &str, value: &Value) -> MailR
         return Err(invalid_input("Invalid inbox rule input."));
     }
     let input: AgentRuleInput = serde_json::from_value(value.clone())
-        .map_err(|_| invalid_input("Invalid inbox rule input."))?
-        .normalized()?;
+        .map_err(|_| invalid_input("Invalid inbox rule input."))?;
+    let input = input.normalized()?;
     assert_agent(
         store,
         agent_id,

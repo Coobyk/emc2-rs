@@ -169,60 +169,34 @@ fn project_digest(name: &str, source_mail_ids: &[String]) -> String {
     })
 }
 
-fn commitment_digest(
-    account_id: &str,
-    source_mail_id: &str,
-    text: &str,
-    reason: &str,
-    status: CommitmentStatus,
-    due_at: Option<i64>,
-    due_date: Option<&str>,
-    follow_up_at: Option<i64>,
-    evidence_mail_ids: &[String],
-    project_id: Option<&str>,
-) -> String {
+fn input_commitment_digest(input: &AgentCommitmentInput) -> String {
     digest_json(&CommitmentDigestInput {
-        account_id,
-        source_mail_id,
-        text,
-        reason,
-        status,
-        due_at,
-        due_date,
-        follow_up_at,
-        evidence_mail_ids,
-        project_id,
+        account_id: &input.account_id,
+        source_mail_id: &input.source_mail_id,
+        text: &input.text,
+        reason: &input.reason,
+        status: input.status,
+        due_at: input.due_at,
+        due_date: input.due_date.as_deref(),
+        follow_up_at: input.follow_up_at,
+        evidence_mail_ids: &input.evidence_mail_ids,
+        project_id: input.project_id.as_deref(),
     })
 }
 
-fn input_commitment_digest(input: &AgentCommitmentInput) -> String {
-    commitment_digest(
-        &input.account_id,
-        &input.source_mail_id,
-        &input.text,
-        &input.reason,
-        input.status,
-        input.due_at,
-        input.due_date.as_deref(),
-        input.follow_up_at,
-        &input.evidence_mail_ids,
-        input.project_id.as_deref(),
-    )
-}
-
 fn stored_commitment_digest(item: &Commitment) -> String {
-    commitment_digest(
-        &item.account_id,
-        &item.source_mail_id,
-        &item.text,
-        &item.reason,
-        item.status,
-        item.due_at,
-        item.due_date.as_deref(),
-        item.follow_up_at,
-        &item.evidence_mail_ids,
-        item.project_id.as_deref(),
-    )
+    digest_json(&CommitmentDigestInput {
+        account_id: &item.account_id,
+        source_mail_id: &item.source_mail_id,
+        text: &item.text,
+        reason: &item.reason,
+        status: item.status,
+        due_at: item.due_at,
+        due_date: item.due_date.as_deref(),
+        follow_up_at: item.follow_up_at,
+        evidence_mail_ids: &item.evidence_mail_ids,
+        project_id: item.project_id.as_deref(),
+    })
 }
 
 fn utf16_len(value: &str) -> usize {

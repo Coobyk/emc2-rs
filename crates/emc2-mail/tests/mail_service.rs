@@ -133,16 +133,21 @@ async fn archive_uses_provider_and_local_only_states_do_not() {
     );
 
     let calls_before = transport.calls().len();
-    let handled = service.mark_handled(&item.id).unwrap();
-    assert!(handled.handled.is_some());
+    let archived_handled = service.mark_handled(&item.id).err();
+    assert!(
+        archived_handled.is_some(),
+        "archived mail cannot be marked handled"
+    );
     let snoozed = service.snooze_mail(&item.id, Some(999)).err();
     assert!(snoozed.is_some(), "archived mail cannot be snoozed");
     let unarchived = {
-        let mut m = handled.clone();
+        let mut m = archived.clone();
         m.archived = false;
         store.save_mail(&m).unwrap();
         m
     };
+    let handled = service.mark_handled(&unarchived.id).unwrap();
+    assert!(handled.handled.is_some());
     let snoozed = service.snooze_mail(&unarchived.id, Some(999)).unwrap();
     assert_eq!(snoozed.snoozed_until, Some(999));
     assert_eq!(

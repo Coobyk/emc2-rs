@@ -92,7 +92,7 @@ stroke_icon!(
 stroke_icon!(
     SETTINGS,
     "emc2-settings",
-    r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/>"#
+    r#"<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h.08a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/>"#
 );
 stroke_icon!(
     SIDEBAR_TOGGLE,
@@ -240,6 +240,11 @@ stroke_icon!(
     r#"<polyline points="6 9 12 15 18 9"/>"#
 );
 stroke_icon!(
+    CHEVRON_UP,
+    "emc2-chevron-up",
+    r#"<polyline points="6 15 12 9 18 15"/>"#
+);
+stroke_icon!(
     FILTER,
     "emc2-filter",
     r#"<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>"#
@@ -353,6 +358,7 @@ mod tests {
         &CHEVRON_LEFT,
         &CHEVRON_RIGHT,
         &CHEVRON_DOWN,
+        &CHEVRON_UP,
         &FILTER,
         &SPARKLES,
         &SHIELD,
@@ -365,7 +371,7 @@ mod tests {
 
     #[test]
     fn every_requested_icon_is_defined_with_valid_viewbox() {
-        assert_eq!(ALL_ICONS.len(), 55);
+        assert_eq!(ALL_ICONS.len(), 56);
         let mut names = std::collections::HashSet::new();
         for icon in ALL_ICONS {
             assert!(names.insert(icon.name), "duplicate icon name {}", icon.name);

@@ -10,7 +10,7 @@ use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, TextStyle, Tx, col, el, hairline, icon,
     rich, row, text,
 };
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 
 use crate::icons;
 use crate::state::{
@@ -637,7 +637,7 @@ fn category_rail(
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
         .border_layout();
 
-    rail = rail.child(select_all_checkbox(state, kit));
+    rail = rail.child(select_all_checkbox(state, theme));
 
     let content = if selection_count > 0 {
         bulk_actions(state, theme, kit)
@@ -649,7 +649,52 @@ fn category_rail(
     rail.child(content.grow(1.0).min_w(0.0).shrink())
 }
 
-fn select_all_checkbox(state: &AppState, kit: &Kit) -> El {
+fn mail_checkbox(
+    theme: &Emc2Theme,
+    checked: bool,
+    indeterminate: bool,
+    label: String,
+    key: String,
+    on_toggle: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let on = checked || indeterminate;
+    let mark = if indeterminate {
+        el().size(8.0, 2.0)
+            .radius(1.0)
+            .fill(theme.primary_ink)
+            .a11y_hidden()
+    } else {
+        icon(&icons::CHECK, 10.0)
+            .color(theme.primary_ink)
+            .opacity(if checked { 1.0 } else { 0.0 })
+            .a11y_hidden()
+    };
+    let control = el()
+        .key("control")
+        .size(16.0, 16.0)
+        .center()
+        .radius(4.0)
+        .fill(if on { theme.accent } else { Color::TRANSPARENT })
+        .border(1.0, if on { theme.accent } else { theme.control_edge })
+        .child(mark);
+    let root = row()
+        .key(key)
+        .role("checkbox")
+        .label(label)
+        .focusable(true)
+        .focus_ring(1.5, 2.0, theme.accent)
+        .focus_ring_radius(6.0)
+        .center_y()
+        .child(control.a11y_hidden())
+        .on_press_tx(on_toggle);
+    if indeterminate {
+        root.checked_mixed()
+    } else {
+        root.checked(checked)
+    }
+}
+
+fn select_all_checkbox(state: &AppState, theme: &Emc2Theme) -> El {
     let ids = canonical_keys(state);
     let capped: Vec<String> = ids.iter().take(SELECT_ALL_LIMIT).cloned().collect();
     let selected_keys = selected_in_scope(state);
@@ -660,11 +705,13 @@ fn select_all_checkbox(state: &AppState, kit: &Kit) -> El {
     let some_selected = capped
         .iter()
         .any(|id| selected_keys.contains(id) || state.selected_mail_ids.contains(id));
-    Checkbox::new(selected)
-        .label("Select all visible messages")
-        .hide_label()
-        .indeterminate(some_selected && !selected)
-        .on_toggle(move |state: &mut AppState| {
+    mail_checkbox(
+        theme,
+        selected,
+        some_selected && !selected,
+        "Select all visible messages".to_string(),
+        "select-all-checkbox".to_string(),
+        move |state: &mut AppState, _: &mut Tx| {
             if selected {
                 for id in &capped {
                     set_selected(state, id, false);
@@ -679,9 +726,8 @@ fn select_all_checkbox(state: &AppState, kit: &Kit) -> El {
                     ));
                 }
             }
-        })
-        .build(kit)
-        .key("select-all-checkbox")
+        },
+    )
 }
 
 fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -1240,7 +1286,7 @@ fn row_surface(state: &AppState, theme: &Emc2Theme, mail: &Mail, element: El) ->
 fn full_width_mail_row(
     state: &AppState,
     theme: &Emc2Theme,
-    kit: &Kit,
+    _kit: &Kit,
     mail: &Mail,
     position: usize,
     count: usize,
@@ -1281,7 +1327,7 @@ fn full_width_mail_row(
                 open_mail_exact(state, &key_for_double);
             }
         })
-        .child(selection_checkbox(state, kit, mail))
+        .child(selection_checkbox(state, theme, mail))
         .child(sender_avatar(state, theme, mail, geometry.avatar_size))
         .child(sender_column(state, theme, mail, font_size));
 
@@ -1303,7 +1349,8 @@ fn full_width_mail_row(
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(full_width_trailing(state, theme, kit, mail));
+        .child(full_width_trailing(state, theme, mail))
+        .child(overlay_quick_actions(state, theme, mail, ROW_INSET));
 
     row_surface(state, theme, mail, content)
 }
@@ -1364,16 +1411,16 @@ fn sender_column(state: &AppState, theme: &Emc2Theme, mail: &Mail, font_size: f3
                 .color(if mail.unread {
                     theme.text
                 } else {
-                    theme.text_secondary
+                    theme.row_read_ink
                 })
                 .truncate()
                 .shrink(),
         );
     if mail.relevance >= 3 {
         sender = sender.child(
-            icon(&icons::SPARKLES, 12.0)
-                .color(theme.accent)
-                .label("Important")
+            text("Important")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(theme.accent_ink)
                 .shrink(),
         );
     }
@@ -1390,17 +1437,51 @@ fn sender_column(state: &AppState, theme: &Emc2Theme, mail: &Mail, font_size: f3
     sender
 }
 
-fn full_width_trailing(state: &AppState, theme: &Emc2Theme, _kit: &Kit, mail: &Mail) -> El {
+fn full_width_trailing(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
     row()
         .center_y()
-        .gap(6.0)
         .child(
             text(format_mail_date(mail.date, state.now_ms()))
                 .font(TextStyle::new(12.0, 400.0))
                 .color(theme.text_muted)
                 .align(rune::Align::End),
         )
-        .child(row_quick_actions(theme, mail).group_opacity(0.0, 1.0))
+        .group_opacity(1.0, 0.0)
+}
+
+fn overlay_quick_actions(state: &AppState, theme: &Emc2Theme, mail: &Mail, inset: f32) -> El {
+    let key = mail_key(mail);
+    let (_, bare_id) = split_mail_key(&key);
+    let legacy_unique = state
+        .messages
+        .iter()
+        .filter(|candidate| candidate.id == bare_id)
+        .count()
+        == 1;
+    let open = state.open_mail_id.as_deref() == Some(mail.id.as_str());
+    let selected = state.selected_mail_ids.contains(&key)
+        || (legacy_unique && state.selected_mail_ids.contains(&bare_id));
+    let wash = if open || selected {
+        theme.selected_card
+    } else {
+        theme.surface
+    };
+    // A stepped horizontal fade (Rune gradients are vertical) softens the
+    // edge where the action backing covers the row's trailing metadata.
+    let mut backing = row().center_y().h_full();
+    for step in 0..6 {
+        backing = backing.child(el().w(4.0).h_full().fill(wash.alpha(step as f32 / 6.0)));
+    }
+    backing = backing.child(
+        row_quick_actions(theme, mail)
+            .h_full()
+            .center_y()
+            .pl(2.0)
+            .fill(wash),
+    );
+    backing
+        .pin(None, Some(0.0), Some(inset), Some(0.0))
+        .group_opacity(0.0, 1.0)
 }
 
 fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
@@ -1554,7 +1635,7 @@ fn quick_icon_button(
         .child(icon(glyph, 14.0).color(theme.text_secondary).a11y_hidden())
 }
 
-fn selection_checkbox(state: &AppState, kit: &Kit, mail: &Mail) -> El {
+fn selection_checkbox(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
     let key = mail_key(mail);
     let id = key.clone();
     let (_, bare_id) = split_mail_key(&key);
@@ -1566,13 +1647,16 @@ fn selection_checkbox(state: &AppState, kit: &Kit, mail: &Mail) -> El {
         == 1;
     let checked = state.selected_mail_ids.contains(&key)
         || (legacy_unique && state.selected_mail_ids.contains(&bare_id));
-    Checkbox::new(checked)
-        .label(format!(
+    mail_checkbox(
+        theme,
+        checked,
+        false,
+        format!(
             "Select message from {}",
             state.display_text(&mail.sender, Some(mail))
-        ))
-        .hide_label()
-        .on_toggle_tx(move |state: &mut AppState, tx: &mut Tx| {
+        ),
+        format!("mail-check-{}", mail.id),
+        move |state: &mut AppState, tx: &mut Tx| {
             if tx.mods().shift {
                 apply_range_selection(state, &id, true);
             } else {
@@ -1583,15 +1667,14 @@ fn selection_checkbox(state: &AppState, kit: &Kit, mail: &Mail) -> El {
                     interaction_update(|interaction| interaction.anchor = Some(id.clone()));
                 }
             }
-        })
-        .build(kit)
-        .key(format!("mail-check-{}", mail.id))
+        },
+    )
 }
 
 fn card_mail_row(
     state: &AppState,
     theme: &Emc2Theme,
-    kit: &Kit,
+    _kit: &Kit,
     mail: &Mail,
     position: usize,
     count: usize,
@@ -1610,15 +1693,16 @@ fn card_mail_row(
             .color(if mail.unread {
                 theme.text
             } else {
-                theme.text_secondary
+                theme.row_read_ink
             })
             .truncate()
             .shrink(),
     );
+    let mut trailing = row().center_y().gap(6.0);
     if state.account_filter.is_none()
         && let Some(index) = account_index(state, mail)
     {
-        first_line = first_line.child(
+        trailing = trailing.child(
             el().size(6.0, 6.0)
                 .radius(3.0)
                 .fill(theme.account_dot(index))
@@ -1626,17 +1710,19 @@ fn card_mail_row(
         );
     }
     if let Some(chip) = reason_chip(state, theme, mail, true) {
-        first_line = first_line.child(chip);
+        trailing = trailing.child(chip);
     }
     if mail.pinned.unwrap_or(false) {
-        first_line = first_line.child(icon(&icons::PIN, 12.0).color(theme.accent).label("Pinned"));
+        trailing = trailing.child(icon(&icons::PIN, 12.0).color(theme.accent).label("Pinned"));
     }
-    first_line = first_line.child(rune::spacer()).child(
+    trailing = trailing.child(
         text(format_mail_date(mail.date, state.now_ms()))
             .font(TextStyle::new(11.5, 400.0))
             .color(theme.text_muted)
-            .align(rune::Align::End),
+            .align(rune::Align::End)
+            .group_opacity(1.0, 0.0),
     );
+    first_line = first_line.child(rune::spacer()).child(trailing);
 
     let second_line = subject_preview(
         state,
@@ -1654,7 +1740,7 @@ fn card_mail_row(
         .label(accessible_row_label(state, mail, position, count))
         .w_full()
         .h(geometry.height)
-        .px(12.0)
+        .px(geometry.horizontal_inset)
         .gap(10.0)
         .center_y()
         .hover_group()
@@ -1676,7 +1762,7 @@ fn card_mail_row(
                 open_mail_exact(state, &key_for_double);
             }
         })
-        .child(selection_checkbox(state, kit, mail))
+        .child(selection_checkbox(state, theme, mail))
         .child(sender_avatar(state, theme, mail, geometry.avatar_size))
         .child(
             col()
@@ -1687,7 +1773,12 @@ fn card_mail_row(
                 .child(first_line)
                 .child(second_line),
         )
-        .child(row_quick_actions(theme, mail).group_opacity(0.0, 1.0));
+        .child(overlay_quick_actions(
+            state,
+            theme,
+            mail,
+            geometry.horizontal_inset,
+        ));
 
     row_surface(state, theme, mail, content)
 }
@@ -1716,12 +1807,18 @@ fn sender_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail, size: f32) ->
         );
     if mail.unread {
         avatar = avatar.child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(theme.accent)
-                .border(1.0, theme.surface)
-                .pin(None, None, Some(0.0), Some(0.0))
-                .label("Unread"),
+            el().size(10.0, 10.0)
+                .radius(5.0)
+                .fill(theme.surface)
+                .center()
+                .pin(None, None, Some(-2.0), Some(-2.0))
+                .label("Unread")
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(theme.accent)
+                        .a11y_hidden(),
+                ),
         );
     }
     avatar
@@ -1795,7 +1892,11 @@ fn subject_preview(
     let mut spans = vec![Span::new(0, subject.len()).weight(subject_weight)];
     if !preview.is_empty() {
         spans.push(
-            Span::new(subject.len() + separator.len(), content.len()).color(theme.text_faint),
+            Span::new(subject.len() + separator.len(), content.len()).color(if mail.unread {
+                theme.text_faint
+            } else {
+                theme.row_read_preview
+            }),
         );
     }
     rich(content, spans)
@@ -1803,7 +1904,7 @@ fn subject_preview(
         .color(if mail.unread {
             theme.text
         } else {
-            theme.text_secondary
+            theme.row_read_ink
         })
         .truncate()
 }

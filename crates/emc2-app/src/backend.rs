@@ -3809,21 +3809,25 @@ mod tests {
                 .is_none(),
             "sent source draft is removed"
         );
-        let recipients = store
-            .list_recent_recipients(Some(&account_id))
-            .expect("recent recipients");
-        for expected in [
-            "person@example.test",
-            "cc@example.test",
-            "hidden@example.test",
-        ] {
-            assert!(
-                recipients
-                    .iter()
-                    .any(|recipient| recipient.email == expected),
-                "missing recent recipient {expected}"
-            );
-        }
+        wait_until(
+            || {
+                let recipients = store
+                    .list_recent_recipients(Some(&account_id))
+                    .expect("recent recipients");
+                [
+                    "person@example.test",
+                    "cc@example.test",
+                    "hidden@example.test",
+                ]
+                .into_iter()
+                .all(|expected| {
+                    recipients
+                        .iter()
+                        .any(|recipient| recipient.email == expected)
+                })
+            },
+            "recent recipients did not include all message recipients",
+        );
         assert_eq!(
             transport
                 .calls()

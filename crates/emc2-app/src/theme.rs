@@ -1099,13 +1099,13 @@ impl Emc2Theme {
         kit.c.text_muted = self.text_secondary;
         kit.c.text_faint = self.text_faint;
         kit.c.text_inverse = self.surface;
-        kit.c.text_contrast = self.primary_ink;
+        kit.c.text_contrast = self.surface;
         kit.c.text_accent = self.accent;
         kit.c.icon_base = self.text;
         kit.c.icon_muted = self.text_secondary;
         kit.c.icon_faint = self.text_faint;
         kit.c.icon_inverse = self.surface;
-        kit.c.icon_contrast = self.primary_ink;
+        kit.c.icon_contrast = self.surface;
         kit.c.icon_accent = self.accent;
         kit.c.border_muted = self.line;
         kit.c.border_base = self.line;
@@ -2203,6 +2203,8 @@ Forest|false|Graphite|#636366|#57575a|#636366|#ffffff|#e3e4e3|#4b444a|#ebeceb|#8
         assert_eq!(kit.c.std_border, theme.control_edge);
         assert_eq!(kit.c.bg_icon_button_contrast, theme.primary_fill);
         assert_eq!(kit.c.submit_fg, theme.primary_ink);
+        assert_eq!(kit.c.text_contrast, theme.surface);
+        assert_eq!(kit.c.icon_contrast, theme.surface);
         assert_eq!(kit.c.scrim, theme.scrim);
         assert_eq!(kit.radius.sm, RADIUS_CONTROL);
         assert_eq!(kit.radius.md, RADIUS_CARD);

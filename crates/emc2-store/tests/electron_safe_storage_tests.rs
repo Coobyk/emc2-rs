@@ -126,7 +126,7 @@ fn windows_v10_data_key_vector_decrypts_and_tampering_fails_closed() {
     assert!(decrypt_windows_v10_data_key(&ciphertext, &wrong_master).is_err());
 
     let mut wrong_prefix = ciphertext.clone();
-    wrong_prefix[1] = b'1';
+    wrong_prefix[2] = b'1';
     assert_eq!(
         decrypt_windows_v10_data_key(&wrong_prefix, &master_key),
         Err(ElectronKeyError::UnsupportedPrefix)

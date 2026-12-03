@@ -1042,7 +1042,7 @@ fn smtp_error(error: lettre::transport::smtp::Error) -> MailError {
     // negative SMTP replies are the protocol rejections those labels wrap, so
     // every 4xx/5xx response is definite; client, network, TLS and timeout
     // failures remain uncertain transport outcomes.
-    if smtp_response_is_rejection(error.status().map(|code| u16::from(code))) {
+    if smtp_response_is_rejection(error.status().map(u16::from)) {
         MailError::rejected(error)
     } else {
         MailError::transport(error)

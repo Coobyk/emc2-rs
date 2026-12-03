@@ -20,6 +20,8 @@ unversioned history without treating it as a release record.
 
 ### Fixed
 
+- The native Rust interface now uses full-width mail rows, readable primary and selected controls, clearer reader reply targeting, a decluttered composer footer, mail-only toolbar controls on mail routes, and clearer sidebar, Today and Settings hierarchy.
+- Reader conversations can collapse the open message, the composer From control is a direct account menu and Send later is a floating popover, and the Electron import safeStorage and migration tests no longer depend on impossible mutation or overlong socket paths.
 - The native app now uses the Emc² mark for its running windows and Windows executable icon.
 - HTML mail images render as images again: remote images are fetched through the bounded public-HTTPS loader with consent and privacy controls, and embedded CID image bytes are stored encrypted for local decoding instead of appearing as `[Image: …]` text.
 - With Subtle or Glass reduced to an opaque material on Windows, the Workspace, Mail and Accounts heading covers match the window frame instead of showing white strips.

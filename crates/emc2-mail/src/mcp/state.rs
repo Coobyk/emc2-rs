@@ -227,7 +227,7 @@ fn invalid_input(message: &str) -> MailError {
     MailError::InvalidInput(message.into())
 }
 
-fn require_agent<'a>(auth: &'a Auth) -> Result<&'a AgentGrant, MailError> {
+fn require_agent(auth: &Auth) -> Result<&AgentGrant, MailError> {
     auth.agent().ok_or(MailError::Permission)
 }
 
@@ -1102,7 +1102,9 @@ fn call_tool(state: &McpState, auth: &Auth, name: &str, args: Value) -> Result<V
         "reply_to_email" => {
             let id = arg_id(&args).ok_or_else(|| invalid_input("id is required"))?;
             let body = arg_string(&args, "body", "body")
-                .filter(|body| !body.is_empty() && body.chars().count() <= 1_000_000)
+                .filter(|body| {
+                    !body.is_empty() && joined_utf16_len(std::slice::from_ref(body)) <= 1_000_000
+                })
                 .ok_or_else(|| invalid_input("body is required"))?;
             let reply_all = arg_bool(&args, "reply_all", "replyAll", false)?;
             let explicit_cc = strict_string_list(arg(&args, "cc", "cc"))?.unwrap_or_default();

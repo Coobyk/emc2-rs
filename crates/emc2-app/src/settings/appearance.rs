@@ -1,4 +1,4 @@
-use rune::{Color, El, col, el, row};
+use rune::{El, col, el, row};
 use rune_kit::{Kit, Slider};
 
 use super::{card, integration_note, segmented, setting_row, switch_control};
@@ -7,6 +7,15 @@ use crate::theme::{
     AccentChoice, AppearanceMode, BackdropMode, Density, Emc2Theme, TEXT_SCALE_MAX, TEXT_SCALE_MIN,
     TEXT_SCALE_STEP, ThemePreset,
 };
+
+const ACCENT_ORDER: [AccentChoice; 6] = [
+    AccentChoice::Blue,
+    AccentChoice::Purple,
+    AccentChoice::Orange,
+    AccentChoice::Green,
+    AccentChoice::Energy,
+    AccentChoice::Graphite,
+];
 
 pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let appearance_index = match state.theme.appearance {
@@ -42,21 +51,22 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         FrameInset::Inset => 0,
         FrameInset::Flush => 1,
     };
+    let mut accent_choices = ACCENT_ORDER.to_vec();
+    if state.theme.accent == AccentChoice::Pink {
+        accent_choices.insert(2, AccentChoice::Pink);
+    }
     let mut accents = row().key("accent-swatches").gap(8.0).center_y();
-    for accent in AccentChoice::ALL {
+    for accent in accent_choices {
         let name = accent.label();
+        let selected = state.theme.accent == accent;
         accents = accents.child(
             el().key(format!("accent-swatch-{name}"))
                 .size(28.0, 28.0)
                 .radius(14.0)
                 .fill(accent.color(theme.is_dark))
                 .border(
-                    2.0,
-                    if state.theme.accent == accent {
-                        theme.text
-                    } else {
-                        Color::TRANSPARENT
-                    },
+                    if selected { 2.0 } else { 1.0 },
+                    if selected { theme.text } else { theme.line },
                 )
                 .focusable(true)
                 .role("button")
@@ -114,18 +124,14 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                             };
                         },
                     ),
-                ),
+                )
+                .gap(28.0),
                 setting_row(
                     "accent-row",
                     theme,
                     "Accent color",
                     "Used for selection, primary actions and focus.",
                     accents,
-                ),
-                integration_note(
-                    "appearance-custom-theme-gap",
-                    theme,
-                    "The original custom theme library is a theme-system contract outside this settings module. Built-in Mass/Lumen, Graphite, Midnight and Forest choices are exact, but preset/accent/material persistence keys are not yet loaded by the shell preference contract; custom themes are not silently aliased.",
                 ),
             ],
         ))
@@ -295,11 +301,16 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                         },
                     ),
                 ),
-                integration_note(
-                    "appearance-material-support-gap",
-                    theme,
-                    "Host-aware material support and the original 0–100 integer opacity contract need theme/host contracts outside settings.rs. The control is disabled when transparent material is inactive rather than offering a no-op.",
-                ),
             ],
+        ))
+        .child(integration_note(
+            "appearance-custom-theme-gap",
+            theme,
+            "Not every appearance option persists across restarts yet; the built-in presets and accent colors are the supported choices.",
+        ))
+        .child(integration_note(
+            "appearance-material-support-gap",
+            theme,
+            "Window transparency depends on your system's desktop effects. The opacity control is disabled when transparency isn't available.",
         ))
 }

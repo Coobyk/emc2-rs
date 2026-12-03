@@ -67,13 +67,15 @@ pub fn view_settings(
     kit: &Kit,
     section: SettingsSection,
 ) -> El {
+    let mut kit = kit.clone();
+    kit.c.layer_01 = theme.veil;
     row()
         .key("settings")
         .w_full()
         .h_full()
         .fill(theme.bg)
-        .child(section_rail(state, theme, kit, section))
-        .child(settings_content(state, theme, kit, section))
+        .child(section_rail(state, theme, &kit, section))
+        .child(settings_content(state, theme, &kit, section))
 }
 
 fn title_text(value: impl Into<String>, theme: &Emc2Theme) -> El {
@@ -257,12 +259,16 @@ fn integration_note(key: &'static str, theme: &Emc2Theme, text_value: &str) -> E
     col()
         .key(key)
         .w_full()
-        .padding(10.0)
-        .gap(3.0)
+        .padding(8.0)
+        .gap(2.0)
         .radius(8.0)
-        .fill(theme.warning_soft)
-        .border(1.0, theme.warning)
-        .child(warning_text("Integration boundary", theme))
+        .fill(theme.veil)
+        .border(1.0, theme.line)
+        .child(
+            text("Note")
+                .font(TextStyle::new(11.5, 600.0).lh(15.0))
+                .color(theme.text_secondary),
+        )
         .child(description_text(text_value, theme))
 }
 
@@ -382,9 +388,10 @@ fn rail_group(
         .gap(3.0)
         .child(
             text(title)
-                .font(TextStyle::new(12.0, 600.0).lh(15.0))
+                .font(TextStyle::new(11.0, 600.0).lh(14.0).tracking(0.6))
                 .color(theme.text_faint)
-                .px(10.0),
+                .px(10.0)
+                .pb(4.0),
         );
     for section in visible {
         group = group.child(rail_section_button(theme, section, selected));
@@ -513,9 +520,10 @@ fn settings_content(
                 .min_h(0.0)
                 .w_full()
                 .scroll(ScrollSpec::default())
+                .scroll_edge_fade(24.0)
                 .px(24.0)
-                .py(20.0)
-                .gap(16.0)
+                .py(16.0)
+                .gap(14.0)
                 .items_center()
                 .child(
                     col()
