@@ -8,6 +8,7 @@ mod interaction;
 mod mcp;
 mod privacy;
 mod sorting;
+mod theme_editor;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -684,7 +685,7 @@ mod tests {
             "font-scale",
             "reduced-motion-switch",
             "reader-toolbar-mode",
-            "appearance-custom-theme-gap",
+            "custom-theme-library-card",
         ] {
             assert_key(&mut rt, key);
         }

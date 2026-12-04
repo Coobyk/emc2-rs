@@ -557,6 +557,134 @@ pub struct NavigationHistory {
     pub reader: Option<NavigationLocation>,
 }
 
+pub const THEME_PALETTE_FIELD_COUNT: usize = 12;
+
+#[derive(Clone, Debug)]
+pub struct CustomThemeEditorState {
+    pub id: Option<String>,
+    pub name: TextEdit,
+    pub dark_scheme: bool,
+    pub advanced: bool,
+    pub dark: Vec<TextEdit>,
+    pub light: Vec<TextEdit>,
+    pub error: Option<String>,
+}
+
+fn palette_values(palette: &emc2_core::ThemePalette) -> [String; THEME_PALETTE_FIELD_COUNT] {
+    [
+        palette.canvas.clone(),
+        palette.surface.clone(),
+        palette.raised.clone(),
+        palette.text.clone(),
+        palette.secondary_text.clone(),
+        palette.muted_text.clone(),
+        palette.accent.clone(),
+        palette.link.clone(),
+        palette.border.clone(),
+        palette.danger.clone(),
+        palette.reason.clone(),
+        palette.veil.clone(),
+    ]
+}
+
+fn edits_from_palette(palette: &emc2_core::ThemePalette) -> Vec<TextEdit> {
+    palette_values(palette)
+        .into_iter()
+        .map(TextEdit::new)
+        .collect()
+}
+
+impl CustomThemeEditorState {
+    pub fn new_blank() -> Self {
+        let dark = emc2_core::generate_palette("#101014", "#286cf2", emc2_core::ThemeScheme::Dark);
+        let light =
+            emc2_core::generate_palette("#ffffff", "#286cf2", emc2_core::ThemeScheme::Light);
+        Self {
+            id: None,
+            name: TextEdit::new(""),
+            dark_scheme: true,
+            advanced: false,
+            dark: edits_from_palette(&dark),
+            light: edits_from_palette(&light),
+            error: None,
+        }
+    }
+
+    pub fn from_theme(theme: &emc2_core::CustomTheme) -> Self {
+        Self {
+            id: Some(theme.id.clone()),
+            name: TextEdit::new(theme.name.clone()),
+            dark_scheme: true,
+            advanced: true,
+            dark: edits_from_palette(&theme.palettes.dark),
+            light: edits_from_palette(&theme.palettes.light),
+            error: None,
+        }
+    }
+
+    pub fn replace_palette(&mut self, dark_scheme: bool, palette: &emc2_core::ThemePalette) {
+        let values = palette_values(palette);
+        let edits = if dark_scheme {
+            &mut self.dark
+        } else {
+            &mut self.light
+        };
+        for (edit, value) in edits.iter_mut().zip(values) {
+            edit.replace_text(value);
+        }
+    }
+
+    pub fn palette(&self, dark_scheme: bool) -> Result<emc2_core::ThemePalette, String> {
+        let edits = if dark_scheme { &self.dark } else { &self.light };
+        let color = |index: usize| {
+            emc2_core::normalize_theme_color(&edits[index].text).map_err(str::to_string)
+        };
+        let mut palette = emc2_core::ThemePalette {
+            canvas: color(0)?,
+            surface: color(1)?,
+            raised: color(2)?,
+            text: color(3)?,
+            secondary_text: color(4)?,
+            muted_text: color(5)?,
+            accent: color(6)?,
+            link: color(7)?,
+            border: color(8)?,
+            danger: color(9)?,
+            reason: color(10)?,
+            veil: color(11)?,
+        };
+        if !self.advanced {
+            palette = emc2_core::generate_palette(
+                &palette.canvas,
+                &palette.accent,
+                if dark_scheme {
+                    emc2_core::ThemeScheme::Dark
+                } else {
+                    emc2_core::ThemeScheme::Light
+                },
+            );
+        }
+        Ok(palette)
+    }
+
+    pub fn theme(&self) -> Result<emc2_core::CustomTheme, String> {
+        let name = emc2_core::validate_theme_name(&self.name.text).map_err(str::to_string)?;
+        let mut theme = emc2_core::CustomTheme {
+            id: self
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("custom:{}", uuid::Uuid::new_v4())),
+            name,
+            palettes: emc2_core::ThemePalettes {
+                dark: self.palette(true)?,
+                light: self.palette(false)?,
+            },
+        };
+        emc2_core::validate_custom_theme(&mut theme).map_err(str::to_string)?;
+        Ok(theme)
+    }
+}
+
 #[derive(Clone)]
 pub struct ShellPreferenceStore {
     inner: Arc<std::sync::Mutex<rune::prefs::Prefs>>,
@@ -1168,6 +1296,9 @@ pub struct AppState {
     pub keep_running_in_tray: bool,
 
     pub theme: ThemeConfig,
+    pub custom_theme_editor: Option<CustomThemeEditorState>,
+    pub custom_theme_feedback: Option<String>,
+    pub custom_theme_delete: Option<String>,
     pub sidebar_open: bool,
     pub sidebar_folded: BTreeSet<String>,
     pub mobile_sidebar_open: bool,
@@ -1338,6 +1469,9 @@ impl AppState {
             legacy_import_summary: None,
             keep_running_in_tray: false,
             theme: ThemeConfig::default(),
+            custom_theme_editor: None,
+            custom_theme_feedback: None,
+            custom_theme_delete: None,
             sidebar_open: true,
             sidebar_folded: BTreeSet::new(),
             mobile_sidebar_open: false,
@@ -1409,7 +1543,7 @@ impl AppState {
 
     fn shell_preference_snapshot(&self) -> ShellPreferenceSnapshot {
         ShellPreferenceSnapshot {
-            theme: self.theme,
+            theme: self.theme.clone(),
             sidebar_open: self.sidebar_open,
             sidebar_folded: self.sidebar_folded.clone(),
             reading_layout: self.reading_layout,
@@ -1500,6 +1634,24 @@ impl AppState {
                 .find(|accent| accent.stable_id() == value)
                 .unwrap_or(self.theme.accent);
         }
+        if let Some(mut value) = store.get::<Vec<emc2_core::CustomTheme>>("custom-themes") {
+            for theme in &mut value {
+                let _ = emc2_core::validate_custom_theme(theme);
+            }
+            value.retain(|theme| emc2_core::validate_custom_theme(&mut theme.clone()).is_ok());
+            if emc2_core::validate_theme_library(&value).is_ok() {
+                self.theme.custom_themes = value;
+            }
+        }
+        if let Some(value) = store.get::<String>("selected-custom-theme")
+            && self
+                .theme
+                .custom_themes
+                .iter()
+                .any(|theme| theme.id == value)
+        {
+            self.theme.selected_custom_theme = Some(value);
+        }
         if let Some(value) = store.get::<String>("backdrop") {
             self.theme.backdrop = match value.as_str() {
                 "subtle" => crate::theme::BackdropMode::Subtle,
@@ -1574,6 +1726,12 @@ impl AppState {
         put(&store, "font-scale", &snapshot.theme.font_scale);
         put(&store, "theme-preset", &snapshot.theme.preset.stable_id());
         put(&store, "accent", &snapshot.theme.accent.stable_id());
+        put(&store, "custom-themes", &snapshot.theme.custom_themes);
+        put(
+            &store,
+            "selected-custom-theme",
+            &snapshot.theme.selected_custom_theme,
+        );
         put(
             &store,
             "backdrop",

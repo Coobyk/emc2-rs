@@ -109,6 +109,11 @@ still require current test receipts before being claimed for a change:
 
 - Inbox categories, Teach rules, correspondent protection and relevance use
   `emc2-core`'s sorting/rules modules. User rules outrank heuristic sorting.
+- Custom themes are implemented in Rust. The library stores up to 32 validated
+  themes locally; editing supports simple canvas/accent derivation or all 12
+  dark/light palette fields, previews live, prevents duplicate names, imports
+  strict Emc² version 1 JSON files up to 64 KiB and exports
+  `*.emc2-theme.json`.
 - Inbox autopilot is implemented in Rust. It is off by default, runs only
   after classification for mail first seen after the initial import, handles
   only lowest-relevance automated mail in explicitly enabled non-Primary
@@ -150,7 +155,7 @@ pretending parity:
   `SHA256SUMS.txt`, but there is no background auto-installer or
   self-updating binary replacement; downloading and installing an archive
   stays manual.
-- There is no user-authored custom theme editor, no signed or notarized
+- There is no signed or notarized
   installer, no automatic release publication, and no browser target, phone
   pairing target or Node CLI for the Rust client. The system-tray
   keep-running-on-close option is best-effort and quits cleanly when no tray

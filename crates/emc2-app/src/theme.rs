@@ -172,6 +172,21 @@ pub enum AccentChoice {
     Graphite,
 }
 
+impl ThemePreset {
+    pub fn seed_color(self, dark: bool) -> &'static str {
+        match (self, dark) {
+            (Self::Mass, true) => "#150510",
+            (Self::Mass, false) => "#f8e8e8",
+            (Self::Graphite, true) => "#0c0c0e",
+            (Self::Graphite, false) => "#ebebed",
+            (Self::Midnight, true) => "#0b1020",
+            (Self::Midnight, false) => "#e1e7f3",
+            (Self::Forest, true) => "#0b1410",
+            (Self::Forest, false) => "#dfeae3",
+        }
+    }
+}
+
 impl AccentChoice {
     pub const ALL: [Self; 7] = [
         Self::Energy,
@@ -506,7 +521,7 @@ pub struct MailRowGeometry {
     pub select_gutter: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ThemeConfig {
     pub appearance: AppearanceMode,
     pub preset: ThemePreset,
@@ -516,6 +531,9 @@ pub struct ThemeConfig {
     pub window_opacity: f32,
     pub reduced_motion: bool,
     pub font_scale: f32,
+    pub custom_themes: Vec<emc2_core::CustomTheme>,
+    pub selected_custom_theme: Option<String>,
+    pub preview_palette: Option<(emc2_core::ThemeScheme, emc2_core::ThemePalette)>,
 }
 
 impl Default for ThemeConfig {
@@ -529,6 +547,9 @@ impl Default for ThemeConfig {
             window_opacity: 0.7,
             reduced_motion: false,
             font_scale: 1.0,
+            custom_themes: Vec::new(),
+            selected_custom_theme: None,
+            preview_palette: None,
         }
     }
 }
@@ -611,37 +632,105 @@ pub struct Emc2Theme {
 
 impl Emc2Theme {
     pub fn resolve(cfg: &ThemeConfig, system_dark: bool) -> Self {
-        let is_dark = match cfg.appearance {
+        let mut is_dark = match cfg.appearance {
             AppearanceMode::System => system_dark,
             AppearanceMode::Dark => true,
             AppearanceMode::Light => false,
         };
+        if let Some((scheme, _)) = &cfg.preview_palette {
+            is_dark = *scheme == emc2_core::ThemeScheme::Dark;
+        }
+        let custom = if let Some((_, palette)) = &cfg.preview_palette {
+            Some(palette)
+        } else {
+            cfg.selected_custom_theme.as_ref().and_then(|id| {
+                cfg.custom_themes
+                    .iter()
+                    .find(|theme| &theme.id == id)
+                    .map(|theme| {
+                        if is_dark {
+                            &theme.palettes.dark
+                        } else {
+                            &theme.palettes.light
+                        }
+                    })
+            })
+        };
         let base = base_palette(cfg.preset, is_dark);
-        let surface = hex(base.surface);
-        let text = hex(base.text);
-        let text_faint = hex(base.text_faint);
-        let accent = cfg.accent.color(is_dark);
-        let accent_light = cfg.accent.color(false);
+        let surface = custom.map_or(hex(base.surface), |palette| hex(&palette.surface));
+        let text = custom.map_or(hex(base.text), |palette| hex(&palette.text));
+        let text_body = custom.map_or(hex(base.text_body), |palette| hex(&palette.text));
+        let text_secondary = custom.map_or(hex(base.text_secondary), |palette| {
+            hex(&palette.secondary_text)
+        });
+        let text_muted = custom.map_or(hex(base.text_muted), |palette| hex(&palette.muted_text));
+        let text_faint = if custom.is_some() {
+            text_muted
+        } else {
+            hex(base.text_faint)
+        };
+        let accent =
+            custom.map_or_else(|| cfg.accent.color(is_dark), |palette| hex(&palette.accent));
+        let accent_light =
+            custom.map_or_else(|| cfg.accent.color(false), |palette| hex(&palette.accent));
         let accent_soft_amount = if is_dark { 0.22 } else { 0.16 };
         let accent_ink_amount = if is_dark { 0.38 } else { 0.70 };
         let accent_soft = mix_oklab(accent, surface, accent_soft_amount);
         let preferred_accent_ink = mix_oklab(accent, text, accent_ink_amount);
         let accent_ink = accessible_ink(preferred_accent_ink, text, accent_soft);
-        let veil = hex(base.veil);
-        let veil_hover = hex(base.veil_hover);
+        let veil = custom.map_or(hex(base.veil), |palette| hex(&palette.veil));
+        let veil_hover = if custom.is_some() {
+            mix_srgb(veil, text, 0.10)
+        } else {
+            hex(base.veil_hover)
+        };
         let code_ink = accessible_ink(preferred_accent_ink, text, veil);
-        let overlay = hex(base.overlay);
+        let overlay = if custom.is_some() {
+            text
+        } else {
+            hex(base.overlay)
+        };
         let hover = overlay.alpha(base.hover_alpha);
         let selected = overlay.alpha(base.selected_alpha);
-        let line = overlay.alpha(base.line_alpha);
-        let line_2 = overlay.alpha(base.line_2_alpha);
-        let line_3 = overlay.alpha(base.line_3_alpha);
-        let control_edge = mix_srgb(text_faint, surface, base.control_edge_share);
-        let link = if is_dark {
-            mix_srgb(accent, Color::WHITE, 0.72)
+        let line = custom.map_or_else(
+            || overlay.alpha(base.line_alpha),
+            |palette| hex(&palette.border),
+        );
+        let line_2 = custom.map_or_else(
+            || overlay.alpha(base.line_2_alpha),
+            |palette| mix_srgb(hex(&palette.border), text, 0.16),
+        );
+        let line_3 = custom.map_or_else(
+            || overlay.alpha(base.line_3_alpha),
+            |palette| mix_srgb(hex(&palette.border), text, 0.28),
+        );
+        let control_edge = if let Some(palette) = custom {
+            let stronger =
+                if emc2_core::contrast_ratio(&palette.muted_text, &palette.surface) >= 3.0 {
+                    &palette.muted_text
+                } else {
+                    &palette.text
+                };
+            hex(
+                if emc2_core::contrast_ratio(&palette.border, &palette.surface) >= 3.0 {
+                    &palette.border
+                } else {
+                    stronger
+                },
+            )
         } else {
-            mix_srgb(accent, Color::BLACK, 0.88)
+            mix_srgb(text_faint, surface, base.control_edge_share)
         };
+        let link = custom.map_or_else(
+            || {
+                if is_dark {
+                    mix_srgb(accent, Color::WHITE, 0.72)
+                } else {
+                    mix_srgb(accent, Color::BLACK, 0.88)
+                }
+            },
+            |palette| hex(&palette.link),
+        );
         let row_read_ink = if let Some(exact) = base.row_read_ink {
             hex(exact)
         } else if is_dark {
@@ -675,8 +764,14 @@ impl Emc2Theme {
                 },
             )
         };
-        let primary_fill = cfg.accent.primary_fill(is_dark);
-        let primary_ink = if let Some((_, ink)) = cfg.accent.pinned_primary() {
+        let primary_fill = if custom.is_some() {
+            accent
+        } else {
+            cfg.accent.primary_fill(is_dark)
+        };
+        let primary_ink = if custom.is_none()
+            && let Some((_, ink)) = cfg.accent.pinned_primary()
+        {
             ink
         } else {
             primary_ink(primary_fill)
@@ -692,8 +787,8 @@ impl Emc2Theme {
             shade: hex("#1648aa").alpha(0.30),
             shadow: Color::BLACK.alpha(0.17),
         };
-        let reason_ink = hex(base.reason);
-        let danger = hex(base.danger);
+        let reason_ink = custom.map_or(hex(base.reason), |palette| hex(&palette.reason));
+        let danger = custom.map_or(hex(base.danger), |palette| hex(&palette.danger));
         let success = hex(base.success);
         let warning = hex(base.warning);
         let status_fill = if is_dark { 0.18 } else { 0.12 };
@@ -707,18 +802,22 @@ impl Emc2Theme {
         } else {
             mix_srgb(veil_hover, text_faint, 0.80)
         };
-        let canvas = base.canvas.map_or(surface, hex);
+        let bg = custom.map_or(hex(base.bg), |palette| hex(&palette.canvas));
+        let canvas = custom.map_or_else(
+            || base.canvas.map_or(surface, hex),
+            |palette| hex(&palette.canvas),
+        );
         let frame = if is_dark {
-            mix_srgb(hex(base.bg), Color::BLACK, 0.88)
+            mix_srgb(bg, Color::BLACK, 0.88)
         } else {
-            mix_srgb(surface, hex(base.bg), 0.52)
+            mix_srgb(surface, bg, 0.52)
         };
         let sidebar_bg = if is_dark {
-            hex(base.bg)
+            bg
         } else {
-            mix_srgb(surface, hex(base.bg), 0.44)
+            mix_srgb(surface, bg, 0.44)
         };
-        let chrome = mix_srgb(surface, hex(base.bg), 0.60);
+        let chrome = mix_srgb(surface, bg, 0.60);
         let scrim = hex(base.backdrop).alpha(if is_dark { 0.60 } else { 0.22 });
         let shadow_color = hex(base.shadow);
         let shadow = shadow_color.alpha(base.shadow_alpha);
@@ -733,10 +832,16 @@ impl Emc2Theme {
         } else {
             Color::WHITE.alpha(0.7)
         };
-        let menu_fill = translucent(hex(base.raised), 0.78);
-        let popover_fill = translucent(hex(base.raised), 0.86);
+        let menu_fill = translucent(
+            custom.map_or(hex(base.raised), |palette| hex(&palette.raised)),
+            0.78,
+        );
+        let popover_fill = translucent(
+            custom.map_or(hex(base.raised), |palette| hex(&palette.raised)),
+            0.86,
+        );
         let dialog_fill = translucent(surface, 0.82);
-        let toast_fill = hex(base.raised);
+        let toast_fill = custom.map_or(hex(base.raised), |palette| hex(&palette.raised));
         let viewport_edge = if is_dark { line } else { line_2 };
         let viewport_shadow = Color::BLACK.alpha(if is_dark { 0.28 } else { 0.06 });
         let tab_colors = if is_dark {
@@ -791,7 +896,7 @@ impl Emc2Theme {
             canvas,
             sidebar: sidebar_bg,
             working: canvas,
-            raised: hex(base.raised),
+            raised: custom.map_or(hex(base.raised), |palette| hex(&palette.raised)),
             veil,
             veil_hover,
             viewport_edge,
@@ -809,13 +914,13 @@ impl Emc2Theme {
         let font_scale = sanitize_text_scale(cfg.font_scale);
 
         Self {
-            bg: hex(base.bg),
+            bg,
             sidebar_bg,
             canvas,
             frame,
             chrome,
             surface,
-            raised: hex(base.raised),
+            raised: custom.map_or(hex(base.raised), |palette| hex(&palette.raised)),
             hover,
             selected,
             selected_soft: selected_card,
@@ -827,9 +932,9 @@ impl Emc2Theme {
             control_border: control_edge,
             control_edge,
             text,
-            text_body: hex(base.text_body),
-            text_secondary: hex(base.text_secondary),
-            text_muted: hex(base.text_muted),
+            text_body,
+            text_secondary,
+            text_muted,
             text_faint,
             accent,
             accent_light,
@@ -2131,6 +2236,35 @@ Forest|false|Graphite|#636366|#57575a|#636366|#ffffff|#e3e4e3|#4b444a|#ebeceb|#8
     }
 
     #[test]
+    fn selected_custom_theme_and_preview_drive_palette() {
+        let dark = emc2_core::generate_palette("#101014", "#ff5500", emc2_core::ThemeScheme::Dark);
+        let light =
+            emc2_core::generate_palette("#f8f8ff", "#0066cc", emc2_core::ThemeScheme::Light);
+        let custom = emc2_core::CustomTheme {
+            id: format!("custom:{}", uuid::Uuid::new_v4()),
+            name: "Custom".into(),
+            palettes: emc2_core::ThemePalettes {
+                dark: dark.clone(),
+                light: light.clone(),
+            },
+        };
+        let mut cfg = ThemeConfig {
+            custom_themes: vec![custom.clone()],
+            selected_custom_theme: Some(custom.id.clone()),
+            ..ThemeConfig::default()
+        };
+        let resolved = Emc2Theme::resolve(&cfg, true);
+        assert_eq!(resolved.bg, hex(&dark.canvas));
+        assert_eq!(resolved.accent, hex(&dark.accent));
+        assert_eq!(resolved.link, hex(&dark.link));
+        cfg.preview_palette = Some((emc2_core::ThemeScheme::Light, light.clone()));
+        let preview = Emc2Theme::resolve(&cfg, true);
+        assert!(!preview.is_dark);
+        assert_eq!(preview.bg, hex(&light.canvas));
+        assert_eq!(preview.accent, hex(&light.accent));
+    }
+
+    #[test]
     fn system_and_forced_appearance_resolve() {
         let system = ThemeConfig {
             appearance: AppearanceMode::System,
@@ -2142,7 +2276,7 @@ Forest|false|Graphite|#636366|#57575a|#636366|#ffffff|#e3e4e3|#4b444a|#ebeceb|#8
             Emc2Theme::resolve(
                 &ThemeConfig {
                     appearance: AppearanceMode::Dark,
-                    ..system
+                    ..system.clone()
                 },
                 false
             )
@@ -2152,7 +2286,7 @@ Forest|false|Graphite|#636366|#57575a|#636366|#ffffff|#e3e4e3|#4b444a|#ebeceb|#8
             !Emc2Theme::resolve(
                 &ThemeConfig {
                     appearance: AppearanceMode::Light,
-                    ..system
+                    ..system.clone()
                 },
                 true
             )

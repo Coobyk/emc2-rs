@@ -1,6 +1,7 @@
 use rune::{El, col, el, row};
 use rune_kit::{Kit, Slider};
 
+use super::theme_editor::custom_theme_card;
 use super::{card, integration_note, segmented, setting_row, switch_control};
 use crate::state::{AppState, FrameInset, ReaderToolbarMode, ReadingLayout};
 use crate::theme::{
@@ -74,6 +75,62 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                 .on_press(move |s: &mut AppState| s.theme.accent = accent),
         );
     }
+    let mut theme_rows = vec![
+        setting_row(
+            "appearance-mode-row",
+            theme,
+            "Theme mode",
+            "Follow the operating system or pin dark or light.",
+            segmented(
+                kit,
+                "appearance-mode",
+                "Theme mode",
+                &["System", "Dark", "Light"],
+                appearance_index,
+                |s, index| {
+                    s.theme.appearance = match index {
+                        1 => AppearanceMode::Dark,
+                        2 => AppearanceMode::Light,
+                        _ => AppearanceMode::System,
+                    };
+                },
+            ),
+        ),
+        setting_row(
+            "appearance-preset-row",
+            theme,
+            "Theme preset",
+            "Neutral color families tuned for mail reading.",
+            segmented(
+                kit,
+                "appearance-preset",
+                "Theme preset",
+                &["Mass / Lumen", "Graphite", "Midnight", "Forest"],
+                preset_index,
+                |s, index| {
+                    s.theme.preset = match index {
+                        1 => ThemePreset::Graphite,
+                        2 => ThemePreset::Midnight,
+                        3 => ThemePreset::Forest,
+                        _ => ThemePreset::Mass,
+                    };
+                    s.theme.selected_custom_theme = None;
+                    s.theme.preview_palette = None;
+                },
+            ),
+        )
+        .gap(28.0),
+    ];
+    if state.theme.selected_custom_theme.is_none() {
+        theme_rows.push(setting_row(
+            "accent-row",
+            theme,
+            "Accent color",
+            "Used for selection, primary actions and focus.",
+            accents,
+        ));
+    }
+
     col()
         .key("settings-appearance")
         .w_full()
@@ -83,58 +140,9 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
             theme,
             "Theme",
             "Choose the application theme and accent color.",
-            vec![
-                setting_row(
-                    "appearance-mode-row",
-                    theme,
-                    "Theme mode",
-                    "Follow the operating system or pin dark or light.",
-                    segmented(
-                        kit,
-                        "appearance-mode",
-                        "Theme mode",
-                        &["System", "Dark", "Light"],
-                        appearance_index,
-                        |s, index| {
-                            s.theme.appearance = match index {
-                                1 => AppearanceMode::Dark,
-                                2 => AppearanceMode::Light,
-                                _ => AppearanceMode::System,
-                            };
-                        },
-                    ),
-                ),
-                setting_row(
-                    "appearance-preset-row",
-                    theme,
-                    "Theme preset",
-                    "Neutral color families tuned for mail reading.",
-                    segmented(
-                        kit,
-                        "appearance-preset",
-                        "Theme preset",
-                        &["Mass / Lumen", "Graphite", "Midnight", "Forest"],
-                        preset_index,
-                        |s, index| {
-                            s.theme.preset = match index {
-                                1 => ThemePreset::Graphite,
-                                2 => ThemePreset::Midnight,
-                                3 => ThemePreset::Forest,
-                                _ => ThemePreset::Mass,
-                            };
-                        },
-                    ),
-                )
-                .gap(28.0),
-                setting_row(
-                    "accent-row",
-                    theme,
-                    "Accent color",
-                    "Used for selection, primary actions and focus.",
-                    accents,
-                ),
-            ],
+            theme_rows,
         ))
+        .child(custom_theme_card(state, theme, kit))
         .child(card(
             "appearance-layout-card",
             theme,
@@ -323,11 +331,6 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
             ],
         ))
         .child(integration_note(
-            "appearance-custom-theme-gap",
-            theme,
-            "User-authored custom themes are not implemented.",
-        ))
-        .child(integration_note(
             "appearance-material-support-gap",
             theme,
             "Window transparency depends on your system's desktop effects. The opacity control is disabled when transparency isn't available.",
@@ -337,7 +340,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
 #[cfg(test)]
 mod tests {
     use super::appearance_section;
-    use crate::state::{AppState, ShellPreferenceStore};
+    use crate::state::{AppState, CustomThemeEditorState, ShellPreferenceStore};
     use crate::theme::Emc2Theme;
     use rune::{Cx, El};
 
@@ -351,7 +354,7 @@ mod tests {
         rune::Runtime::new(
             state,
             appearance_test_view,
-            (900.0, 760.0),
+            (900.0, 1800.0),
             rune::Env::new(true, 1.0),
         )
     }
@@ -408,7 +411,9 @@ mod tests {
             "font-scale",
             "reduced-motion-switch",
             "reader-toolbar-mode",
-            "appearance-custom-theme-gap",
+            "custom-theme-library-card",
+            "new-custom-theme-button",
+            "import-custom-theme-button",
             "appearance-material-support-gap",
         ] {
             assert_key(&rt, key);
@@ -421,10 +426,13 @@ mod tests {
         rt.frame(0.0);
         let texts = element_texts(&rt);
         assert!(
-            texts
+            !texts
                 .iter()
                 .any(|text| text == "User-authored custom themes are not implemented.")
         );
+        assert!(texts.iter().any(
+            |text| text == "Create, import, export and apply complete dark and light palettes."
+        ));
         assert!(
             !texts
                 .iter()
@@ -433,6 +441,44 @@ mod tests {
         assert!(texts.iter().any(|text| {
             text.contains("hides Emc² in the system tray when the OS tray host supports it")
         }));
+    }
+
+    #[test]
+    fn custom_theme_editor_saves_selects_and_clears_preview() {
+        let mut state = AppState::demo();
+        let mut editor = CustomThemeEditorState::new_blank();
+        editor.name.replace_text("Test theme");
+        state.custom_theme_editor = Some(editor);
+        let mut rt = runtime_with_state(state);
+        rt.frame(0.0);
+        assert_key(&rt, "custom-theme-editor");
+        click_key(&mut rt, "save-custom-theme-button");
+        assert_eq!(rt.state.theme.custom_themes.len(), 1);
+        assert!(rt.state.custom_theme_editor.is_none());
+        assert!(rt.state.theme.preview_palette.is_none());
+        assert_eq!(
+            rt.state.theme.selected_custom_theme,
+            Some(rt.state.theme.custom_themes[0].id.clone())
+        );
+    }
+
+    #[test]
+    fn custom_themes_persist_in_shell_preferences() {
+        let store = ShellPreferenceStore::memory();
+        let mut state = AppState::demo();
+        state.install_shell_preferences(store.clone());
+        let mut editor = CustomThemeEditorState::new_blank();
+        editor.name.replace_text("Persisted theme");
+        let theme = editor.theme().unwrap();
+        state.theme.custom_themes = vec![theme.clone()];
+        state.theme.selected_custom_theme = Some(theme.id.clone());
+        assert!(state.persist_shell_preferences_if_changed());
+
+        let mut restored = AppState::empty();
+        restored.install_shell_preferences(store);
+        let id = theme.id.clone();
+        assert_eq!(restored.theme.custom_themes, vec![theme]);
+        assert_eq!(restored.theme.selected_custom_theme, Some(id));
     }
 
     #[test]
