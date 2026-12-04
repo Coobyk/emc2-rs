@@ -40,6 +40,8 @@ fn refuse_foreign_handled(mail: &Mail, agent_id: &str) -> MailResult<()> {
     Err(MailError::InvalidInput(
         if handled.by == MailHandledBy::Agent {
             "Another assistant marked this email handled. Only it or the user can change that."
+        } else if handled.by == MailHandledBy::Autopilot {
+            "Inbox autopilot marked this email handled. Only the user can change that."
         } else {
             "The user marked this email handled. Only the user can change that."
         }

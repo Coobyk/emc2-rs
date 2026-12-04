@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use emc2_core::{
     Account, AccountCredentials, AgentGrant, AgentProposal, AgentProposalReceipt,
     AgentProposalStatus, CalendarEvent, Commitment, ComposePreferences, Draft, DraftAttachment,
-    DraftContent, Mail, MailContentNode, MailDirection, McpSettings, OutboxRecord, OutboxState,
-    OutboxStatus, PrivacyWords, Project, ProjectDecision, RecentRecipient, Rule, SavedContact,
-    SavedView, SendPayload, StoredAccount, SyncFailure, SyncFailureKind, SyncFailurePhase,
-    SyncStatus, apply_sort_decision, embedded_attachment, image_source, parse_mail_content,
-    sort_mail_local,
+    DraftContent, Mail, MailContentNode, MailDirection, MailHandled, MailHandledBy, McpSettings,
+    OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
+    RecentRecipient, Rule, SavedContact, SavedView, SendPayload, StoredAccount, SyncFailure,
+    SyncFailureKind, SyncFailurePhase, SyncStatus, apply_sort_decision, correspondents,
+    embedded_attachment, image_source, inbox_autopilot_action, parse_mail_content, sort_mail_local,
 };
 use emc2_mail::agent::approve_agent_proposal;
 use emc2_mail::ai_sort::JevSortClient;
@@ -492,6 +492,7 @@ pub(crate) struct StateSnapshot {
     pub saved_views: Vec<SavedView>,
     pub mcp: McpSettings,
     pub compose_prefs: ComposePreferences,
+    pub inbox_autopilot: emc2_core::InboxAutopilotSettings,
     pub privacy_words: PrivacyWords,
     pub ai_sort: AiSortStatus,
     pub agent_grants: Vec<AgentGrantSummary>,
@@ -940,6 +941,7 @@ impl BackendBridge {
         state.saved_views = self.store.list_views()?;
         state.mcp = self.store.get_mcp_settings()?;
         state.compose_prefs = self.store.get_compose_preferences()?;
+        state.inbox_autopilot = self.store.get_inbox_autopilot_settings()?;
         state.privacy_words = self.store.get_privacy_words()?;
         state.ai_sort = ai_sort_status_from_store(&self.store);
         state.agent_grants = agent_grant_summaries(&self.store);
@@ -1412,6 +1414,7 @@ fn capture_state_snapshot(
         saved_views: store.list_views().ok()?,
         mcp: store.get_mcp_settings().ok()?,
         compose_prefs: store.get_compose_preferences().ok()?,
+        inbox_autopilot: store.get_inbox_autopilot_settings().ok()?,
         privacy_words: store.get_privacy_words().ok()?,
         ai_sort: ai_sort_status_from_store(store),
         agent_grants: agent_grant_summaries(store),
@@ -1587,6 +1590,17 @@ impl BackendWorker {
                 .store
                 .save_compose_preferences(&preferences)
                 .map_err(BackendError::from),
+            BackendCommand::SaveInboxAutopilotSettings(settings) => {
+                if settings.validate().is_err() {
+                    Err(BackendError(
+                        "Choose at least one low-value Inbox category, without duplicates.".into(),
+                    ))
+                } else {
+                    self.store
+                        .save_inbox_autopilot_settings(&settings)
+                        .map_err(BackendError::from)
+                }
+            }
             BackendCommand::SavePrivacyWords(words) => self
                 .store
                 .save_privacy_words(&words)
@@ -3173,6 +3187,7 @@ async fn sync_account_snapshot(
     transport: &dyn MailTransport,
     account: &StoredAccount,
 ) -> Result<usize, MailError> {
+    let had_synced = account.has_synced == Some(true);
     let mut fetched = transport.sync_inbox(account, SYNC_FETCH_LIMIT).await?;
     let rules = store.list_rules()?;
     let ai_config = ai_sort_config(store);
@@ -3187,11 +3202,13 @@ async fn sync_account_snapshot(
         None
     };
     let mut present_remote_ids = HashSet::new();
+    let mut fresh_ids = HashSet::new();
     let fetched_count = fetched.len();
     for mail in &mut fetched {
         present_remote_ids.insert(mail.remote_id.clone());
         let exists = store.get_mail(&mail.id)?.is_some();
         if !exists {
+            fresh_ids.insert(mail.id.clone());
             let decision = if let Some(client) = &ai_client {
                 client.classify_with_fallback(mail, &rules).await.0
             } else {
@@ -3203,6 +3220,39 @@ async fn sync_account_snapshot(
     }
     if fetched_count < SYNC_FETCH_LIMIT {
         store.archive_missing_received_mail(&account.account.id, &present_remote_ids)?;
+    }
+
+    // Autopilot runs only after optional AI classification has replaced the
+    // first-pass local sort, and never during the first import. It is local
+    // and reversible; provider flags stay unchanged.
+    if had_synced && !fresh_ids.is_empty() {
+        let settings = store.get_inbox_autopilot_settings()?;
+        if settings.enabled && settings.validate().is_ok() {
+            let cached = store.list_mails()?;
+            let known = correspondents(&cached);
+            for id in fresh_ids {
+                let Some(mut current) = store.get_mail(&id)? else {
+                    continue;
+                };
+                if current.account_id != account.account.id {
+                    continue;
+                }
+                let current_rules = store.list_rules()?;
+                let Some((_, reason)) =
+                    inbox_autopilot_action(&current, &current_rules, &known, &settings)
+                else {
+                    continue;
+                };
+                current.handled = Some(MailHandled {
+                    at: now_ms(),
+                    by: MailHandledBy::Autopilot,
+                    agent_id: None,
+                    agent_name: None,
+                    reason: Some(reason),
+                });
+                store.save_mail(&current)?;
+            }
+        }
     }
     store.set_last_sync(now_ms())?;
     Ok(fetched_count)
@@ -5244,5 +5294,68 @@ mod tests {
         store
             .release_attachment_hold(hold.as_deref())
             .expect("release test hold");
+    }
+    #[tokio::test]
+    async fn autopilot_skips_first_import_and_handles_only_fresh_low_value_mail() {
+        let (store, _dir) = empty_store("inbox-autopilot-sync");
+        let account = gmail_stored_account("acct-autopilot", "owner@gmail.com", "refresh");
+        store.save_account(&account).expect("save account");
+        store
+            .save_inbox_autopilot_settings(&emc2_core::InboxAutopilotSettings {
+                enabled: true,
+                tabs: vec![emc2_core::InboxTab::Newsletters],
+            })
+            .expect("save autopilot settings");
+
+        let mut first_import = account.clone();
+        first_import.has_synced = Some(false);
+        let empty_transport = MockTransport::new();
+        sync_account_snapshot(&store, &empty_transport, &first_import)
+            .await
+            .expect("first sync");
+        assert!(store.list_mails().expect("mails").is_empty());
+
+        let mut low = Mail::new(
+            "fresh-low",
+            account.account.id.clone(),
+            "remote-fresh-low",
+            "Digest",
+            "news@substack.com",
+            "owner@gmail.com",
+            "Weekly digest",
+            "weekly digest unsubscribe",
+            "weekly digest unsubscribe",
+            1,
+        );
+        low.category = emc2_core::Category::Other;
+        low.relevance = 1;
+        low.reason = "Newsletter or promotion".into();
+        low.unread = true;
+        let incoming_transport = MockTransport::with_inbox(vec![low]);
+        sync_account_snapshot(&store, &incoming_transport, &account)
+            .await
+            .expect("second sync");
+
+        let stored = store
+            .get_mail("fresh-low")
+            .expect("read mail")
+            .expect("fresh mail stored");
+        let handled = stored.handled.as_ref().expect("autopilot handled mail");
+        assert_eq!(handled.by, MailHandledBy::Autopilot);
+        assert_eq!(
+            handled.reason.as_deref(),
+            Some("Inbox autopilot: Newsletters mail")
+        );
+        assert!(stored.unread, "autopilot never changes provider read state");
+        assert!(!stored.archived, "autopilot never archives provider mail");
+
+        sync_account_snapshot(&store, &incoming_transport, &account)
+            .await
+            .expect("repeat sync");
+        let repeat = store
+            .get_mail("fresh-low")
+            .expect("read mail")
+            .expect("fresh mail stored");
+        assert_eq!(repeat.handled, stored.handled);
     }
 }

@@ -8,12 +8,12 @@ use chrono::TimeZone;
 use emc2_core::{
     Account, AgentGrant, AgentProposal, CalendarEvent, CalendarEventSource, CalendarResponse,
     Commitment, CommitmentChange, ComposePreferences, ContactImportFormat, ContactImportPreview,
-    Draft, DraftContent, DraftSummary, GmailLabel, Mail, MailSearchMatch, MailSearchResult,
-    MailSummary, McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project,
-    ProjectDecision, RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView,
-    SavedViewDefinition, SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace,
-    compile_mail_search, contact_revision, mail_summary, parse_contact_import, rules_digest,
-    sha256_hex,
+    Draft, DraftContent, DraftSummary, GmailLabel, InboxAutopilotSettings, Mail, MailSearchMatch,
+    MailSearchResult, MailSummary, McpSettings, OutboxRecord, OutboxState, OutboxStatus,
+    PrivacyWords, Project, ProjectDecision, RecentRecipient, RecentRecipientKind, Rule,
+    SavedContact, SavedView, SavedViewDefinition, SendPayload, SentCoverage, StoredAccount,
+    SyntheticDataset, Workspace, compile_mail_search, contact_revision, mail_summary,
+    parse_contact_import, rules_digest, sha256_hex,
 };
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
@@ -44,6 +44,7 @@ pub const KIND_AGENT: &str = "agent";
 pub(crate) const KIND_CALENDAR_EVENT: &str = "calendarEvent";
 pub(crate) const KIND_MCP: &str = "mcp";
 pub(crate) const KIND_COMPOSE: &str = "compose";
+pub(crate) const KIND_INBOX_AUTOPILOT: &str = "inboxAutopilot";
 pub(crate) const KIND_PRIVACY_WORDS: &str = "privacyWords";
 pub(crate) const KIND_CONFIG: &str = "config";
 pub(crate) const KIND_META: &str = "meta";
@@ -1780,6 +1781,19 @@ impl MailStore {
         preferences: &ComposePreferences,
     ) -> Result<(), StoreError> {
         self.put_record(KIND_COMPOSE, "preferences", preferences)
+    }
+
+    pub fn get_inbox_autopilot_settings(&self) -> Result<InboxAutopilotSettings, StoreError> {
+        Ok(self
+            .get_record::<InboxAutopilotSettings>(KIND_INBOX_AUTOPILOT, "settings")?
+            .unwrap_or_default())
+    }
+
+    pub fn save_inbox_autopilot_settings(
+        &self,
+        settings: &InboxAutopilotSettings,
+    ) -> Result<(), StoreError> {
+        self.put_record(KIND_INBOX_AUTOPILOT, "settings", settings)
     }
 
     pub fn get_privacy_words(&self) -> Result<PrivacyWords, StoreError> {

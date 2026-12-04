@@ -1167,6 +1167,7 @@ fn handled_notice(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bo
     let mut notice = String::from("Handled ");
     match handled.by {
         MailHandledBy::You => notice.push_str("by you "),
+        MailHandledBy::Autopilot => notice.push_str("by Inbox autopilot "),
         MailHandledBy::Agent => {
             notice.push_str("by ");
             notice.push_str(handled.agent_name.as_deref().unwrap_or("an assistant"));

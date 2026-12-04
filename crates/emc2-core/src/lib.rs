@@ -3,6 +3,7 @@
 
 pub mod content;
 pub mod fixtures;
+pub mod inbox_autopilot;
 pub mod inbox_tabs;
 pub mod privacy;
 pub mod rules;
@@ -14,6 +15,7 @@ pub mod workspace;
 
 pub use content::*;
 pub use fixtures::*;
+pub use inbox_autopilot::*;
 pub use inbox_tabs::*;
 pub use privacy::*;
 pub use rules::*;

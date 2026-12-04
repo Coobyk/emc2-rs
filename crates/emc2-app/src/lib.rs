@@ -834,6 +834,7 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.saved_views = snapshot.saved_views;
     state.mcp = snapshot.mcp;
     state.compose_prefs = snapshot.compose_prefs;
+    state.inbox_autopilot = snapshot.inbox_autopilot;
     state.privacy_words = snapshot.privacy_words;
     state.ai_sort = snapshot.ai_sort;
     state.agent_grants = snapshot.agent_grants;

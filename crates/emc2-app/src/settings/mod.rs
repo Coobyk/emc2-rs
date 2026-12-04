@@ -260,9 +260,21 @@ fn switch_control(
     checked: bool,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    switch_control_disabled(kit, key, label, checked, false, action)
+}
+
+fn switch_control_disabled(
+    kit: &Kit,
+    key: impl Into<String>,
+    label: &'static str,
+    checked: bool,
+    disabled: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
     Switch::new(checked)
         .label(label)
         .hide_label()
+        .disabled(disabled)
         .on_toggle(action)
         .build(kit)
         .key(key)

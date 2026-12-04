@@ -572,6 +572,7 @@ pub struct MailImage {
 pub enum MailHandledBy {
     You,
     Agent,
+    Autopilot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

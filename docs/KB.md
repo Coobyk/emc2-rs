@@ -109,6 +109,11 @@ still require current test receipts before being claimed for a change:
 
 - Inbox categories, Teach rules, correspondent protection and relevance use
   `emc2-core`'s sorting/rules modules. User rules outrank heuristic sorting.
+- Inbox autopilot is implemented in Rust. It is off by default, runs only
+  after classification for mail first seen after the initial import, handles
+  only lowest-relevance automated mail in explicitly enabled non-Primary
+  categories, protects pinned/important/security/ruled/correspondent mail,
+  and changes only reversible local handled state.
 - Search is exact-first, supports phrases/fields/exclusions, folds Latin
   diacritics and uses the one-Damerau typo fallback only for eligible plain
   words after exact matching fails.
@@ -139,8 +144,8 @@ pretending parity:
 - Settings → Backup has no scheduled or automatic backups; export and import
   are manual only, and the wired UI flow is covered by synthetic tests rather
   than an installed or real-account verification.
-- Inbox autopilot scheduling, external reply-provider key management and
-  scoped one-click client setup have no backend/UI contract.
+- External reply-provider key management and scoped one-click client setup
+  have no backend/UI contract.
 - Settings → About can check GitHub releases manually and verifies
   `SHA256SUMS.txt`, but there is no background auto-installer or
   self-updating binary replacement; downloading and installing an archive

@@ -18,3 +18,4 @@ key.protected
 .reference/
 *.log
 /target/
+.parity-reference/
