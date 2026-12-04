@@ -45,10 +45,16 @@ provider sync, MCP or delivery. Binary acceptance uses
 [the journey map](user-journeys.md).
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is the consolidated
-Rust CI workflow. The Electron Node CI, nightly installer and release
-workflows were removed. Rust installers, signing, notarization, automatic
-updates and automated release publication do not exist yet; do not cite
-Electron packaging proof as current evidence.
+Rust CI workflow: formatting, `cargo check`, clippy, tests, the headless scene
+listing and `cargo audit` run on Ubuntu, and a `windows-check` job runs
+`cargo check --workspace --all-targets --locked` on `windows-latest` so Windows
+resources such as `app.rc` and `assets/icon.ico` stay covered. The Electron
+Node CI and nightly installer workflows were removed.
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) is a
+manual `workflow_dispatch` release-archive builder for Linux x64, Windows x64
+and macOS arm64 that emits `SHA256SUMS.txt`; its optional `publish` input can
+create a draft GitHub release. Signing, notarization and automatic publishing
+still do not exist; do not cite Electron packaging proof as current evidence.
 
 Before pushing, commit author, committer and trailer privacy is checked with
 `bun scripts/check-commit-emails.mjs origin/main..HEAD`. Bun is a repository
@@ -86,10 +92,15 @@ secrets and block conflicting or unsupported artifacts; copying files is not
 proof of importability.
 
 Backup implementation facts are in [storage and backups](storage-and-backups.md).
-The passphrase format and restore logic are implemented and tested in
-`emc2-store`, but the current Settings UI intentionally cannot execute export
-because secure passphrase collection is not wired. Never use the database key
-as a backup passphrase substitute.
+The passphrase format, restore logic and the app-backend export, preview and
+import commands are implemented and tested, and Settings → Backup is wired
+end to end: export uses secure passphrase fields with a confirmation and a
+reveal toggle plus a save-file dialog; import uses an open-file picker, a
+secure passphrase field, a two-step preview that reports counts, missing
+accounts and a SHA-256 digest bound to a one-time token, and a separate
+confirmed merge. Passphrases are never stored; the user re-enters them for
+preview and import. Never use the database key as a backup passphrase
+substitute.
 
 ## Mail behavior retained in Rust
 
@@ -125,17 +136,22 @@ still require current test receipts before being claimed for a change:
 The Rust shell deliberately surfaces some incomplete integrations instead of
 pretending parity:
 
-- AI provider keys, assistant grant lifecycle, automation scheduling and scoped
-  client setup lack complete backend/UI contracts.
-- MCP token copy/regeneration and clipboard integration are incomplete; the
-  backend-held token is not rendered as text.
-- Remote AI sorting is not configured through the current Settings UI even
-  though the `emc2-mail` client implementation exists.
-- Encrypted backup export is not callable from the current Settings UI because
-  secure passphrase collection is not wired.
-- There is no updater, tray/background service, browser target, phone pairing
-  target, Node CLI, installer, notarized macOS distribution or automatic
-  release workflow for the Rust client.
+- Settings → Backup has no scheduled or automatic backups; export and import
+  are manual only, and the wired UI flow is covered by synthetic tests rather
+  than an installed or real-account verification.
+- Inbox autopilot scheduling, external reply-provider key management and
+  scoped one-click client setup have no backend/UI contract.
+- Settings → About can check GitHub releases manually and verifies
+  `SHA256SUMS.txt`, but there is no background auto-installer or
+  self-updating binary replacement; downloading and installing an archive
+  stays manual.
+- There is no user-authored custom theme editor, no signed or notarized
+  installer, no automatic release publication, and no browser target, phone
+  pairing target or Node CLI for the Rust client. The system-tray
+  keep-running-on-close option is best-effort and quits cleanly when no tray
+  host is available.
+- Startup inspection of a legacy Electron profile is read-only; the nested
+  `mail/` layout is not migrated automatically on startup.
 
 Treat these as gaps. Do not remove the warnings or cite removed Electron
 controls as proof.

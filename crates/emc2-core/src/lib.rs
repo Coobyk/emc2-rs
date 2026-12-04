@@ -9,6 +9,7 @@ pub mod rules;
 pub mod search;
 pub mod sorting;
 pub mod types;
+pub mod updates;
 pub mod workspace;
 
 pub use content::*;
@@ -19,4 +20,5 @@ pub use rules::*;
 pub use search::*;
 pub use sorting::*;
 pub use types::*;
+pub use updates::*;
 pub use workspace::*;

@@ -246,6 +246,25 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
             ],
         ))
         .child(card(
+            "appearance-window-card",
+            theme,
+            "Window & background",
+            "",
+            vec![setting_row(
+                "keep-running-in-tray-row",
+                theme,
+                "Keep running in system tray on close",
+                "Closing the window hides Emc² in the system tray when the OS tray host supports it; otherwise the app quits cleanly.",
+                switch_control(
+                    kit,
+                    "keep-running-in-tray-switch",
+                    "Keep running in system tray on close",
+                    state.keep_running_in_tray,
+                    |s| s.keep_running_in_tray = !s.keep_running_in_tray,
+                ),
+            )],
+        ))
+        .child(card(
             "appearance-type-card",
             theme,
             "Text and motion",
@@ -306,11 +325,131 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         .child(integration_note(
             "appearance-custom-theme-gap",
             theme,
-            "Not every appearance option persists across restarts yet; the built-in presets and accent colors are the supported choices.",
+            "User-authored custom themes are not implemented.",
         ))
         .child(integration_note(
             "appearance-material-support-gap",
             theme,
             "Window transparency depends on your system's desktop effects. The opacity control is disabled when transparency isn't available.",
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::appearance_section;
+    use crate::state::{AppState, ShellPreferenceStore};
+    use crate::theme::Emc2Theme;
+    use rune::{Cx, El};
+
+    fn appearance_test_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
+        let theme = Emc2Theme::resolve(&state.theme, true);
+        let kit = theme.to_kit();
+        appearance_section(state, &theme, &kit)
+    }
+
+    fn runtime_with_state(state: AppState) -> rune::Runtime<AppState> {
+        rune::Runtime::new(
+            state,
+            appearance_test_view,
+            (900.0, 760.0),
+            rune::Env::new(true, 1.0),
+        )
+    }
+
+    fn runtime() -> rune::Runtime<AppState> {
+        runtime_with_state(AppState::demo())
+    }
+
+    fn assert_key(rt: &rune::Runtime<AppState>, key: &str) {
+        assert!(rt.find(key).is_some(), "missing landmark {key}");
+    }
+
+    fn click_key(rt: &mut rune::Runtime<AppState>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing clickable element {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    fn element_texts(rt: &rune::Runtime<AppState>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect()
+    }
+
+    #[test]
+    fn appearance_section_keeps_existing_controls_and_adds_window_card() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        for key in [
+            "settings-appearance",
+            "appearance-theme-card",
+            "appearance-mode",
+            "appearance-preset",
+            "accent-swatch-Blue",
+            "accent-swatch-Purple",
+            "accent-swatch-Orange",
+            "accent-swatch-Green",
+            "accent-swatch-Energy",
+            "accent-swatch-Graphite",
+            "appearance-layout-card",
+            "reading-layout-control",
+            "density-control",
+            "frame-inset-control",
+            "backdrop-control",
+            "window-opacity",
+            "appearance-window-card",
+            "keep-running-in-tray-row",
+            "keep-running-in-tray-switch",
+            "appearance-type-card",
+            "font-scale",
+            "reduced-motion-switch",
+            "reader-toolbar-mode",
+            "appearance-custom-theme-gap",
+            "appearance-material-support-gap",
+        ] {
+            assert_key(&rt, key);
+        }
+    }
+
+    #[test]
+    fn integration_notes_describe_current_gaps_without_stale_persistence_claim() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        let texts = element_texts(&rt);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "User-authored custom themes are not implemented.")
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("Not every appearance option persists"))
+        );
+        assert!(texts.iter().any(|text| {
+            text.contains("hides Emc² in the system tray when the OS tray host supports it")
+        }));
+    }
+
+    #[test]
+    fn tray_switch_toggles_state_included_in_shell_preferences() {
+        let store = ShellPreferenceStore::memory();
+        let mut state = AppState::demo();
+        state.install_shell_preferences(store.clone());
+        let mut rt = runtime_with_state(state);
+        rt.frame(0.0);
+        assert!(!rt.state.keep_running_in_tray);
+
+        click_key(&mut rt, "keep-running-in-tray-switch");
+        assert!(rt.state.keep_running_in_tray);
+        assert!(rt.state.persist_shell_preferences_if_changed());
+
+        let mut restored = AppState::empty();
+        restored.install_shell_preferences(store);
+        assert!(restored.keep_running_in_tray);
+    }
 }

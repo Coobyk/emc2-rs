@@ -1,0 +1,293 @@
+name: Rust release build
+
+# Manual-only release packaging. Artifact builds are the default; creating even
+# a draft GitHub release requires explicitly setting publish to true.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag matching the workspace version, for example v0.3.0
+        required: true
+        type: string
+      publish:
+        description: Create a draft GitHub release after all platform builds succeed
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release input
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: verify
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])' > /tmp/emc2-version
+          version="$(cat /tmp/emc2-version)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Cargo.toml workspace version is not a safe release version: $version"
+            exit 1
+          fi
+          expected="v$version"
+          if [ "$INPUT_TAG" != "$expected" ]; then
+            echo "::error::Tag input '$INPUT_TAG' does not match Cargo.toml workspace version '$expected'."
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/$INPUT_TAG" >/dev/null; then
+            tag_commit="$(git rev-list -n 1 "$INPUT_TAG")"
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "::error::Existing tag '$INPUT_TAG' points at $tag_commit, not this run commit $GITHUB_SHA."
+              exit 1
+            fi
+          fi
+          if [ "$PUBLISH" = true ]; then
+            awk -v version="$version" '
+              index($0, "## " version " - ") == 1 { capture = 1; print; next }
+              capture && /^## / { exit }
+              capture { print }
+            ' CHANGELOG.md > /tmp/emc2-release-notes
+            if ! grep -q '^- ' /tmp/emc2-release-notes; then
+              echo "::error::CHANGELOG.md has no $version section with release-note entries; cannot create a draft release."
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            binary: emc2
+            extension: tar.gz
+            arch: x86_64
+          - os: windows-latest
+            platform: windows-x64
+            binary: emc2.exe
+            extension: zip
+            arch: x86_64
+          - os: macos-15
+            platform: macos-arm64
+            binary: emc2
+            extension: tar.gz
+            arch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.99.1
+      - name: Cache Cargo registry, git checkouts and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-release-${{ matrix.platform }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-release-${{ matrix.platform }}-
+      - name: Build the release binary
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          actual_arch="$(uname -m)"
+          if [ "$actual_arch" != "$EXPECTED_ARCH" ]; then
+            echo "::error::Expected runner architecture $EXPECTED_ARCH, got $actual_arch."
+            exit 1
+          fi
+          cargo build --release -p emc2-app --locked
+      - name: Package the platform archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          BINARY: ${{ matrix.binary }}
+          EXTENSION: ${{ matrix.extension }}
+        run: |
+          set -euo pipefail
+          archive="emc2-$VERSION-$PLATFORM.$EXTENSION"
+          binary_path="target/release/$BINARY"
+          stage="dist/stage"
+          test -s "$binary_path"
+          mkdir -p "$stage"
+          cp "$binary_path" "$stage/$BINARY"
+          cp LICENSE README.md "$stage/"
+          case "$EXTENSION" in
+            tar.gz)
+              tar -czf "dist/$archive" -C "$stage" .
+              ;;
+            zip)
+              powershell.exe -NoProfile -Command "Compress-Archive -Path 'dist/stage/*' -DestinationPath 'dist/$archive' -Force" > /dev/null
+              ;;
+            *)
+              echo "::error::Unsupported archive extension: $EXTENSION"
+              exit 1
+              ;;
+          esac
+          test -s "dist/$archive"
+      - name: Upload the platform artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emc2-${{ needs.verify.outputs.version }}-${{ matrix.platform }}
+          path: dist/emc2-${{ needs.verify.outputs.version }}-${{ matrix.platform }}.${{ matrix.extension }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  bundle:
+    name: Bundle release artifacts
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download the Linux artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emc2-${{ needs.verify.outputs.version }}-linux-x64
+          path: artifacts
+      - name: Download the Windows artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emc2-${{ needs.verify.outputs.version }}-windows-x64
+          path: artifacts
+      - name: Download the macOS artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emc2-${{ needs.verify.outputs.version }}-macos-arm64
+          path: artifacts
+      - name: Validate archives and generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "emc2-$VERSION-linux-x64.tar.gz"
+            "emc2-$VERSION-windows-x64.zip"
+            "emc2-$VERSION-macos-arm64.tar.gz"
+          )
+          for archive in "${expected[@]}"; do
+            path="artifacts/$archive"
+            if [ ! -f "$path" ] || [ -L "$path" ] || [ ! -s "$path" ]; then
+              echo "::error::Missing, empty or non-regular release archive: $archive"
+              exit 1
+            fi
+          done
+          (
+            cd artifacts
+            sha256sum "${expected[@]}" > SHA256SUMS.txt
+          )
+          cat artifacts/SHA256SUMS.txt
+      - name: Upload the release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emc2-${{ needs.verify.outputs.version }}-release
+          path: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    name: Create draft GitHub release
+    needs: [verify, bundle]
+    if: inputs.publish == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emc2-${{ needs.verify.outputs.version }}-release
+          path: artifacts
+      - name: Verify the release bundle
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "emc2-$VERSION-linux-x64.tar.gz"
+            "emc2-$VERSION-windows-x64.zip"
+            "emc2-$VERSION-macos-arm64.tar.gz"
+          )
+          for archive in "${expected[@]}"; do
+            path="artifacts/$archive"
+            if [ ! -f "$path" ] || [ -L "$path" ] || [ ! -s "$path" ]; then
+              echo "::error::Missing, empty or non-regular release archive: $archive"
+              exit 1
+            fi
+          done
+          (
+            cd artifacts
+            sha256sum --check SHA256SUMS.txt
+          )
+      - name: Extract release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          awk -v version="$VERSION" '
+            index($0, "## " version " - ") == 1 { capture = 1; print; next }
+            capture && /^## / { exit }
+            capture { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '^- ' release-notes.md; then
+            echo "::error::CHANGELOG.md has no $VERSION section with release-note entries."
+            exit 1
+          fi
+      - name: Create the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --draft \
+            --title "$TAG" \
+            --target "$TARGET" \
+            --notes-file release-notes.md \
+            artifacts/emc2-*.tar.gz \
+            artifacts/emc2-*.zip \
+            artifacts/SHA256SUMS.txt

@@ -13,12 +13,12 @@ pub mod theme;
 pub mod workspace;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use backend::{BackendBridge, BackendEvent, ProfileConfig, StateSnapshot, default_profile_dir};
 use emc2_core::Provider;
-use rune::{AppSpec, Color, Cx, El, TextStyle, Tx, col, el, row, text};
+use rune::{AppSpec, CloseResponse, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use state::{
     AppState, AppToast, BackendCommand, DialogKind, MailView, NavRoute, OutboxCancelCompletion,
     ReadingLayout, SettingsSection, ShellPreferenceStore, ToastKind, WorkView,
@@ -28,6 +28,20 @@ use theme::{AppearanceMode, Emc2Theme};
 static PROFILE: OnceLock<ProfileConfig> = OnceLock::new();
 static BACKEND: Mutex<Option<BackendBridge>> = Mutex::new(None);
 static NEXT_NOTICE_ID: AtomicU64 = AtomicU64::new(1 << 62);
+static TRAY: Mutex<Option<rune::Tray>> = Mutex::new(None);
+static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static PROFILE_ORIGIN: OnceLock<ProfileOrigin> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfileOrigin {
+    /// Safe synthetic startup used unless a real profile is explicitly selected.
+    #[default]
+    Demo,
+    /// The operating-system default profile selected by the `default` sentinel.
+    DefaultSentinel,
+    /// An explicitly supplied profile path.
+    ExplicitPath,
+}
 
 type SceneEntry = (&'static str, fn(&mut AppState));
 
@@ -306,9 +320,61 @@ fn settings_overlay(
 
 pub fn run() {
     install_app_icon();
-    let profile = command_line_profile();
+    let (profile, origin) = command_line_profile();
     let _ = PROFILE.set(profile);
-    rune::run(app_spec());
+    let _ = PROFILE_ORIGIN.set(origin);
+    let app = rune::App::new(app_spec())
+        .keep_running()
+        .on_close_request(emc2_close_request);
+    if !headless_requested() {
+        install_tray(&app);
+    }
+    app.run();
+}
+
+fn emc2_close_request(state: &mut AppState, tx: &mut Tx) -> CloseResponse {
+    if state.keep_running_in_tray && TRAY_AVAILABLE.load(Ordering::Relaxed) {
+        CloseResponse::Close
+    } else {
+        tx.quit();
+        CloseResponse::Defer
+    }
+}
+
+fn tray_menu() -> Vec<rune::TrayItem> {
+    vec![
+        rune::TrayItem::action("open", "Open Emc²"),
+        rune::TrayItem::Separator,
+        rune::TrayItem::action("quit", "Quit"),
+    ]
+}
+
+fn install_tray(app: &rune::App<AppState>) {
+    let handle = app.handle();
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.copy_from_slice(&[42, 103, 242, 255]);
+    }
+    let spec = rune::TraySpec::new("dev.emc2.mail", "Emc²", rune::TrayIcon::rgba(32, 32, rgba))
+        .tooltip("Emc²")
+        .menu(tray_menu());
+    match rune::Tray::new(spec, move |event| match event {
+        rune::TrayEvent::Activate { .. } => handle.open(),
+        rune::TrayEvent::Menu(id) if id == "open" => handle.open(),
+        rune::TrayEvent::Menu(id) if id == "quit" => handle.quit(),
+        rune::TrayEvent::Menu(_) => {}
+        _ => {}
+    }) {
+        Ok(tray) => {
+            TRAY_AVAILABLE.store(true, Ordering::Relaxed);
+            if let Ok(mut slot) = TRAY.lock() {
+                *slot = Some(tray);
+            }
+        }
+        Err(error) => {
+            tracing::debug!("System tray unavailable; continuing without it: {error}");
+        }
+    }
 }
 
 fn install_app_icon() {
@@ -343,7 +409,12 @@ fn init_app_state() -> AppState {
     };
     match BackendBridge::connect(&ProfileConfig::IsolatedProfile(path.clone())) {
         Ok(Some(bridge)) => match bridge.initial_state() {
-            Ok(state) => {
+            Ok(mut state) => {
+                state.profile_mode_label = match PROFILE_ORIGIN.get().copied().unwrap_or_default() {
+                    ProfileOrigin::Demo => "Demo profile".into(),
+                    ProfileOrigin::DefaultSentinel => "Default encrypted profile".into(),
+                    ProfileOrigin::ExplicitPath => "Explicit encrypted profile".into(),
+                };
                 if let Ok(mut slot) = BACKEND.lock() {
                     *slot = Some(bridge);
                 }
@@ -372,7 +443,7 @@ fn profile_error_state(message: String) -> AppState {
     state
 }
 
-fn command_line_profile() -> ProfileConfig {
+fn command_line_profile() -> (ProfileConfig, ProfileOrigin) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0;
     while index < args.len() {
@@ -385,25 +456,34 @@ fn command_line_profile() -> ProfileConfig {
         };
         if let Some(value) = value {
             if value == "default" {
-                return ProfileConfig::IsolatedProfile(default_profile_dir());
+                return (
+                    ProfileConfig::IsolatedProfile(default_profile_dir()),
+                    ProfileOrigin::DefaultSentinel,
+                );
             }
             if !value.trim().is_empty() {
-                return ProfileConfig::IsolatedProfile(PathBuf::from(value));
+                return (
+                    ProfileConfig::IsolatedProfile(PathBuf::from(value)),
+                    ProfileOrigin::ExplicitPath,
+                );
             }
         }
         index += 1;
     }
-    std::env::var("MAIL_DATA_DIR")
+    match std::env::var("MAIL_DATA_DIR")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .map(|value| {
-            if value == "default" {
-                ProfileConfig::IsolatedProfile(default_profile_dir())
-            } else {
-                ProfileConfig::IsolatedProfile(PathBuf::from(value))
-            }
-        })
-        .unwrap_or_default()
+    {
+        Some(value) if value == "default" => (
+            ProfileConfig::IsolatedProfile(default_profile_dir()),
+            ProfileOrigin::DefaultSentinel,
+        ),
+        Some(value) => (
+            ProfileConfig::IsolatedProfile(PathBuf::from(value)),
+            ProfileOrigin::ExplicitPath,
+        ),
+        None => (ProfileConfig::Demo, ProfileOrigin::Demo),
+    }
 }
 
 fn headless_requested() -> bool {
@@ -481,6 +561,13 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
     }
     for event in events {
         match event {
+            BackendEvent::SecretReadyForClipboard { label, secret } => {
+                changed = true;
+                let _copy = tx.copy_secret(secret, std::time::Duration::from_secs(90));
+                let message = format!("{label} copied to clipboard");
+                state.status_note = Some(message.clone());
+                push_backend_toast(state, ToastKind::Success, message);
+            }
             BackendEvent::GmailOAuthStarted { url } => {
                 changed = true;
                 let open = tx.open_url_then(&url, |state: &mut AppState, result, _| {
@@ -648,6 +735,62 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         BackendEvent::RemoteImageLoaded { src, result } => {
             state.receive_remote_image(&src, result);
         }
+        BackendEvent::AiSortStatusUpdated(status) => {
+            state.ai_sort = status;
+        }
+        BackendEvent::BackupExportFinished(result) => {
+            state.backup_busy = false;
+            match result {
+                Ok(digest) => {
+                    state.backup_error = None;
+                    state.backup_notice = Some(format!("Backup exported. SHA-256 {digest}"));
+                }
+                Err(error) => {
+                    state.backup_notice = None;
+                    state.backup_error = Some(error);
+                }
+            }
+        }
+        BackendEvent::BackupPreviewFinished(result) => {
+            state.backup_busy = false;
+            match result {
+                Ok(preview) => {
+                    state.backup_error = None;
+                    state.backup_notice = Some("Backup preview ready.".into());
+                    state.backup_preview = Some(preview);
+                }
+                Err(error) => {
+                    state.backup_notice = None;
+                    state.backup_error = Some(error);
+                }
+            }
+        }
+        BackendEvent::BackupImportFinished(result) => {
+            state.backup_busy = false;
+            match result {
+                Ok(message) => {
+                    state.backup_error = None;
+                    state.backup_notice = Some(message);
+                    state.backup_preview = None;
+                }
+                Err(error) => {
+                    state.backup_notice = None;
+                    state.backup_error = Some(error);
+                }
+            }
+        }
+        BackendEvent::SecretReadyForClipboard { .. } => {}
+        BackendEvent::AgentGrantNotice(result) => {
+            let (kind, message) = match result {
+                Ok(message) => (ToastKind::Success, message),
+                Err(message) => (ToastKind::Error, message),
+            };
+            state.status_note = Some(message.clone());
+            push_backend_toast(state, kind, message);
+        }
+        BackendEvent::UpdateCheckFinished(status) => {
+            state.update_status = status;
+        }
         BackendEvent::Notice { kind, message } => {
             state.status_note = Some(message.clone());
             push_backend_toast(state, kind, message);
@@ -692,6 +835,16 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.mcp = snapshot.mcp;
     state.compose_prefs = snapshot.compose_prefs;
     state.privacy_words = snapshot.privacy_words;
+    state.ai_sort = snapshot.ai_sort;
+    state.agent_grants = snapshot.agent_grants;
+    state.key_source_label = snapshot.key_source_label;
+    state.profile_mode_label = snapshot.profile_mode_label;
+    state.legacy_import_summary = snapshot.legacy_import_summary;
+    state.profile_mode_label = match PROFILE_ORIGIN.get().copied().unwrap_or_default() {
+        ProfileOrigin::Demo => "Demo profile".into(),
+        ProfileOrigin::DefaultSentinel => "Default encrypted profile".into(),
+        ProfileOrigin::ExplicitPath => "Explicit encrypted profile".into(),
+    };
     state.last_sync = snapshot.last_sync;
 }
 

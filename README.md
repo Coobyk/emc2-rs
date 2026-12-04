@@ -63,8 +63,11 @@ composer delivers it. See [local storage](docs/storage-and-backups.md#native-pro
 
 The legacy Electron implementation, its Node service and its installer/update
 workflows have been removed. This tree currently documents source builds of the
-Rust-native client. Native installers, signing and update distribution are
-separate release scope and are not recreated by the build commands above.
+Rust-native client. A manual release workflow can build unsigned per-platform
+archives with `SHA256SUMS.txt`, and Settings → About can check GitHub releases
+manually; installers, signing, notarization and automatic update distribution
+remain separate release scope and are not recreated by the build commands
+above.
 
 <!-- Keep existing README section anchors working after guide reorganizations. -->
 <a id="contents"></a>

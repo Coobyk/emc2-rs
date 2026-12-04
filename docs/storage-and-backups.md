@@ -96,12 +96,22 @@ matching connected account is required for required mail state, existing record
 IDs and active local state win, and merge does not send mail or mutate the
 provider mailbox.
 
-Important current limitation: the store and backend expose passphrase-based
-backup operations, and synthetic tests cover their format. The Settings UI
-currently states that export is intentionally not callable because secure
-passphrase collection is not wired; the direct backend command refuses to write
-a backup rather than using the database key. Do not describe the UI backup flow
-as available until that gap is closed and verified.
+The store implements the passphrase format and the app backend carries
+`ExportBackup`, `PreviewBackup` and `ImportBackup` commands. Settings →
+Backup is wired end to end: export uses secure passphrase fields with a
+confirmation and a reveal toggle and a native save-file dialog (existing files
+are never overwritten); import uses a native open-file picker, a secure
+passphrase field, a preview step that reports created/app-version counts,
+added and skipped record counts, missing accounts and a truncated SHA-256
+digest, then a token- and digest-bound confirmed merge with a `0600`
+export-file permission, the 128 MiB read limit and a SHA-256 re-check before
+merge. Passphrases are cleared after export and after a confirmed import and
+are never stored. Synthetic tests cover the format, the backend flow and the
+Settings UI command construction.
+
+Remaining limitations: backups are manual only — there is no scheduling or
+automatic export — and the wired UI flow is verified with synthetic tests,
+not an installed or real-account run.
 
 ## Backup and handling practice
 

@@ -10,6 +10,7 @@ mod privacy;
 mod sorting;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 use rune::{Color, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
@@ -37,8 +38,12 @@ struct ShortcutCapture {
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 struct SettingsUiState {
     capture: ShortcutCapture,
+    ai_sort: AiSortFormState,
+    backup: BackupFormState,
+    agent_grant: AgentGrantFormState,
     disconnect_confirm: Option<String>,
     renaming_account: Option<String>,
     rename_revealed: bool,
@@ -47,6 +52,30 @@ struct SettingsUiState {
     compose_feedback: Option<String>,
     compose_private_revealed: bool,
     privacy_feedback: Option<String>,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct AiSortFormState {
+    pub(crate) provider: String,
+    pub(crate) enabled: bool,
+    pub(crate) reveal_key: bool,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct BackupFormState {
+    pub(crate) import_path: Option<PathBuf>,
+    pub(crate) reveal_passphrase: bool,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct AgentGrantFormState {
+    pub(crate) editing_id: Option<String>,
+    pub(crate) selected_accounts: Vec<String>,
+    pub(crate) selected_tools: Vec<String>,
+    pub(crate) confirm_delete_id: Option<String>,
 }
 
 thread_local! {
@@ -864,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_backup_about_and_agents_render_honest_backend_boundaries() {
+    fn mcp_backup_about_and_agents_render_backend_boundaries() {
         for (section, keys) in [
             (
                 SettingsSection::AiAgents,
@@ -891,9 +920,14 @@ mod tests {
                 SettingsSection::Backup,
                 vec![
                     "settings-backup",
+                    "backup-export-card",
+                    "backup-export-passphrase-input",
+                    "backup-export-confirm-input",
                     "export-backup-button",
-                    "import-backup-button",
-                    "backup-critical-gap",
+                    "backup-import-card",
+                    "choose-backup-file-button",
+                    "backup-import-passphrase-input",
+                    "preview-backup-button",
                     "backup-excluded-secrets-row",
                 ],
             ),

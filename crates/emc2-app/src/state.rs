@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{Datelike, TimeZone, Utc};
@@ -619,6 +620,7 @@ struct ShellPreferenceSnapshot {
     keyboard_shortcuts_enabled: bool,
     reader_toolbar_mode: ReaderToolbarMode,
     interaction: InteractionPreferences,
+    keep_running_in_tray: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -947,6 +949,41 @@ impl std::fmt::Debug for OAuthClientInput {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiSortStatus {
+    pub enabled: bool,
+    pub provider: String,
+    pub key_present: bool,
+    pub endpoint: String,
+    pub model: String,
+    pub testing: bool,
+    pub last_error: Option<String>,
+    pub last_test_ok: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentGrantSummary {
+    pub id: String,
+    pub name: String,
+    pub account_ids: Vec<String>,
+    pub tools: Vec<String>,
+    pub created_at: String,
+}
+
+/// UI-safe backup preview facts. The token is a short-lived import capability,
+/// never an account or store secret; backup contents remain backend-only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupPreviewState {
+    pub token: String,
+    pub digest: String,
+    pub expires_at: i64,
+    pub created_at: String,
+    pub app_version: String,
+    pub added: BTreeMap<String, usize>,
+    pub skipped: BTreeMap<String, usize>,
+    pub missing_accounts: usize,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendCommand {
@@ -1014,7 +1051,50 @@ pub enum BackendCommand {
     UpdateMcp(McpSettings),
     ApproveProposal(String),
     RejectProposal(String),
-    ExportBackup,
+    SaveAiSortSettings {
+        enabled: bool,
+        provider: String,
+        api_key: Option<String>,
+    },
+    ClearAiSortKey,
+    TestAiSortSettings {
+        provider: String,
+        api_key: Option<String>,
+    },
+    ExportBackup {
+        passphrase: String,
+        path: PathBuf,
+    },
+    PreviewBackup {
+        passphrase: String,
+        path: PathBuf,
+    },
+    ImportBackup {
+        passphrase: String,
+        path: PathBuf,
+        token: String,
+        expected_sha256: String,
+    },
+    RegenerateMcpToken,
+    CopyMcpToken,
+    CreateAgentGrant {
+        name: String,
+        account_ids: Vec<String>,
+        tools: Vec<String>,
+    },
+    UpdateAgentGrant {
+        id: String,
+        name: String,
+        account_ids: Vec<String>,
+        tools: Vec<String>,
+    },
+    DeleteAgentGrant {
+        id: String,
+    },
+    RotateAgentGrantToken {
+        id: String,
+    },
+    CheckForUpdates,
     LoadRemoteImage {
         mail_id: String,
         src: String,
@@ -1051,6 +1131,11 @@ pub struct AppState {
     pub signature_edit: TextEdit,
     pub template_name_edit: TextEdit,
     pub template_body_edit: TextEdit,
+    pub backup_export_passphrase: TextEdit,
+    pub backup_export_confirm: TextEdit,
+    pub backup_import_passphrase: TextEdit,
+    pub ai_sort_api_key: TextEdit,
+    pub agent_grant_name: TextEdit,
 
     pub accounts: Vec<Account>,
     pub messages: Vec<Mail>,
@@ -1068,6 +1153,17 @@ pub struct AppState {
     pub mcp: McpSettings,
     pub compose_prefs: ComposePreferences,
     pub privacy_words: PrivacyWords,
+    pub ai_sort: AiSortStatus,
+    pub agent_grants: Vec<AgentGrantSummary>,
+    pub backup_busy: bool,
+    pub backup_notice: Option<String>,
+    pub backup_error: Option<String>,
+    pub backup_preview: Option<BackupPreviewState>,
+    pub update_status: emc2_core::updates::UpdateCheckStatus,
+    pub key_source_label: String,
+    pub profile_mode_label: String,
+    pub legacy_import_summary: Option<String>,
+    pub keep_running_in_tray: bool,
 
     pub theme: ThemeConfig,
     pub sidebar_open: bool,
@@ -1201,6 +1297,11 @@ impl AppState {
             signature_edit: TextEdit::new(""),
             template_name_edit: TextEdit::new(""),
             template_body_edit: TextEdit::new(""),
+            backup_export_passphrase: TextEdit::new(""),
+            backup_export_confirm: TextEdit::new(""),
+            backup_import_passphrase: TextEdit::new(""),
+            ai_sort_api_key: TextEdit::new(""),
+            agent_grant_name: TextEdit::new(""),
             accounts: Vec::new(),
             messages: Vec::new(),
             drafts: Vec::new(),
@@ -1222,6 +1323,17 @@ impl AppState {
             },
             compose_prefs: ComposePreferences::default(),
             privacy_words: PrivacyWords::default(),
+            ai_sort: AiSortStatus::default(),
+            agent_grants: Vec::new(),
+            backup_busy: false,
+            backup_notice: None,
+            backup_error: None,
+            backup_preview: None,
+            update_status: emc2_core::updates::UpdateCheckStatus::Idle,
+            key_source_label: "Demo synthetic data".into(),
+            profile_mode_label: "Demo profile".into(),
+            legacy_import_summary: None,
+            keep_running_in_tray: false,
             theme: ThemeConfig::default(),
             sidebar_open: true,
             sidebar_folded: BTreeSet::new(),
@@ -1305,6 +1417,7 @@ impl AppState {
             keyboard_shortcuts_enabled: self.keyboard_shortcuts_enabled,
             reader_toolbar_mode: self.reader_toolbar_mode,
             interaction: self.interaction.clone(),
+            keep_running_in_tray: self.keep_running_in_tray,
         }
     }
 
@@ -1373,6 +1486,30 @@ impl AppState {
         if let Some(value) = store.get::<f32>("font-scale") {
             self.theme.font_scale = value.clamp(0.85, 1.5);
         }
+        if let Some(value) = store.get::<String>("theme-preset")
+            && let Some(preset) = crate::theme::ThemePreset::from_stable_id(&value)
+        {
+            self.theme.preset = preset;
+        }
+        if let Some(value) = store.get::<String>("accent") {
+            self.theme.accent = crate::theme::AccentChoice::ALL
+                .into_iter()
+                .find(|accent| accent.stable_id() == value)
+                .unwrap_or(self.theme.accent);
+        }
+        if let Some(value) = store.get::<String>("backdrop") {
+            self.theme.backdrop = match value.as_str() {
+                "subtle" => crate::theme::BackdropMode::Subtle,
+                "glass" => crate::theme::BackdropMode::Glass,
+                _ => crate::theme::BackdropMode::Off,
+            };
+        }
+        if let Some(value) = store.get::<f32>("window-opacity") {
+            self.theme.window_opacity = value.clamp(0.0, 1.0);
+        }
+        if let Some(value) = store.get::<bool>("keep-running-in-tray") {
+            self.keep_running_in_tray = value;
+        }
     }
 
     pub fn persist_shell_preferences_if_changed(&mut self) -> bool {
@@ -1432,6 +1569,23 @@ impl AppState {
         );
         put(&store, "reduced-motion", &snapshot.theme.reduced_motion);
         put(&store, "font-scale", &snapshot.theme.font_scale);
+        put(&store, "theme-preset", &snapshot.theme.preset.stable_id());
+        put(&store, "accent", &snapshot.theme.accent.stable_id());
+        put(
+            &store,
+            "backdrop",
+            &match snapshot.theme.backdrop {
+                crate::theme::BackdropMode::Off => "off",
+                crate::theme::BackdropMode::Subtle => "subtle",
+                crate::theme::BackdropMode::Glass => "glass",
+            },
+        );
+        put(&store, "window-opacity", &snapshot.theme.window_opacity);
+        put(
+            &store,
+            "keep-running-in-tray",
+            &snapshot.keep_running_in_tray,
+        );
         self.saved_preferences = Some(snapshot);
         true
     }
@@ -3852,6 +4006,8 @@ impl AppState {
             || self.signature_edit.focused
             || self.template_name_edit.focused
             || self.template_body_edit.focused
+            || self.ai_sort_api_key.focused
+            || self.agent_grant_name.focused
             || self.connect_form.email.focused
             || self.connect_form.name.focused
             || self.connect_form.password.focused
@@ -4882,6 +5038,11 @@ mod tests {
         state.reading_layout = ReadingLayout::Full;
         state.frame_inset = FrameInset::Flush;
         state.single_click_open = true;
+        state.theme.preset = crate::theme::ThemePreset::Forest;
+        state.theme.accent = crate::theme::AccentChoice::Orange;
+        state.theme.backdrop = crate::theme::BackdropMode::Subtle;
+        state.theme.window_opacity = 0.42;
+        state.keep_running_in_tray = true;
         assert!(state.persist_shell_preferences_if_changed());
 
         let mut restored = AppState::empty();
@@ -4892,6 +5053,11 @@ mod tests {
         assert_eq!(restored.frame_inset, FrameInset::Flush);
         assert!(restored.single_click_open);
         assert!(restored.interaction.opening_single_click);
+        assert_eq!(restored.theme.preset, crate::theme::ThemePreset::Forest);
+        assert_eq!(restored.theme.accent, crate::theme::AccentChoice::Orange);
+        assert_eq!(restored.theme.backdrop, crate::theme::BackdropMode::Subtle);
+        assert_eq!(restored.theme.window_opacity, 0.42);
+        assert!(restored.keep_running_in_tray);
     }
 
     #[test]

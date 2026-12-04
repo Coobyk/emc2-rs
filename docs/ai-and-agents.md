@@ -20,11 +20,12 @@ subject and preview text), expects typed category/relevance/reason answers,
 requires HTTPS except for loopback development endpoints, times out requests
 and falls back to local sorting on missing-key, network or parse failures.
 
-Current shell limitation: Settings → Sorting identifies the local heuristic
-sorter and states that remote AI sorting is not configured in this build. The
-Electron-era provider-key setup and `settings.env` instructions are not active.
-Do not present remote sorting as configured until the Rust settings/backend
-contract exists and is tested.
+Settings → Sorting now configures remote AI sorting: choose a provider
+(TypeSafe, Vercel or OpenRouter), save an API key that is stored encrypted and
+never displayed again, test the connection, or clear the stored key. Remote
+sorting still falls back to the local heuristic sorter when it is disabled,
+unconfigured or failing. The Electron-era `settings.env` instructions are not
+active.
 
 ## MCP boundary
 
@@ -87,14 +88,14 @@ or delete work and never send mail.
 
 ## Current management limitations
 
-The native shell can display Agent review and exact pending proposal payloads,
-and Settings → MCP exposes the enable switch and endpoint state. However the
-current `crates/emc2-app` UI deliberately does not render fake controls for
-provider-key management, grant lifecycle, automation scheduling or scoped client
-configuration because those backend contracts are incomplete. The MCP bearer
-token is generated and held by the backend and is never displayed as text;
-endpoint copy and token regeneration need backend-owned commands and clipboard
-integration.
+The native shell can display Agent review and exact pending proposal payloads.
+Settings → MCP exposes the enable switch, endpoint state and backend-owned
+Copy token / Regenerate token actions; the bearer token goes to the clipboard
+for 90 seconds and is never rendered as text. Settings → AI and agents manages
+grant create, edit and revoke with a name, exact account scopes and the 15 tool
+scopes; creating a grant or rotating its token hands the new bearer token to
+the clipboard through the same secure-copy path. Automation scheduling and
+one-click scoped client configuration remain unimplemented.
 
 Consequently, setup instructions that mention a Node CLI, `npm run cli`,
 OpenCode one-click setup, or Electron Settings grant creation are historical.
@@ -104,9 +105,9 @@ synthetic access is not proof of a complete user setup flow.
 
 ## Client configuration shape
 
-When a valid bearer credential is available through a future supported grant
-flow, compatible Streamable HTTP clients use the loopback endpoint reported by
-the app and an Authorization header:
+Create a grant in Settings → AI and agents and keep the bearer token the
+backend copies to your clipboard. Compatible Streamable HTTP clients use the
+loopback endpoint reported by the app and an Authorization header:
 
 ```json
 {

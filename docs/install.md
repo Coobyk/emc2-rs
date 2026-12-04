@@ -2,10 +2,13 @@
 
 [Back to the README](../README.md#guides)
 
-The native Rust client is currently built and run from source. Installers,
-signing, notarization, automatic updates and release packaging for the Rust
-client are not yet published through an automated release workflow. Older
-Electron installers are historical artifacts and are not the current client.
+The native Rust client is currently built and run from source. A manual
+`workflow_dispatch` release workflow can build unsigned Linux, Windows and
+macOS archives with `SHA256SUMS.txt`, and Settings → About offers a manual
+Check for updates against GitHub releases, but installers, signing,
+notarization, automatic updates and automatic release publication are not yet
+available. Older Electron installers are historical artifacts and are not the
+current client.
 
 ## Requirements
 
@@ -85,11 +88,13 @@ the native client.
 
 ## Updating
 
-There is no Rust automatic updater. To update a source installation, fetch the
-intended revision, verify it, rebuild and keep the prior executable until the
-new one passes the [installed smoke recipe](installed-smoke.md). Do not run two
-copies against the same profile. Quit the existing app before replacing the
-executable.
+There is no Rust automatic updater. Settings → About offers a manual Check for
+updates that queries GitHub releases and verifies the matching archive against
+the release `SHA256SUMS.txt`; downloading and installing the archive stays
+manual. To update a source installation, fetch the intended revision, verify
+it, rebuild and keep the prior executable until the new one passes the
+[installed smoke recipe](installed-smoke.md). Do not run two copies against the
+same profile. Quit the existing app before replacing the executable.
 
 ## Uninstall and data
 

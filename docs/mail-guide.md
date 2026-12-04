@@ -12,9 +12,9 @@ labels visible while hiding email addresses. Back returns from an email to the
 list; immediate Forward restores that email. All cached mail remains reachable
 through the windowed list.
 
-Some settings surfaces described below (such as custom-theme authoring, remote
-AI key entry, and inbox autopilot controls) reflect target mail behavior that is
-partially unported in the current native Rust shell; see
+Some settings surfaces described below (such as custom-theme authoring and
+inbox autopilot controls) reflect target mail behavior that is not yet ported
+in the current native Rust shell; see
 [current native-shell gaps](KB.md#current-native-shell-gaps) for exact status.
 
 ### Accounts and category tabs
@@ -76,11 +76,13 @@ can be shared with another Emc² installation.
 
 ### Local and optional AI sorting
 
-Local sorting works without an AI service. Add a Jev key under Settings,
-Google and connections to classify new mail with Jev by TypeSafe AI. Sender,
-subject and up to 220 characters of preview text go to that provider, a few
-messages at a time so a first sync stays quick. A failed call names the
-provider, then falls back to local sorting for the rest of that account's sync.
+Local sorting works without an AI service. Settings, Sorting configures the
+optional remote sorter: choose a provider (TypeSafe, Vercel or OpenRouter),
+paste an API key — stored encrypted and never shown again — then Save and Test
+connection. Sender, subject and up to 220 characters of preview text go to that
+provider, a few messages at a time so a first sync stays quick. When remote
+sorting is off, unconfigured or failing, Emc² falls back to the local
+heuristic sorter.
 
 ### Inbox autopilot
 

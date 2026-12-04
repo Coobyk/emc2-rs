@@ -16,6 +16,7 @@ use emc2_core::{
     sort_mail_local,
 };
 use emc2_mail::agent::approve_agent_proposal;
+use emc2_mail::ai_sort::JevSortClient;
 use emc2_mail::{
     GOOGLE_CLIENT_ID_KEY, GOOGLE_CLIENT_SECRET_KEY, GmailOAuthConnector, GmailOAuthRequest,
     GoogleOAuthConfig, LoopbackGmailOAuth, MailError, MailResult, MailService, MailTransport,
@@ -30,7 +31,10 @@ use rune::Waker;
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, watch};
 use tokio::task::AbortHandle;
 
-use crate::state::{AppState, BackendCommand, OAuthClientInput, ToastKind};
+use crate::state::{
+    AgentGrantSummary, AiSortStatus, AppState, BackendCommand, BackupPreviewState,
+    OAuthClientInput, ToastKind,
+};
 
 const KIND_DRAFT: &str = "draft";
 const KIND_OUTBOX: &str = "outbox";
@@ -258,6 +262,16 @@ pub enum BackendEvent {
         endpoint: Option<String>,
         error: Option<String>,
     },
+    AiSortStatusUpdated(AiSortStatus),
+    BackupExportFinished(Result<String, String>),
+    BackupPreviewFinished(Result<BackupPreviewState, String>),
+    BackupImportFinished(Result<String, String>),
+    SecretReadyForClipboard {
+        label: String,
+        secret: String,
+    },
+    AgentGrantNotice(Result<String, String>),
+    UpdateCheckFinished(emc2_core::updates::UpdateCheckStatus),
     Notice {
         kind: ToastKind,
         message: String,
@@ -479,6 +493,11 @@ pub(crate) struct StateSnapshot {
     pub mcp: McpSettings,
     pub compose_prefs: ComposePreferences,
     pub privacy_words: PrivacyWords,
+    pub ai_sort: AiSortStatus,
+    pub agent_grants: Vec<AgentGrantSummary>,
+    pub key_source_label: String,
+    pub profile_mode_label: String,
+    pub legacy_import_summary: Option<String>,
     pub last_sync: Option<i64>,
 }
 
@@ -775,6 +794,7 @@ impl BackendBridge {
                         online_check,
                         online: false,
                         outbox_heartbeat_monitor: OutboxHeartbeatMonitor::default(),
+                        key_source,
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -921,6 +941,11 @@ impl BackendBridge {
         state.mcp = self.store.get_mcp_settings()?;
         state.compose_prefs = self.store.get_compose_preferences()?;
         state.privacy_words = self.store.get_privacy_words()?;
+        state.ai_sort = ai_sort_status_from_store(&self.store);
+        state.agent_grants = agent_grant_summaries(&self.store);
+        state.key_source_label = key_source_label(self.key_source).into();
+        state.profile_mode_label = "Encrypted profile".into();
+        state.legacy_import_summary = inspect_legacy_import_summary();
         state.last_sync = self.store.get_last_sync()?;
         if let Some(seconds) = state.compose_prefs.undo_send_seconds {
             state.undo_send_delay_secs = u64::from(seconds);
@@ -1128,7 +1153,241 @@ async fn complete_gmail_oauth(
     Ok(GmailOAuthCompletion::Connected { account_id: id })
 }
 
-fn capture_state_snapshot(store: &Arc<MailStore>) -> Option<StateSnapshot> {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSortConfig {
+    enabled: bool,
+    provider: String,
+    endpoint: String,
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key: Option<String>,
+}
+
+impl Default for AiSortConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "local".into(),
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: None,
+        }
+    }
+}
+
+fn ai_sort_config(store: &MailStore) -> AiSortConfig {
+    store
+        .get_config()
+        .ok()
+        .and_then(|config| config.get("ai_sort_config").cloned())
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+fn save_ai_sort_config(store: &MailStore, config: &AiSortConfig) -> Result<(), BackendError> {
+    let mut values = store.get_config()?;
+    let json = serde_json::to_string(config).map_err(|error| {
+        BackendError(format!("AI sorting settings could not be encoded: {error}"))
+    })?;
+    values.insert("ai_sort_config".into(), json);
+    store.save_config(&values).map_err(BackendError::from)
+}
+
+fn ai_sort_status(config: &AiSortConfig, testing: bool) -> AiSortStatus {
+    AiSortStatus {
+        enabled: config.enabled,
+        provider: config.provider.clone(),
+        key_present: config.api_key.as_deref().is_some_and(|key| !key.is_empty()),
+        endpoint: config.endpoint.clone(),
+        model: config.model.clone(),
+        testing,
+        last_error: None,
+        last_test_ok: None,
+    }
+}
+
+fn ai_sort_status_from_store(store: &MailStore) -> AiSortStatus {
+    ai_sort_status(&ai_sort_config(store), false)
+}
+
+fn agent_grant_summaries(store: &MailStore) -> Vec<AgentGrantSummary> {
+    store
+        .list_agent_grants()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|grant| AgentGrantSummary {
+            id: grant.id,
+            name: grant.name,
+            account_ids: grant.account_ids,
+            tools: grant
+                .tools
+                .into_iter()
+                .filter_map(|tool| {
+                    serde_json::to_value(tool)
+                        .ok()?
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .collect(),
+            created_at: chrono::DateTime::from_timestamp_millis(grant.created_at)
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn random_secret_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn parse_agent_tools(tools: Vec<String>) -> Result<Vec<emc2_core::AgentTool>, BackendError> {
+    tools
+        .into_iter()
+        .map(|tool| {
+            serde_json::from_value(serde_json::Value::String(tool.clone()))
+                .map_err(|_| BackendError(format!("Unknown agent tool `{tool}`.")))
+        })
+        .collect()
+}
+
+fn backup_preview_state(preview: emc2_store::BackupPreview) -> BackupPreviewState {
+    BackupPreviewState {
+        token: preview.token,
+        digest: preview.digest,
+        expires_at: preview.expires_at,
+        created_at: preview.report.manifest.created_at,
+        app_version: preview.report.manifest.app_version,
+        added: preview.report.added,
+        skipped: preview.report.skipped,
+        missing_accounts: preview.report.missing_accounts,
+    }
+}
+
+fn read_backup_file(path: &std::path::Path) -> Result<String, BackendError> {
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() > emc2_store::backup::BACKUP_MAX_BYTES as u64 {
+        return Err(BackendError(
+            "Backup file exceeds the 128 MiB limit.".into(),
+        ));
+    }
+    std::fs::read_to_string(path).map_err(BackendError::from)
+}
+
+fn write_backup_file(path: &std::path::Path, contents: &str) -> Result<(), BackendError> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+async fn check_updates() -> emc2_core::updates::UpdateCheckStatus {
+    use emc2_core::updates::{AppVersion, TargetPlatform, evaluate_github_release};
+    let Some(platform) = TargetPlatform::current() else {
+        return emc2_core::updates::UpdateCheckStatus::UnsupportedPlatform;
+    };
+    let current = AppVersion {
+        major: 0,
+        minor: 3,
+        patch: 0,
+    };
+    let client = match reqwest::Client::builder()
+        .user_agent(concat!("emc2/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return emc2_core::updates::UpdateCheckStatus::Failed(error.to_string()),
+    };
+    let release = match client
+        .get("https://api.github.com/repos/Coobyk/emc2-rs/releases/latest")
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+    {
+        Ok(response) => match response.text().await {
+            Ok(text) => text,
+            Err(error) => return emc2_core::updates::UpdateCheckStatus::Failed(error.to_string()),
+        },
+        Err(error) => return emc2_core::updates::UpdateCheckStatus::Failed(error.to_string()),
+    };
+    let sums = match client
+        .get("https://github.com/Coobyk/emc2-rs/releases/latest/download/SHA256SUMS.txt")
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+    {
+        Ok(response) => response.text().await.unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    match evaluate_github_release(current, platform, &release, &sums) {
+        Ok(status) => status,
+        Err(error) => emc2_core::updates::UpdateCheckStatus::Failed(error),
+    }
+}
+
+fn key_source_label(key_source: Option<KeySource>) -> &'static str {
+    match key_source {
+        Some(KeySource::Explicit) => "Explicit data key source",
+        Some(KeySource::Keyring) => "OS credential store",
+        Some(KeySource::LocalFile) => "Protected local key file",
+        Some(KeySource::Protected) => "Protected profile key",
+        Some(KeySource::LinuxLocalFallback) => "Linux local key fallback",
+        None => "Protected profile key",
+    }
+}
+
+fn inspect_legacy_import_summary() -> Option<String> {
+    static LEGACY_IMPORT_SUMMARY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LEGACY_IMPORT_SUMMARY
+        .get_or_init(inspect_legacy_import_summary_uncached)
+        .clone()
+}
+
+fn inspect_legacy_import_summary_uncached() -> Option<String> {
+    use emc2_store::{ElectronImportPlatform, ElectronImportVerdict};
+    let platform = if cfg!(target_os = "windows") {
+        ElectronImportPlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        ElectronImportPlatform::MacOS
+    } else {
+        ElectronImportPlatform::Linux
+    };
+    let legacy = dirs::data_local_dir()?.join(emc2_store::LEGACY_APP_NAME);
+    let plan = emc2_store::inspect_electron_user_data_root(&legacy, platform);
+    match plan.verdict {
+        ElectronImportVerdict::NoImportableData => None,
+        ElectronImportVerdict::ReadyWhenMasterSecretSupplied => Some(
+            "Legacy Electron data is present; import can be planned after its master secret is supplied."
+                .into(),
+        ),
+        ElectronImportVerdict::RequiresWeakeningPolicy => Some(
+            "Legacy Electron data is present; import requires an explicit Linux local-key weakening policy."
+                .into(),
+        ),
+        ElectronImportVerdict::Blocked => Some(
+            "Legacy Electron data is present, but its artifacts are incomplete or unsupported; nothing was imported."
+                .into(),
+        ),
+    }
+}
+
+fn capture_state_snapshot(
+    store: &Arc<MailStore>,
+    key_source: Option<KeySource>,
+) -> Option<StateSnapshot> {
     let workspace = store.workspace().ok()?;
     Some(StateSnapshot {
         accounts: store
@@ -1154,12 +1413,17 @@ fn capture_state_snapshot(store: &Arc<MailStore>) -> Option<StateSnapshot> {
         mcp: store.get_mcp_settings().ok()?,
         compose_prefs: store.get_compose_preferences().ok()?,
         privacy_words: store.get_privacy_words().ok()?,
+        ai_sort: ai_sort_status_from_store(store),
+        agent_grants: agent_grant_summaries(store),
+        key_source_label: key_source_label(key_source).into(),
+        profile_mode_label: "Encrypted profile".into(),
+        legacy_import_summary: inspect_legacy_import_summary(),
         last_sync: store.get_last_sync().ok()?,
     })
 }
 
 fn publish_state_snapshot(store: &Arc<MailStore>, snapshots: &Arc<Mutex<Option<StateSnapshot>>>) {
-    if let Some(mut snapshot) = capture_state_snapshot(store)
+    if let Some(mut snapshot) = capture_state_snapshot(store, None)
         && let Ok(mut slot) = snapshots.lock()
     {
         // OAuth completion publishes outside the worker and does not own the
@@ -1187,6 +1451,7 @@ struct BackendWorker {
     online_check: OnlineCheck,
     online: bool,
     outbox_heartbeat_monitor: OutboxHeartbeatMonitor,
+    key_source: Option<KeySource>,
 }
 
 impl BackendWorker {
@@ -1339,9 +1604,56 @@ impl BackendWorker {
                 return;
             }
             BackendCommand::RejectProposal(id) => self.reject_proposal(&id),
-            BackendCommand::ExportBackup => Err(BackendError(
-                "Backup export requires a user passphrase. The backup UI command does not carry one yet; no unprotected or database-key backup was written.".into(),
-            )),
+            BackendCommand::SaveAiSortSettings {
+                enabled,
+                provider,
+                api_key,
+            } => self.save_ai_sort_settings(enabled, provider, api_key),
+            BackendCommand::ClearAiSortKey => self.clear_ai_sort_key(),
+            BackendCommand::TestAiSortSettings { provider, api_key } => {
+                self.test_ai_sort_settings(provider, api_key).await;
+                return;
+            }
+            BackendCommand::ExportBackup { passphrase, path } => {
+                self.export_backup(&passphrase, &path)
+            }
+            BackendCommand::PreviewBackup { passphrase, path } => {
+                self.preview_backup(&passphrase, &path)
+            }
+            BackendCommand::ImportBackup {
+                passphrase,
+                path,
+                token,
+                expected_sha256,
+            } => self.import_backup(&passphrase, &path, &token, &expected_sha256),
+            BackendCommand::RegenerateMcpToken => {
+                self.regenerate_mcp_token().await;
+                return;
+            }
+            BackendCommand::CopyMcpToken => self.copy_mcp_token(),
+            BackendCommand::CreateAgentGrant {
+                name,
+                account_ids,
+                tools,
+            } => self.create_agent_grant(name, account_ids, tools),
+            BackendCommand::UpdateAgentGrant {
+                id,
+                name,
+                account_ids,
+                tools,
+            } => self.update_agent_grant(&id, name, account_ids, tools),
+            BackendCommand::DeleteAgentGrant { id } => self.delete_agent_grant(&id),
+            BackendCommand::RotateAgentGrantToken { id } => self.rotate_agent_grant_token(&id),
+            BackendCommand::CheckForUpdates => {
+                self.sink.emit(BackendEvent::UpdateCheckFinished(
+                    emc2_core::updates::UpdateCheckStatus::Checking,
+                ));
+                let sink = self.sink.clone();
+                tokio::spawn(async move {
+                    sink.emit(BackendEvent::UpdateCheckFinished(check_updates().await));
+                });
+                return;
+            }
             BackendCommand::LoadRemoteImage { mail_id, src } => {
                 self.load_remote_image(mail_id, src);
                 return;
@@ -2211,7 +2523,7 @@ impl BackendWorker {
     }
 
     fn publish_snapshot(&self) {
-        if let Some(mut snapshot) = capture_state_snapshot(&self.store)
+        if let Some(mut snapshot) = capture_state_snapshot(&self.store, self.key_source)
             && let Ok(mut slot) = self.snapshots.lock()
         {
             snapshot.draft_id_aliases = self.legacy_draft_aliases.clone();
@@ -2287,6 +2599,291 @@ impl BackendWorker {
         if let Some(handle) = self.mcp.take() {
             handle.shutdown().await;
         }
+    }
+
+    fn save_ai_sort_settings(
+        &mut self,
+        enabled: bool,
+        provider: String,
+        api_key: Option<String>,
+    ) -> Result<(), BackendError> {
+        let mut config = ai_sort_config(&self.store);
+        config.enabled = enabled;
+        config.provider = provider;
+        if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
+            config.api_key = Some(api_key);
+        }
+        config.endpoint = if config.provider == "local" {
+            String::new()
+        } else {
+            config.provider.clone()
+        };
+        save_ai_sort_config(&self.store, &config)?;
+        self.sink
+            .emit(BackendEvent::AiSortStatusUpdated(ai_sort_status(
+                &config, false,
+            )));
+        Ok(())
+    }
+
+    fn clear_ai_sort_key(&mut self) -> Result<(), BackendError> {
+        let mut config = ai_sort_config(&self.store);
+        config.api_key = None;
+        save_ai_sort_config(&self.store, &config)?;
+        self.sink
+            .emit(BackendEvent::AiSortStatusUpdated(ai_sort_status(
+                &config, false,
+            )));
+        Ok(())
+    }
+
+    async fn test_ai_sort_settings(&mut self, provider: String, api_key: Option<String>) {
+        let mut config = ai_sort_config(&self.store);
+        config.endpoint = if provider == "local" {
+            String::new()
+        } else {
+            provider
+        };
+        if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
+            config.api_key = Some(api_key);
+        }
+        let mut status = ai_sort_status(&config, true);
+        self.sink
+            .emit(BackendEvent::AiSortStatusUpdated(status.clone()));
+        let outcome = if config.endpoint.trim().is_empty() {
+            Err("AI sorting endpoint is not configured.".to_string())
+        } else {
+            match JevSortClient::new(config.endpoint.clone(), config.api_key.clone()) {
+                Ok(client) => {
+                    let mail = emc2_core::SyntheticDataset::demo()
+                        .messages
+                        .into_iter()
+                        .next()
+                        .expect("synthetic fixture mail");
+                    client
+                        .classify_remote(&mail)
+                        .await
+                        .map(|_| "Connection and typed response succeeded.".to_string())
+                        .map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        status.testing = false;
+        match outcome {
+            Ok(message) => status.last_test_ok = Some(message),
+            Err(error) => status.last_error = Some(error),
+        }
+        self.sink.emit(BackendEvent::AiSortStatusUpdated(status));
+    }
+
+    fn export_backup(
+        &mut self,
+        passphrase: &str,
+        path: &std::path::Path,
+    ) -> Result<(), BackendError> {
+        let event = (|| {
+            let backup = self.store.export_backup(passphrase)?;
+            write_backup_file(path, &backup.file)?;
+            Ok::<String, BackendError>(backup.sha256)
+        })();
+        let result = event.map_err(|error| error.to_string());
+        if let Err(error) = &result {
+            self.sink
+                .emit(BackendEvent::BackupExportFinished(Err(error.clone())));
+            return Err(BackendError(error.clone()));
+        }
+        self.sink.emit(BackendEvent::BackupExportFinished(result));
+        Ok(())
+    }
+
+    fn preview_backup(
+        &mut self,
+        passphrase: &str,
+        path: &std::path::Path,
+    ) -> Result<(), BackendError> {
+        let result = (|| {
+            let file = read_backup_file(path)?;
+            self.store
+                .preview_backup(&file, passphrase)
+                .map(backup_preview_state)
+                .map_err(BackendError::from)
+        })();
+        match result {
+            Ok(preview) => {
+                self.sink
+                    .emit(BackendEvent::BackupPreviewFinished(Ok(preview)));
+                Ok(())
+            }
+            Err(error) => {
+                let error = error.to_string();
+                self.sink
+                    .emit(BackendEvent::BackupPreviewFinished(Err(error.clone())));
+                Err(BackendError(error))
+            }
+        }
+    }
+
+    fn import_backup(
+        &mut self,
+        passphrase: &str,
+        path: &std::path::Path,
+        token: &str,
+        expected_sha256: &str,
+    ) -> Result<(), BackendError> {
+        let result = (|| {
+            let file = read_backup_file(path)?;
+            if !emc2_store::backup_sha256(&file).eq_ignore_ascii_case(expected_sha256) {
+                return Err(BackendError(
+                    "Backup checksum changed after preview; nothing was imported.".into(),
+                ));
+            }
+            self.store
+                .import_preview_backup(&file, passphrase, token)
+                .map_err(BackendError::from)
+        })();
+        match result {
+            Ok(report) => {
+                let message = format!(
+                    "Backup import complete: {} missing-account reference(s).",
+                    report.missing_accounts
+                );
+                self.sink
+                    .emit(BackendEvent::BackupImportFinished(Ok(message)));
+                Ok(())
+            }
+            Err(error) => {
+                let error = error.to_string();
+                self.sink
+                    .emit(BackendEvent::BackupImportFinished(Err(error.clone())));
+                Err(BackendError(error))
+            }
+        }
+    }
+
+    async fn regenerate_mcp_token(&mut self) {
+        let mut settings = self
+            .store
+            .get_mcp_settings()
+            .unwrap_or(emc2_core::McpSettings {
+                enabled: false,
+                allow_sending: false,
+                token: None,
+                endpoint: None,
+            });
+        let token = random_secret_token();
+        settings.token = Some(token.clone());
+        if let Err(error) = self.store.save_mcp_settings(&settings) {
+            self.sink.error(error);
+            return;
+        }
+        if settings.enabled {
+            self.start_mcp(settings).await;
+        } else {
+            self.publish_snapshot();
+        }
+        self.sink.emit(BackendEvent::SecretReadyForClipboard {
+            label: "MCP bearer token".into(),
+            secret: token,
+        });
+    }
+
+    fn copy_mcp_token(&mut self) -> Result<(), BackendError> {
+        let settings = self.store.get_mcp_settings()?;
+        let Some(token) = settings.token.filter(|token| !token.is_empty()) else {
+            return Err(BackendError("No MCP bearer token exists yet.".into()));
+        };
+        self.sink.emit(BackendEvent::SecretReadyForClipboard {
+            label: "MCP bearer token".into(),
+            secret: token,
+        });
+        Ok(())
+    }
+
+    fn create_agent_grant(
+        &mut self,
+        name: String,
+        account_ids: Vec<String>,
+        tools: Vec<String>,
+    ) -> Result<(), BackendError> {
+        let token = random_secret_token();
+        let grant = emc2_core::AgentGrant {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.trim().to_string(),
+            account_ids,
+            tools: parse_agent_tools(tools)?,
+            token: token.clone(),
+            created_at: now_ms(),
+        };
+        if grant.name.is_empty() {
+            return Err(BackendError("Agent grant needs a name.".into()));
+        }
+        self.store.save_agent_grant(&grant)?;
+        self.sink.emit(BackendEvent::AgentGrantNotice(Ok(format!(
+            "Agent grant `{}` created.",
+            grant.name
+        ))));
+        self.sink.emit(BackendEvent::SecretReadyForClipboard {
+            label: format!("{} agent token", grant.name),
+            secret: token,
+        });
+        Ok(())
+    }
+
+    fn update_agent_grant(
+        &mut self,
+        id: &str,
+        name: String,
+        account_ids: Vec<String>,
+        tools: Vec<String>,
+    ) -> Result<(), BackendError> {
+        let mut grant = self
+            .store
+            .list_agent_grants()?
+            .into_iter()
+            .find(|grant| grant.id == id)
+            .ok_or_else(|| BackendError("Agent grant not found.".into()))?;
+        grant.name = name.trim().to_string();
+        if grant.name.is_empty() {
+            return Err(BackendError("Agent grant needs a name.".into()));
+        }
+        grant.account_ids = account_ids;
+        grant.tools = parse_agent_tools(tools)?;
+        self.store.save_agent_grant(&grant)?;
+        self.sink.emit(BackendEvent::AgentGrantNotice(Ok(format!(
+            "Agent grant `{}` updated.",
+            grant.name
+        ))));
+        Ok(())
+    }
+
+    fn delete_agent_grant(&mut self, id: &str) -> Result<(), BackendError> {
+        self.store.delete_agent_grant(id)?;
+        self.sink.emit(BackendEvent::AgentGrantNotice(Ok(
+            "Agent grant deleted.".into()
+        )));
+        Ok(())
+    }
+
+    fn rotate_agent_grant_token(&mut self, id: &str) -> Result<(), BackendError> {
+        let mut grant = self
+            .store
+            .list_agent_grants()?
+            .into_iter()
+            .find(|grant| grant.id == id)
+            .ok_or_else(|| BackendError("Agent grant not found.".into()))?;
+        let token = random_secret_token();
+        grant.token = token.clone();
+        self.store.save_agent_grant(&grant)?;
+        self.sink.emit(BackendEvent::AgentGrantNotice(Ok(format!(
+            "Agent grant `{}` token rotated.",
+            grant.name
+        ))));
+        self.sink.emit(BackendEvent::SecretReadyForClipboard {
+            label: format!("{} agent token", grant.name),
+            secret: token,
+        });
+        Ok(())
     }
 
     async fn approve_proposal(&self, id: &str) {
@@ -2578,13 +3175,29 @@ async fn sync_account_snapshot(
 ) -> Result<usize, MailError> {
     let mut fetched = transport.sync_inbox(account, SYNC_FETCH_LIMIT).await?;
     let rules = store.list_rules()?;
+    let ai_config = ai_sort_config(store);
+    let ai_client = if ai_config.enabled
+        && ai_config
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty())
+    {
+        JevSortClient::new(ai_config.endpoint.clone(), ai_config.api_key.clone()).ok()
+    } else {
+        None
+    };
     let mut present_remote_ids = HashSet::new();
     let fetched_count = fetched.len();
     for mail in &mut fetched {
         present_remote_ids.insert(mail.remote_id.clone());
         let exists = store.get_mail(&mail.id)?.is_some();
         if !exists {
-            apply_sort_decision(mail, &sort_mail_local(mail, &rules));
+            let decision = if let Some(client) = &ai_client {
+                client.classify_with_fallback(mail, &rules).await.0
+            } else {
+                sort_mail_local(mail, &rules)
+            };
+            apply_sort_decision(mail, &decision);
         }
         store.upsert_synced_mail(mail)?;
     }
@@ -2802,7 +3415,14 @@ mod tests {
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
                 | BackendEvent::McpStatus { .. }
-                | BackendEvent::RemoteImageLoaded { .. } => {}
+                | BackendEvent::RemoteImageLoaded { .. }
+                | BackendEvent::AiSortStatusUpdated(_)
+                | BackendEvent::BackupExportFinished(_)
+                | BackendEvent::BackupPreviewFinished(_)
+                | BackendEvent::BackupImportFinished(_)
+                | BackendEvent::SecretReadyForClipboard { .. }
+                | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::UpdateCheckFinished(_) => {}
             }
         }
         assert!(saw_connect);
@@ -2918,7 +3538,14 @@ mod tests {
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
                 | BackendEvent::McpStatus { .. }
-                | BackendEvent::RemoteImageLoaded { .. } => {}
+                | BackendEvent::RemoteImageLoaded { .. }
+                | BackendEvent::AiSortStatusUpdated(_)
+                | BackendEvent::BackupExportFinished(_)
+                | BackendEvent::BackupPreviewFinished(_)
+                | BackendEvent::BackupImportFinished(_)
+                | BackendEvent::SecretReadyForClipboard { .. }
+                | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::UpdateCheckFinished(_) => {}
             }
         }
 
@@ -3170,7 +3797,14 @@ mod tests {
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
                 | BackendEvent::McpStatus { .. }
-                | BackendEvent::RemoteImageLoaded { .. } => {}
+                | BackendEvent::RemoteImageLoaded { .. }
+                | BackendEvent::AiSortStatusUpdated(_)
+                | BackendEvent::BackupExportFinished(_)
+                | BackendEvent::BackupPreviewFinished(_)
+                | BackendEvent::BackupImportFinished(_)
+                | BackendEvent::SecretReadyForClipboard { .. }
+                | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::UpdateCheckFinished(_) => {}
             }
         }
 
@@ -3234,7 +3868,14 @@ mod tests {
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
                 | BackendEvent::McpStatus { .. }
-                | BackendEvent::RemoteImageLoaded { .. } => {}
+                | BackendEvent::RemoteImageLoaded { .. }
+                | BackendEvent::AiSortStatusUpdated(_)
+                | BackendEvent::BackupExportFinished(_)
+                | BackendEvent::BackupPreviewFinished(_)
+                | BackendEvent::BackupImportFinished(_)
+                | BackendEvent::SecretReadyForClipboard { .. }
+                | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::UpdateCheckFinished(_) => {}
             }
         }
 
@@ -3473,7 +4114,14 @@ mod tests {
                 | BackendEvent::OutboxUpdated(_)
                 | BackendEvent::GmailOAuthCancelled
                 | BackendEvent::McpStatus { .. }
-                | BackendEvent::RemoteImageLoaded { .. } => {}
+                | BackendEvent::RemoteImageLoaded { .. }
+                | BackendEvent::AiSortStatusUpdated(_)
+                | BackendEvent::BackupExportFinished(_)
+                | BackendEvent::BackupPreviewFinished(_)
+                | BackendEvent::BackupImportFinished(_)
+                | BackendEvent::SecretReadyForClipboard { .. }
+                | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::UpdateCheckFinished(_) => {}
             }
         }
 

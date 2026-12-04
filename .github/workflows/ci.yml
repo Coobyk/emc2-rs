@@ -110,3 +110,32 @@ jobs:
         with:
           tool: cargo-audit@0.23.0
       - run: cargo audit
+
+  windows-check:
+    name: Windows cargo check
+    needs: budget
+    if: needs.budget.outputs.ok == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.99.1
+      - name: Cache Cargo registry, git checkouts and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-${{ runner.os }}-check-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-check-
+      - name: Check the workspace on Windows
+        shell: bash
+        run: cargo check --workspace --all-targets --locked
