@@ -213,6 +213,7 @@ fn window_control_dot(
         .size(12.0, 12.0)
         .radius(6.0)
         .fill(if inactive { inactive_color } else { color })
+        .border(0.5, Color::BLACK.alpha(0.18))
         .focusable(true)
         .on_press_tx(move |_: &mut AppState, tx: &mut rune::Tx| action(tx))
 }

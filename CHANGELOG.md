@@ -41,6 +41,7 @@ unversioned history without treating it as a release record.
 - Closing the native window now always keeps the app running in the background like the Electron shell; macOS has no status-bar tray, while Windows/Linux use the tray only to reopen or explicitly quit. The non-original tray toggle was removed, and accent choices now include Pink in the original order.
 - The Windows/Linux status-bar tray now uses the application artwork resized like the Electron tray rather than a solid placeholder color.
 - Inactive drawn window-control dots now use the original theme-dependent inactive color tokens.
+- Drawn window-control dots now carry the original half-point inner edge.
 - Appearance settings now include the Electron window-controls choices on Windows/Linux: drawn macOS-style close/minimize/maximize controls on either side or system caption buttons. The native shell uses a 52-point draggable titlebar, reserves the correct caption insets, updates button labels for maximized windows and follows the system reduced-motion setting rather than a non-original manual switch; the non-original appearance sliders for text size and motion were removed while the original keyboard text-size shortcuts remain.
 - Theme-library editing, duplication, export and deletion now operate on the selected custom theme instead of duplicating every saved theme in a separate list.
 - Notification sanitization now applies the original UTF-16 code-unit truncation limits, including astral-character edge behavior.
