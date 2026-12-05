@@ -1462,7 +1462,9 @@ fn trimmed_len(value: &str) -> usize {
 }
 
 fn valid_date_only(value: &str) -> bool {
-    NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .is_some_and(|date| date.year() >= 1970)
 }
 
 pub fn validate_commitment_text(text: &str) -> Result<String, String> {
@@ -2136,6 +2138,9 @@ fn parse_local_event_time(
     time: &str,
     unambiguous: bool,
 ) -> Option<chrono::DateTime<Local>> {
+    if !valid_date_only(date) {
+        return None;
+    }
     let naive =
         chrono::NaiveDateTime::parse_from_str(&format!("{date}T{time}:00"), "%Y-%m-%dT%H:%M:%S")
             .ok()?;
