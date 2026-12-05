@@ -989,6 +989,7 @@ pub struct TeachForm {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalendarEventForm {
     pub creation_id: String,
+    baseline: emc2_core::EventFields,
     pub event_id: Option<String>,
     pub revision: Option<u32>,
     pub all_day: bool,
@@ -1020,6 +1021,7 @@ impl CalendarEventForm {
     ) -> Self {
         Self {
             creation_id,
+            baseline: fields.clone(),
             event_id,
             revision,
             all_day: fields.all_day,
@@ -1058,6 +1060,10 @@ impl CalendarEventForm {
             account_id: self.account_id.clone().unwrap_or_default(),
             source_mail_id: self.source_mail_id.clone(),
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.fields() != self.baseline
     }
 }
 
@@ -1581,6 +1587,7 @@ pub struct AppState {
     pub undo_send_delay_secs: u64,
     pub reader_toolbar_mode: ReaderToolbarMode,
     pub dialog: Option<DialogKind>,
+    pub close_confirmation_open: bool,
     pub today_filter: TodayFilter,
     pub selected_commitment_id: Option<String>,
     pub selected_project_id: Option<String>,
@@ -1780,6 +1787,7 @@ impl AppState {
             undo_send_delay_secs: 10,
             reader_toolbar_mode: ReaderToolbarMode::CompactOneRow,
             dialog: None,
+            close_confirmation_open: false,
             today_filter: TodayFilter::Open,
             selected_commitment_id: None,
             selected_project_id: None,
@@ -3930,6 +3938,7 @@ impl AppState {
             });
             if form.lost_account {
                 form.account_id = None;
+                form.baseline.account_id.clear();
             }
         }
     }
@@ -4798,6 +4807,23 @@ impl AppState {
 
     pub fn drain_pending_commands(&mut self) -> Vec<BackendCommand> {
         std::mem::take(&mut self.pending_commands)
+    }
+
+    pub fn close_guarded_unsaved_work(&self) -> bool {
+        let compose_dirty = self.compose.as_ref().is_some_and(|compose| {
+            compose.save_status == "Unsaved changes"
+                || compose.send_frozen()
+                || compose
+                    .draft_id
+                    .as_ref()
+                    .and_then(|id| self.drafts.iter().find(|draft| &draft.id == id))
+                    .is_some_and(|draft| draft.send_unknown)
+        });
+        compose_dirty
+            || self
+                .calendar_event_form
+                .as_ref()
+                .is_some_and(|form| form.is_dirty())
     }
 
     fn action_mail_id(&self) -> Option<String> {

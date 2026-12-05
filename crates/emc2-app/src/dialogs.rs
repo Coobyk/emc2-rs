@@ -3383,6 +3383,59 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
     )
 }
 
+fn close_close_confirmation(s: &mut AppState) {
+    s.close_confirmation_open = false;
+}
+
+fn close_confirmation_dialog(theme: &Emc2Theme, kit: &Kit) -> El {
+    let body = col()
+        .key("close-confirmation-body")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(
+            text("Unsaved draft or event changes are still being preserved. Closing now can lose work that has not finished saving.")
+                .font(kit.ty.ui_medium)
+                .color(theme.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("close-confirmation-actions")
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Keep editing")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(close_close_confirmation)
+                        .build(kit)
+                        .key("close-confirmation-stay"),
+                )
+                .child(
+                    Button::new("Close anyway")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut AppState, tx: &mut rune::Tx| {
+                            s.close_confirmation_open = false;
+                            tx.close_window();
+                        })
+                        .build(kit)
+                        .key("close-confirmation-close"),
+                ),
+        );
+    dialog_frame_with_close(
+        "close-confirmation-dialog",
+        "Close Emc²?",
+        430.0,
+        theme,
+        kit,
+        close_close_confirmation,
+        body,
+    )
+}
+
 pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> {
     let mut overlays = Vec::new();
     if let Some(composer) = compose::view_composer_overlay(state, theme, kit) {
@@ -3410,6 +3463,9 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
         };
         overlays.push(element);
         overlays.extend(dialog_layer);
+    }
+    if state.close_confirmation_open {
+        overlays.push(close_confirmation_dialog(theme, kit));
     }
     if !state.toasts.is_empty() {
         overlays.push(toast_stack(state, theme, kit));

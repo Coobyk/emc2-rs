@@ -380,8 +380,13 @@ pub fn run() {
     app.run();
 }
 
-fn emc2_close_request(_state: &mut AppState, _tx: &mut Tx) -> CloseResponse {
-    CloseResponse::Close
+fn emc2_close_request(state: &mut AppState, _tx: &mut Tx) -> CloseResponse {
+    if state.close_guarded_unsaved_work() {
+        state.close_confirmation_open = true;
+        CloseResponse::Defer
+    } else {
+        CloseResponse::Close
+    }
 }
 
 fn tray_menu() -> Vec<rune::TrayItem> {
@@ -1512,5 +1517,28 @@ mod tests {
                 .iter()
                 .any(|pixel| pixel[..3] != [42, 103, 242])
         );
+    }
+    #[test]
+    fn close_guard_detects_dirty_event_form() {
+        let mut state = AppState::empty();
+        state.open_new_calendar_event();
+        assert!(!state.close_guarded_unsaved_work());
+        state
+            .calendar_event_form
+            .as_mut()
+            .expect("form")
+            .title
+            .replace_text("Changed");
+        assert!(state.close_guarded_unsaved_work());
+    }
+
+    #[test]
+    fn close_guard_ignores_saved_event_form() {
+        let mut state = AppState::empty();
+        state.open_new_calendar_event();
+        let form = state.calendar_event_form.as_mut().expect("form");
+        form.title.replace_text("Changed");
+        form.title.replace_text("");
+        assert!(!state.close_guarded_unsaved_work());
     }
 }

@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Guard the native window close path when an event form has unapplied edits or a compose draft/send is unresolved, and offer an explicit close-anyway confirmation.
 - Agent grants now expose Advanced manual OpenCode setup with the original scoped `mcp.emc2` config shape; the backend copies the credential-bearing config through the secure clipboard path without rendering the secret.
 - Local MCP now uses the original fixed loopback endpoint port and keeps `/mcp` in the reported endpoint consistently across server restarts, so client configuration remains stable.
 - Mail read/sort/Gmail-label controls are now consolidated in the toolbar filter popover like Electron, including the account-scoped privacy-safe label dropdown, instead of being duplicated in the mail rails.
