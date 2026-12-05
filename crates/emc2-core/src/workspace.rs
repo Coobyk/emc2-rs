@@ -302,6 +302,62 @@ pub enum CalendarEventSource {
     Google,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleCalendarInfo {
+    pub id: String,
+    pub name: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GoogleCalendarError {
+    NeedsConsent,
+    ApiDisabled,
+    SyncFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleCalendarConnection {
+    pub account_id: String,
+    pub access: bool,
+    pub free_busy_access: bool,
+    pub generation: String,
+    pub calendars: Vec<GoogleCalendarInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<GoogleCalendarError>,
+}
+
+pub const GOOGLE_CALENDAR_EVENT_SCOPES: [&str; 2] = [
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+];
+pub const GOOGLE_CALENDAR_FREEBUSY_SCOPE: &str =
+    "https://www.googleapis.com/auth/calendar.freebusy";
+
+pub fn google_calendar_access(scope: Option<&str>) -> bool {
+    let granted: HashSet<&str> = scope.unwrap_or_default().split_whitespace().collect();
+    GOOGLE_CALENDAR_EVENT_SCOPES
+        .iter()
+        .all(|scope| granted.contains(scope))
+}
+
+pub fn google_freebusy_access(scope: Option<&str>) -> bool {
+    let granted: HashSet<&str> = scope.unwrap_or_default().split_whitespace().collect();
+    [
+        "calendar",
+        "calendar.readonly",
+        "calendar.freebusy",
+        "calendar.events.freebusy",
+    ]
+    .iter()
+    .any(|value| granted.contains(format!("https://www.googleapis.com/auth/{value}").as_str()))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {
@@ -3252,5 +3308,27 @@ New,new@example.com
         );
         assert!(reject_duplicate_contact(&existing, "a", "OLD@example.com", None).is_err());
         assert!(validate_contact_fields("Ada", "ada@example.com").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod google_calendar_scope_tests {
+    use super::*;
+
+    #[test]
+    fn google_calendar_scope_checks_match_original_grant_rules() {
+        let event_scope = GOOGLE_CALENDAR_EVENT_SCOPES.join(" ");
+        assert!(google_calendar_access(Some(&format!(
+            "https://www.googleapis.com/auth/gmail.modify {event_scope}"
+        ))));
+        assert!(!google_calendar_access(Some(
+            "https://www.googleapis.com/auth/calendar.events"
+        )));
+        assert!(!google_calendar_access(None));
+        assert!(google_freebusy_access(Some(
+            "https://www.googleapis.com/auth/calendar.readonly"
+        )));
+        assert!(google_freebusy_access(Some(GOOGLE_CALENDAR_FREEBUSY_SCOPE)));
+        assert!(!google_freebusy_access(Some(&event_scope)));
     }
 }

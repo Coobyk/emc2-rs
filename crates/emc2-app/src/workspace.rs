@@ -1726,6 +1726,104 @@ fn make_local_session(state: &AppState) -> Option<CalendarEvent> {
     })
 }
 
+fn google_calendar_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let accounts: Vec<_> = state
+        .accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, account)| account.provider == emc2_core::Provider::Gmail)
+        .collect();
+    if accounts.is_empty() {
+        return el().key("google-calendar-empty").h(0.0).a11y_hidden();
+    }
+    let mut section = col()
+        .key("google-calendar")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .border(1.0, theme.line)
+        .child(heading("Google Calendar", theme))
+        .child(faint(
+            "Optional read sync. First Sync uses up to 20 Google-selected calendars. Choose Sync for each month. Synced events are read-only. Access connection is implemented; calendar synchronization is not yet implemented.",
+            theme,
+        ));
+    for (index, account) in accounts {
+        let connection = state
+            .google_calendars
+            .iter()
+            .find(|value| value.account_id == account.id);
+        let status = if connection
+            .is_some_and(|value| value.error == Some(emc2_core::GoogleCalendarError::ApiDisabled))
+        {
+            "Calendar API disabled"
+        } else if connection.is_some_and(|value| value.access) {
+            "Connected"
+        } else if connection.is_some() {
+            "Needs consent"
+        } else {
+            "Not connected"
+        };
+        let account_id = account.id.clone();
+        let label = state.display_text(&crate::shell::account_label(state, index, account), None);
+        let mut row_el = row()
+            .key(format!("google-calendar-account-{}", account.id))
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text(label)
+                    .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                    .color(theme.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(neutral_badge(status, theme));
+        if state.google_configured {
+            row_el = row_el.child(
+                Button::new(if connection.is_some() {
+                    "Reconnect Google Calendar"
+                } else {
+                    "Connect Google Calendar"
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(state.google_calendar_connect_pending.is_some())
+                .on_press(move |s: &mut AppState| {
+                    s.google_calendar_connect_pending = Some(account_id.clone());
+                    s.pending_commands
+                        .push(BackendCommand::ConnectGoogleCalendar(account_id.clone()));
+                    s.status_note = Some("Finish Google sign-in in the browser.".into());
+                })
+                .build(kit)
+                .key(format!("connect-google-calendar-{}", account.id)),
+            );
+        }
+        section = section.child(row_el);
+        if !state.google_configured {
+            section = section.child(faint(
+                "Save your Google client ID and secret in Settings, Google and connections.",
+                theme,
+            ));
+        }
+        if status == "Calendar API disabled" {
+            section = section.child(muted(
+                "Enable Google Calendar API in your Google Cloud project, then reconnect Google Calendar.",
+                theme,
+            ));
+        }
+        if status == "Needs consent" {
+            section = section.child(faint(
+                "Reconnect and grant both calendar permissions. Gmail reconnect can remove calendar access.",
+                theme,
+            ));
+        }
+    }
+    section
+}
+
 fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let selected = state.selected_calendar_day.clone();
     let entries = calendar_entries(
@@ -1786,6 +1884,7 @@ fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .gap(12.0)
                 .child(title(format!("Agenda · {selected}"), theme))
                 .child(mutation_lifecycle_notice(theme))
+                .child(google_calendar_section(state, theme, kit))
                 .child(
                     row()
                         .key("calendar-actions")
@@ -2422,6 +2521,38 @@ mod tests {
         assert!(rt.find("work-session-controls-cal-5").is_some());
         assert!(rt.find("finish-session-cal-5").is_some());
         assert!(rt.find("remove-session-cal-5").is_some());
+    }
+
+    #[test]
+    fn calendar_google_connection_control_queues_targeted_reconsent() {
+        let mut rt = runtime_for(WorkView::Calendar);
+        rt.update(|state, _| {
+            state.google_configured = true;
+        });
+        rt.frame(0.0);
+        let account = rt
+            .state
+            .accounts
+            .iter()
+            .find(|account| account.provider == emc2_core::Provider::Gmail)
+            .expect("demo includes a Gmail account")
+            .id
+            .clone();
+        landmarks(&mut rt, &["google-calendar"]);
+        let key = format!("connect-google-calendar-{account}");
+        assert!(rt.find(&key).is_some(), "missing {key}");
+        let (x, y) = rt.find(&key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::ConnectGoogleCalendar(id) if id == &account
+        )));
+        assert_eq!(
+            rt.state.google_calendar_connect_pending.as_deref(),
+            Some(account.as_str())
+        );
     }
 
     #[test]

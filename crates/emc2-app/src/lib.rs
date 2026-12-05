@@ -720,10 +720,15 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
     match event {
         BackendEvent::ConnectAccountFinished { error } => {
             state.connect_form.pending = false;
+            let calendar_connect = state.google_calendar_connect_pending.take().is_some();
             match error {
                 Some(error) => {
                     state.connect_form.error = Some(error.clone());
-                    state.status_note = Some("Account connection failed.".into());
+                    state.status_note = Some(if calendar_connect {
+                        "Google Calendar connection failed.".into()
+                    } else {
+                        "Account connection failed.".into()
+                    });
                     if state.dialog != Some(DialogKind::ConnectAccount) {
                         push_backend_toast(state, ToastKind::Error, error);
                     }
@@ -733,7 +738,11 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     if state.dialog == Some(DialogKind::ConnectAccount) {
                         state.dialog = None;
                     }
-                    state.status_note = Some("Account connected. Syncing mail…".into());
+                    state.status_note = Some(if calendar_connect {
+                        "Google Calendar connected.".into()
+                    } else {
+                        "Account connected. Syncing mail…".into()
+                    });
                 }
             }
         }
@@ -1023,6 +1032,7 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.projects = snapshot.projects;
     state.decisions = snapshot.decisions;
     state.calendar_events = snapshot.calendar_events;
+    state.google_calendars = snapshot.google_calendars;
     state.contacts = snapshot.contacts;
     state.recent_recipients = snapshot.recent_recipients;
     state.proposals = snapshot.proposals;

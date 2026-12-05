@@ -501,6 +501,7 @@ pub(crate) struct StateSnapshot {
     pub projects: Vec<Project>,
     pub decisions: Vec<ProjectDecision>,
     pub calendar_events: Vec<CalendarEvent>,
+    pub google_calendars: Vec<emc2_core::GoogleCalendarConnection>,
     pub contacts: Vec<SavedContact>,
     pub recent_recipients: Vec<RecentRecipient>,
     pub proposals: Vec<AgentProposal>,
@@ -1032,6 +1033,36 @@ fn merge_google_oauth_config(
     Ok((config, dirty.then_some(merged)))
 }
 
+fn save_google_calendar_access(
+    store: &MailStore,
+    account_id: &str,
+    scope: Option<&str>,
+    requested: bool,
+) -> Result<(), String> {
+    let old: Option<emc2_core::GoogleCalendarConnection> = store
+        .get_record("googleCalendar", account_id)
+        .map_err(|error| format!("Unable to read Google Calendar access: {error}"))?;
+    let access = emc2_core::google_calendar_access(scope);
+    if old.is_none() && !requested && !access {
+        return Ok(());
+    }
+    let connection = emc2_core::GoogleCalendarConnection {
+        account_id: account_id.into(),
+        access,
+        free_busy_access: emc2_core::google_freebusy_access(scope),
+        generation: uuid::Uuid::new_v4().to_string(),
+        calendars: old
+            .as_ref()
+            .map(|value| value.calendars.clone())
+            .unwrap_or_default(),
+        selected_ids: old.as_ref().and_then(|value| value.selected_ids.clone()),
+        error: (!access).then_some(emc2_core::GoogleCalendarError::NeedsConsent),
+    };
+    store
+        .put_record("googleCalendar", account_id, &connection)
+        .map_err(|error| format!("Unable to save Google Calendar access: {error}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn complete_gmail_oauth(
     store: Arc<MailStore>,
@@ -1045,6 +1076,7 @@ async fn complete_gmail_oauth(
     config_to_save: Option<BTreeMap<String, String>>,
     reconsent_account_id: Option<String>,
     existing_refresh_token: Option<String>,
+    calendar: bool,
     flow_state: Arc<GmailOAuthFlowState>,
 ) -> Result<GmailOAuthCompletion, String> {
     let browser_sink = sink.clone();
@@ -1054,6 +1086,7 @@ async fn complete_gmail_oauth(
                 config: oauth_config,
                 login_hint: email_hint.clone(),
                 existing_refresh_token,
+                calendar,
             },
             Box::new(move |url| {
                 browser_sink.emit(BackendEvent::GmailOAuthStarted { url });
@@ -1174,6 +1207,7 @@ async fn complete_gmail_oauth(
     if flow_state.is_cancelled() {
         return Ok(GmailOAuthCompletion::Cancelled);
     }
+    let oauth_scope = outcome.scope.clone();
     let validation = service.transport().validate_account(&account).await;
     if flow_state.is_cancelled() {
         return Ok(GmailOAuthCompletion::Cancelled);
@@ -1184,6 +1218,7 @@ async fn complete_gmail_oauth(
     store
         .save_account(&account)
         .map_err(|error| format!("The account could not be saved locally: {error}"))?;
+    save_google_calendar_access(&store, &id, oauth_scope.as_deref(), calendar)?;
     publish_state_snapshot(&store, &snapshots);
     Ok(GmailOAuthCompletion::Connected { account_id: id })
 }
@@ -1472,6 +1507,7 @@ fn capture_state_snapshot(
         projects: workspace.projects,
         decisions: workspace.decisions,
         calendar_events: store.list_calendar_events().ok()?,
+        google_calendars: store.list_records("googleCalendar").ok()?,
         contacts: store.list_contacts().ok()?,
         recent_recipients: store.list_recent_recipients(None).ok()?,
         proposals: workspace.proposals,
@@ -1637,6 +1673,20 @@ impl BackendWorker {
                 )
                 .await;
                 return;
+            }
+            BackendCommand::ConnectGoogleCalendar(account_id) => {
+                let account = self.store.get_account(&account_id).ok().flatten();
+                if account
+                    .as_ref()
+                    .is_none_or(|account| account.account.provider != emc2_core::Provider::Gmail)
+                {
+                    self.sink.emit(BackendEvent::ConnectAccountFinished {
+                        error: Some("Choose a connected Gmail account.".into()),
+                    });
+                } else if let Some(account) = account {
+                    self.start_gmail_oauth(Some(account.account.email), None, None, true);
+                }
+                Ok(())
             }
             BackendCommand::CancelGmailOAuth => {
                 self.cancel_gmail_oauth();
@@ -2243,6 +2293,7 @@ impl BackendWorker {
                 (!email_trimmed.is_empty()).then(|| email_trimmed.to_string()),
                 name,
                 oauth,
+                false,
             );
             return;
         }
@@ -2368,6 +2419,7 @@ impl BackendWorker {
         email_hint: Option<String>,
         name: Option<String>,
         oauth: Option<OAuthClientInput>,
+        calendar: bool,
     ) {
         let finish = |error: Option<String>| {
             self.sink
@@ -2437,6 +2489,7 @@ impl BackendWorker {
                 config_to_save,
                 reconsent_account_id,
                 existing_refresh_token,
+                calendar,
                 completion_state,
             )
             .await;
@@ -2593,6 +2646,7 @@ impl BackendWorker {
                     session.delete_record("calendarEvent", &event.id)?;
                 }
             }
+            session.delete_record("googleCalendar", id)?;
             session.delete_record("coverage", id)?;
             for mut grant in session.list_records::<AgentGrant>("agent")? {
                 if grant.account_ids.iter().any(|account| account == id) {
@@ -3966,8 +4020,10 @@ mod tests {
     struct FakeGmailOAuth {
         email: String,
         refresh_token: Option<String>,
+        scope: Option<String>,
         error: Option<String>,
         authorization_urls: Mutex<Vec<String>>,
+        calendar_requests: Mutex<Vec<bool>>,
     }
 
     impl FakeGmailOAuth {
@@ -3975,8 +4031,10 @@ mod tests {
             Self {
                 email: email.into(),
                 refresh_token: Some(refresh_token.into()),
+                scope: None,
                 error: None,
                 authorization_urls: Mutex::new(Vec::new()),
+                calendar_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -3984,8 +4042,10 @@ mod tests {
             Self {
                 email: "unused@example.com".into(),
                 refresh_token: None,
+                scope: None,
                 error: Some("Google sign-in was cancelled.".into()),
                 authorization_urls: Mutex::new(Vec::new()),
+                calendar_requests: Mutex::new(Vec::new()),
             }
         }
     }
@@ -3993,10 +4053,14 @@ mod tests {
     impl GmailOAuthConnector for FakeGmailOAuth {
         fn connect<'a>(
             &'a self,
-            _request: GmailOAuthRequest,
+            request: GmailOAuthRequest,
             on_authorization_url: Box<dyn FnOnce(String) + Send>,
         ) -> emc2_mail::provider::BoxFuture<'a, MailResult<GmailOAuthOutcome>> {
             Box::pin(async move {
+                self.calendar_requests
+                    .lock()
+                    .expect("calendar request lock")
+                    .push(request.calendar);
                 on_authorization_url(
                     "https://accounts.google.com/o/oauth2/v2/auth?synthetic=1".into(),
                 );
@@ -4009,6 +4073,7 @@ mod tests {
                 } else {
                     Ok(GmailOAuthOutcome {
                         email: self.email.clone(),
+                        scope: self.scope.clone(),
                         refresh_token: self.refresh_token.clone(),
                     })
                 }
@@ -4071,6 +4136,7 @@ mod tests {
                     email: request
                         .login_hint
                         .unwrap_or_else(|| "owner@gmail.com".into()),
+                    scope: None,
                     refresh_token: request.existing_refresh_token,
                 })
             })
@@ -4356,6 +4422,68 @@ mod tests {
     }
 
     #[test]
+    fn connect_google_calendar_uses_targeted_calendar_oauth() {
+        let (store, dir) = empty_store("google-calendar-targeted-oauth");
+        store
+            .save_account(&gmail_stored_account(
+                "acct-gmail",
+                "owner@gmail.com",
+                "existing-refresh-token",
+            ))
+            .expect("save Gmail account");
+        store
+            .save_config(&BTreeMap::from([
+                (
+                    GOOGLE_CLIENT_ID_KEY.into(),
+                    "synthetic-client.apps.googleusercontent.com".into(),
+                ),
+                (
+                    GOOGLE_CLIENT_SECRET_KEY.into(),
+                    "synthetic-client-secret".into(),
+                ),
+            ]))
+            .expect("save OAuth config");
+        let mut oauth = FakeGmailOAuth::success("owner@gmail.com", "synthetic-refresh-token");
+        oauth.scope = Some(format!(
+            "https://www.googleapis.com/auth/gmail.modify {} {}",
+            emc2_core::GOOGLE_CALENDAR_EVENT_SCOPES.join(" "),
+            emc2_core::GOOGLE_CALENDAR_FREEBUSY_SCOPE
+        ));
+        let oauth = Arc::new(oauth);
+        let bridge = BackendBridge::with_shared_store_and_oauth(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+            oauth.clone(),
+        );
+
+        bridge
+            .send(BackendCommand::ConnectGoogleCalendar("acct-gmail".into()))
+            .expect("calendar connect command accepted");
+        wait_until(
+            || {
+                store
+                    .get_record::<emc2_core::GoogleCalendarConnection>(
+                        "googleCalendar",
+                        "acct-gmail",
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|connection| connection.access)
+            },
+            "Google Calendar access was not saved",
+        );
+        assert_eq!(
+            oauth
+                .calendar_requests
+                .lock()
+                .expect("request lock")
+                .as_slice(),
+            &[true]
+        );
+    }
+
+    #[test]
     fn removing_account_cancels_active_gmail_oauth() {
         let (store, dir) = synthetic_store("remove-account-cancels-oauth");
         let oauth = Arc::new(PendingGmailOAuth::new());
@@ -4431,6 +4559,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             flow_state,
         )
         .await;
@@ -4475,6 +4604,7 @@ mod tests {
             None,
             Some("acct-gmail".into()),
             Some("existing-refresh-token".into()),
+            false,
             Arc::new(GmailOAuthFlowState::new()),
         )
         .await;
@@ -4485,6 +4615,106 @@ mod tests {
             "{error}"
         );
         assert!(store.list_accounts().expect("list accounts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn calendar_gmail_completion_records_exact_calendar_access() {
+        let (store, _dir) = empty_store("gmail-calendar-oauth-access");
+        let (sink, _receiver) = completion_event_sink();
+        let mut oauth = FakeGmailOAuth::success("owner@gmail.com", "synthetic-refresh-token");
+        let scope = format!(
+            "https://www.googleapis.com/auth/gmail.modify {} {}",
+            emc2_core::GOOGLE_CALENDAR_EVENT_SCOPES.join(" "),
+            emc2_core::GOOGLE_CALENDAR_FREEBUSY_SCOPE
+        );
+        oauth.scope = Some(scope);
+
+        let result = complete_gmail_oauth(
+            Arc::clone(&store),
+            completion_service(&store),
+            sink,
+            Arc::new(Mutex::new(None)),
+            Arc::new(oauth),
+            Some("owner@gmail.com".into()),
+            Some("Owner".into()),
+            synthetic_oauth_config(),
+            None,
+            None,
+            None,
+            true,
+            Arc::new(GmailOAuthFlowState::new()),
+        )
+        .await;
+
+        assert!(matches!(result, Ok(GmailOAuthCompletion::Connected { .. })));
+        let connection: emc2_core::GoogleCalendarConnection = store
+            .get_record("googleCalendar", "acct-local-1")
+            .expect("read calendar connection")
+            .expect("calendar connection saved");
+        assert!(connection.access);
+        assert!(connection.free_busy_access);
+        assert_eq!(connection.error, None);
+        assert!(connection.calendars.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_gmail_reconnect_marks_calendar_access_needs_consent() {
+        let (store, _dir) = empty_store("gmail-reconnect-calendar-scope-loss");
+        store
+            .put_record(
+                "googleCalendar",
+                "acct-local-1",
+                &emc2_core::GoogleCalendarConnection {
+                    account_id: "acct-local-1".into(),
+                    access: true,
+                    free_busy_access: true,
+                    generation: "old-generation".into(),
+                    calendars: vec![emc2_core::GoogleCalendarInfo {
+                        id: "primary".into(),
+                        name: "Private calendar".into(),
+                        selected: true,
+                    }],
+                    selected_ids: Some(vec!["primary".into()]),
+                    error: None,
+                },
+            )
+            .expect("save old calendar access");
+        let (sink, _receiver) = completion_event_sink();
+
+        let result = complete_gmail_oauth(
+            Arc::clone(&store),
+            completion_service(&store),
+            sink,
+            Arc::new(Mutex::new(None)),
+            Arc::new(FakeGmailOAuth::success(
+                "owner@gmail.com",
+                "synthetic-refresh-token",
+            )),
+            Some("owner@gmail.com".into()),
+            Some("Owner".into()),
+            synthetic_oauth_config(),
+            None,
+            None,
+            None,
+            false,
+            Arc::new(GmailOAuthFlowState::new()),
+        )
+        .await;
+
+        assert!(matches!(result, Ok(GmailOAuthCompletion::Connected { .. })));
+        let connection: emc2_core::GoogleCalendarConnection = store
+            .get_record("googleCalendar", "acct-local-1")
+            .expect("read calendar connection")
+            .expect("calendar connection retained");
+        assert!(!connection.access);
+        assert!(!connection.free_busy_access);
+        assert_eq!(
+            connection.error,
+            Some(emc2_core::GoogleCalendarError::NeedsConsent)
+        );
+        assert_eq!(connection.calendars.len(), 1);
+        assert_eq!(connection.selected_ids, Some(vec!["primary".into()]));
+        assert_ne!(connection.generation, "old-generation");
     }
 
     #[test]

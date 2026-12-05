@@ -132,10 +132,12 @@ pub struct GmailOAuthRequest {
     pub config: GoogleOAuthConfig,
     pub login_hint: Option<String>,
     pub existing_refresh_token: Option<String>,
+    pub calendar: bool,
 }
 
 pub struct GmailOAuthOutcome {
     pub email: String,
+    pub scope: Option<String>,
     /// Offline access can be absent when Google reuses an earlier grant. The
     /// backend may fall back to the existing account token only after it has
     /// verified that the profile email matches that account.
@@ -168,16 +170,23 @@ fn google_authorization_url(
     state: &str,
     challenge: &str,
     login_hint: Option<&str>,
+    calendar: bool,
 ) -> String {
     let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
         .expect("static Google authorization URL");
     {
+        let mut scopes = vec!["https://www.googleapis.com/auth/gmail.modify"];
+        if calendar {
+            scopes.extend(emc2_core::GOOGLE_CALENDAR_EVENT_SCOPES);
+            scopes.push(emc2_core::GOOGLE_CALENDAR_FREEBUSY_SCOPE);
+        }
+        let scopes = scopes.join(" ");
         let mut query = url.query_pairs_mut();
         query
             .append_pair("client_id", client_id)
             .append_pair("redirect_uri", redirect_uri)
             .append_pair("response_type", "code")
-            .append_pair("scope", "https://www.googleapis.com/auth/gmail.modify")
+            .append_pair("scope", &scopes)
             .append_pair("access_type", "offline")
             .append_pair("prompt", "consent")
             .append_pair("include_granted_scopes", "true")
@@ -503,6 +512,7 @@ impl LoopbackGmailOAuth {
             &state,
             &challenge,
             request.login_hint.as_deref(),
+            request.calendar,
         );
         on_authorization_url(authorization);
         let code = Self::wait_for_callback(listener, &state, self.timeout).await?;
@@ -529,6 +539,7 @@ impl LoopbackGmailOAuth {
             .or(request.existing_refresh_token);
         Ok(GmailOAuthOutcome {
             email,
+            scope: tokens.scope,
             refresh_token,
         })
     }
@@ -1354,6 +1365,7 @@ impl MailTransport for ImapSmtpTransport {
 struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
 #[derive(Deserialize)]
 struct GmailList {
@@ -1898,6 +1910,7 @@ mod tests {
             "synthetic-state",
             &challenge,
             Some("owner@gmail.com"),
+            false,
         ))
         .expect("authorization URL parses");
         assert_eq!(url.host_str(), Some("accounts.google.com"));
@@ -1933,6 +1946,33 @@ mod tests {
         assert_eq!(
             query.get("login_hint").map(String::as_str),
             Some("owner@gmail.com")
+        );
+    }
+
+    #[test]
+    fn google_authorization_url_adds_exact_calendar_scopes_when_requested() {
+        let challenge = pkce_challenge("synthetic-verifier");
+        let url = Url::parse(&google_authorization_url(
+            "client.apps.googleusercontent.com",
+            "http://127.0.0.1:45678/oauth/google/callback",
+            "synthetic-state",
+            &challenge,
+            Some("owner@gmail.com"),
+            true,
+        ))
+        .expect("authorization URL parses");
+        let query: BTreeMap<String, String> = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let expected = format!(
+            "https://www.googleapis.com/auth/gmail.modify {} {}",
+            emc2_core::GOOGLE_CALENDAR_EVENT_SCOPES.join(" "),
+            emc2_core::GOOGLE_CALENDAR_FREEBUSY_SCOPE
+        );
+        assert_eq!(
+            query.get("scope").map(String::as_str),
+            Some(expected.as_str())
         );
     }
 
