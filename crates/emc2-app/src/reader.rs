@@ -11,7 +11,7 @@ use rune::{
     Align, Color, El, FileDialogOptions, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
     hairline, icon, rich, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, TextInput};
 
 use crate::compose;
 use crate::icons;
@@ -854,6 +854,7 @@ fn expanded_message(
     if let Some(invitation) = invitation_panel(state, theme, mail) {
         details = details.child(invitation);
     }
+    details = details.child(offer_times_panel(state, theme, kit, mail));
     if let Some(attachments) = mail.attachments.as_ref().filter(|items| !items.is_empty()) {
         details = details.child(attachment_list(state, theme, mail, attachments));
     }
@@ -866,6 +867,642 @@ fn expanded_message(
         details = details.child(reply_strip(state, theme, kit, mail));
     }
     article.child(indented_message_content(details, indent_content))
+}
+
+fn offer_input(
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: &'static str,
+    key: &'static str,
+    kit: &Kit,
+    select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    TextInput::new(edit)
+        .width(None)
+        .label(label)
+        .placeholder(placeholder)
+        .on_edit(select)
+        .build(kit)
+        .key(key)
+}
+
+fn offer_action(
+    theme: &Emc2Theme,
+    kit: &Kit,
+    key: String,
+    label: impl Into<String>,
+    primary: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let _ = theme;
+    Button::new(label.into())
+        .variant(if primary {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press(action)
+        .build(kit)
+        .key(key)
+}
+
+fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> El {
+    let mail_id = mail.id.clone();
+    let open =
+        state.offer_times.open && state.offer_times.mail_id.as_deref() == Some(mail.id.as_str());
+    let mut section = col()
+        .key(format!("offer-times-{}", mail.id))
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("Offer times")
+                .key(format!("offer-times-toggle-{}", mail.id))
+                .role("button")
+                .label("Offer times")
+                .focusable(true)
+                .font(TextStyle::new(12.5, 600.0))
+                .color(theme.link)
+                .on_press(move |s: &mut AppState| {
+                    if s.offer_times.open
+                        && s.offer_times.mail_id.as_deref() == Some(mail_id.as_str())
+                    {
+                        s.offer_times.open = false;
+                        s.offer_times.mail_id = None;
+                    } else {
+                        s.offer_times.open = true;
+                        s.offer_times.mail_id = Some(mail_id.clone());
+                        s.offer_times.error = None;
+                        s.apply_offer_settings_to_form();
+                    }
+                }),
+        );
+
+    let Some((fingerprint, recipient)) = state.offer_source_info_command(&mail.id) else {
+        if open {
+            section = section.child(
+                text("Availability context unavailable. Reopen this email to refresh.")
+                    .key("offer-context-unavailable")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(theme.text_secondary),
+            );
+        }
+        return section;
+    };
+
+    let conversation_ids = conversation_members(mail, &state.messages)
+        .into_iter()
+        .map(|item| item.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let offers = state
+        .calendar_offers
+        .iter()
+        .filter(|offer| {
+            conversation_ids.contains(offer.source_mail_id.as_str())
+                && offer.account_id == mail.account_id
+                && offer.recipient.eq_ignore_ascii_case(&recipient)
+        })
+        .collect::<Vec<_>>();
+
+    for offer in offers.iter().filter(|offer| offer.draft_id.is_none()) {
+        let offer_id = offer.id.clone();
+        let fp = fingerprint.clone();
+        let source_id = mail.id.clone();
+        section = section.child(
+            col()
+                .key(format!("offer-saved-unchecked-{}", offer.id))
+                .w_full()
+                .gap(4.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.raised)
+                .child(
+                    text(format!(
+                        "Checked times · {} · {}",
+                        offer.settings.time_zone,
+                        if offer.google.is_empty() {
+                            "Local-only; Google excluded"
+                        } else {
+                            "Selected Google calendars and all Emc² events"
+                        }
+                    ))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(theme.text_secondary),
+                )
+                .child(offer_action(
+                    theme,
+                    kit,
+                    format!("resume-offer-{}", offer.id),
+                    "Resume checked offer",
+                    false,
+                    move |s: &mut AppState| {
+                        if let Some(offer) = s
+                            .calendar_offers
+                            .iter()
+                            .find(|offer| offer.id == offer_id)
+                            .cloned()
+                        {
+                            s.offer_times.open = true;
+                            s.offer_times.mail_id = Some(source_id.clone());
+                            s.offer_times.preview_offer_id = Some(offer.id.clone());
+                            s.offer_times.selected = offer.selected.clone().unwrap_or_default();
+                            s.offer_times.error = None;
+                            s.offer_times.days = [false; 7];
+                            for day in &offer.settings.days {
+                                if let Some(enabled) = s.offer_times.days.get_mut(*day as usize) {
+                                    *enabled = true;
+                                }
+                            }
+                            s.offer_times
+                                .start
+                                .replace_text(offer.settings.start.clone());
+                            s.offer_times.end.replace_text(offer.settings.end.clone());
+                            s.offer_times
+                                .duration_minutes
+                                .replace_text(offer.settings.duration_minutes.to_string());
+                            s.offer_times
+                                .buffer_minutes
+                                .replace_text(offer.settings.buffer_minutes.to_string());
+                            s.offer_times
+                                .time_zone
+                                .replace_text(offer.settings.time_zone.clone());
+                            s.offer_times.local_only = offer.google.is_empty();
+                            let _ = fp;
+                        }
+                    },
+                )),
+        );
+    }
+
+    for offer in offers.iter().filter(|offer| offer.draft_id.is_some()) {
+        let mut saved = col()
+            .key(format!("offer-saved-prepared-{}", offer.id))
+            .w_full()
+            .gap(5.0)
+            .padding(8.0)
+            .radius(6.0)
+            .fill(theme.raised)
+            .child(
+                text(format!(
+                    "Saved offered times · {} · {}",
+                    offer.settings.time_zone,
+                    if offer.google.is_empty() {
+                        "Local-only; Google excluded"
+                    } else {
+                        "Selected Google calendars and all Emc² events"
+                    }
+                ))
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_secondary),
+            )
+            .child(
+                text("Reply draft prepared. Review and send in the composer. Delivery is not confirmed here; a missing draft may have been sent or removed.")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(theme.text_secondary)
+                    .wrap(),
+            )
+            .child(
+                text("Only book the time you have agreed. A reply never books automatically.")
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.text)
+                    .wrap(),
+            );
+        if let Some(selected) = &offer.selected {
+            for slot_index in selected {
+                if let Some(slot) = offer.slots.get(*slot_index) {
+                    let mut slot_row = row()
+                        .key(format!("saved-offer-slot-{}-{slot_index}", offer.id))
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(emc2_core::offered_time(slot, &offer.settings.time_zone))
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(theme.text)
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        );
+                    if offer.booking.is_none() {
+                        let offer_id = offer.id.clone();
+                        let source_id = mail.id.clone();
+                        let fp = fingerprint.clone();
+                        let index = *slot_index;
+                        slot_row = slot_row.child(offer_action(
+                            theme,
+                            kit,
+                            format!("book-offer-{}-{slot_index}", offer.id),
+                            "Book agreed time",
+                            false,
+                            move |s: &mut AppState| {
+                                if s.offer_times.pending.is_some() {
+                                    return;
+                                }
+                                s.offer_times.pending = Some("book");
+                                s.offer_times.error = None;
+                                s.pending_commands.push(BackendCommand::BookOffer {
+                                    offer_id: offer_id.clone(),
+                                    source_mail_id: source_id.clone(),
+                                    fingerprint: fp.clone(),
+                                    slot: index,
+                                });
+                            },
+                        ));
+                    }
+                    saved = saved.child(slot_row);
+                }
+            }
+        }
+        if let Some(booking) = &offer.booking {
+            let event_id = booking.get("eventId").and_then(serde_json::Value::as_str);
+            let booked = event_id.and_then(|id| {
+                state
+                    .calendar_events
+                    .iter()
+                    .find(|event| event.id == id)
+                    .map(|event| event.title.clone())
+            });
+            saved = saved.child(
+                text(booked.map_or_else(
+                    || "The booked event was removed. No replacement will be created.".to_string(),
+                    |title| format!("Booked event: {}", state.display_text(&title, Some(mail))),
+                ))
+                .font(TextStyle::new(12.0, 500.0))
+                .color(theme.text_secondary),
+            );
+        } else {
+            saved = saved.child(
+                text("Booking rechecks busy data and saves one local event. Prepare an invitation or explicitly create on Google from its details to notify people.")
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(theme.text_faint)
+                    .wrap(),
+            );
+        }
+        section = section.child(saved);
+    }
+
+    if !open {
+        return section;
+    }
+
+    let mut form = col()
+        .key("offer-times-form")
+        .w_full()
+        .gap(9.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(theme.raised)
+        .border(1.0, theme.line_subtle)
+        .child(
+            text("Choose times for a reviewed reply. Nothing is reserved or sent. All Emc² events are checked, across accounts.")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_secondary)
+                .wrap(),
+        );
+    let day_names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    if let Some(settings) = &state.availability_settings {
+        form = form.child(
+            text(format!(
+                "{} minutes · {} · {} to {} · {} minute buffer · {}",
+                settings.duration_minutes,
+                settings
+                    .days
+                    .iter()
+                    .map(|day| day_names[*day as usize])
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                settings.start,
+                settings.end,
+                settings.buffer_minutes,
+                settings.time_zone
+            ))
+            .key("offer-preferences-summary")
+            .font(TextStyle::new(12.0, 500.0))
+            .color(theme.text)
+            .wrap(),
+        );
+    } else {
+        form = form.child(
+            text("Save availability on this device before checking.")
+                .key("offer-preferences-summary")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(theme.text_secondary),
+        );
+    }
+    let preferences_open = state.offer_times.preferences_open;
+    form = form.child(
+        text(if preferences_open {
+            "Hide preferences"
+        } else {
+            "Edit preferences"
+        })
+        .key("offer-preferences-toggle")
+        .role("button")
+        .label(if preferences_open {
+            "Hide preferences"
+        } else {
+            "Edit preferences"
+        })
+        .focusable(true)
+        .font(TextStyle::new(12.0, 600.0))
+        .color(theme.link)
+        .on_press(|s: &mut AppState| {
+            s.offer_times.preferences_open = !s.offer_times.preferences_open;
+        }),
+    );
+    if preferences_open {
+        let mut weekdays = row().key("offer-weekdays").gap(8.0).flex_wrap();
+        for (day, name) in day_names.iter().enumerate() {
+            weekdays = weekdays.child(
+                Checkbox::new(state.offer_times.days[day])
+                    .label(*name)
+                    .on_toggle(move |s: &mut AppState| {
+                        if let Some(enabled) = s.offer_times.days.get_mut(day) {
+                            *enabled = !*enabled;
+                        }
+                    })
+                    .build(kit)
+                    .key(format!("offer-weekday-{day}")),
+            );
+        }
+        form = form
+            .child(
+                text("Availability on this device")
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(theme.text),
+            )
+            .child(weekdays)
+            .child(
+                row()
+                    .key("offer-working-times")
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(el().w(150.0).child(offer_input(
+                        &state.offer_times.start,
+                        "Working start",
+                        "09:00",
+                        "offer-start",
+                        kit,
+                        |s| &mut s.offer_times.start,
+                    )))
+                    .child(el().w(150.0).child(offer_input(
+                        &state.offer_times.end,
+                        "Working end",
+                        "17:00",
+                        "offer-end",
+                        kit,
+                        |s| &mut s.offer_times.end,
+                    )))
+                    .child(el().w(150.0).child(offer_input(
+                        &state.offer_times.duration_minutes,
+                        "Meeting minutes",
+                        "30",
+                        "offer-duration",
+                        kit,
+                        |s| &mut s.offer_times.duration_minutes,
+                    )))
+                    .child(el().w(150.0).child(offer_input(
+                        &state.offer_times.buffer_minutes,
+                        "Buffer minutes",
+                        "0",
+                        "offer-buffer",
+                        kit,
+                        |s| &mut s.offer_times.buffer_minutes,
+                    ))),
+            )
+            .child(offer_input(
+                &state.offer_times.time_zone,
+                "IANA time zone",
+                "Europe/London",
+                "offer-timezone",
+                kit,
+                |s| &mut s.offer_times.time_zone,
+            ))
+            .child(offer_action(
+                theme,
+                kit,
+                "save-availability".into(),
+                "Save availability",
+                false,
+                |s: &mut AppState| match s.availability_from_offer_form() {
+                    Ok(settings) => {
+                        s.offer_times.pending = Some("settings");
+                        s.offer_times.error = None;
+                        s.pending_commands
+                            .push(BackendCommand::SaveAvailabilitySettings(settings));
+                    }
+                    Err(error) => s.offer_times.error = Some(error),
+                },
+            ));
+    }
+
+    form = form
+        .child(text("Dates and included calendars").font(TextStyle::new(12.5, 600.0)).color(theme.text))
+        .child(
+            row().key("offer-dates").w_full().gap(8.0).flex_wrap()
+                .child(el().w(180.0).child(offer_input(&state.offer_times.first_day, "First offered day", "YYYY-MM-DD", "offer-first-day", kit, |s| &mut s.offer_times.first_day)))
+                .child(el().w(180.0).child(offer_input(&state.offer_times.last_day, "Last offered day", "YYYY-MM-DD", "offer-last-day", kit, |s| &mut s.offer_times.last_day))),
+        )
+        .child(
+            text("Up to 31 local dates, 200 results. Select Google calendars explicitly. Every included read must succeed.")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_faint)
+                .wrap(),
+        )
+        .child(
+            Checkbox::new(state.offer_times.local_only)
+                .label("Local-only mode: Google calendars are not checked")
+                .on_toggle(|s: &mut AppState| {
+                    s.offer_times.local_only = !s.offer_times.local_only;
+                    s.offer_times.preview_offer_id = None;
+                    s.offer_times.selected.clear();
+                })
+                .build(kit)
+                .key("offer-local-only"),
+        )
+        .child(
+            text(if state.offer_times.local_only {
+                "Local-only: availability excludes every Google calendar."
+            } else {
+                "Google free/busy selection is not available in the native port yet. Choose local-only mode before checking."
+            })
+            .key("offer-coverage-status")
+            .font(TextStyle::new(11.5, 400.0))
+            .color(theme.text_secondary)
+            .wrap(),
+        )
+        .child(offer_input(
+            &state.offer_times.recipient_zone,
+            "Recipient IANA time zone (display only, optional)",
+            "Europe/London",
+            "offer-recipient-zone",
+            kit,
+            |s| &mut s.offer_times.recipient_zone,
+        ));
+    let recipient_zone = state.offer_times.recipient_zone.text.trim();
+    if !recipient_zone.is_empty()
+        && emc2_core::zoned_day_start_ms("2024-01-01", recipient_zone).is_err()
+    {
+        form = form.child(
+            text("Enter a valid IANA time zone, such as Europe/London, or leave it empty.")
+                .key("offer-recipient-zone-error")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(theme.danger),
+        );
+    }
+
+    let check_label = if state.offer_times.pending == Some("check") {
+        "Checking…"
+    } else {
+        "Check free times"
+    };
+    let source_id = mail.id.clone();
+    let fp = fingerprint.clone();
+    form = form.child(offer_action(
+        theme,
+        kit,
+        "check-free-times".into(),
+        check_label,
+        true,
+        move |s: &mut AppState| {
+            if s.offer_times.pending.is_some() {
+                return;
+            }
+            if !s.offer_times.local_only {
+                s.offer_times.error = Some(
+                    "Google free/busy checks are not available in the native offer-times port yet. Use local-only mode.".into(),
+                );
+                return;
+            }
+            let ready = s
+                .availability_settings
+                .as_ref()
+                .is_some_and(|saved| s.availability_from_offer_form().ok().as_ref() == Some(saved));
+            if !ready {
+                s.offer_times.error = Some("Save unchanged availability settings before checking.".into());
+                return;
+            }
+            s.offer_times.pending = Some("check");
+            s.offer_times.error = None;
+            s.pending_commands.push(BackendCommand::CheckOfferTimes(emc2_core::OfferCheckInput {
+                id: uuid::Uuid::new_v4().to_string(),
+                source_mail_id: source_id.clone(),
+                fingerprint: fp.clone(),
+                first_day: s.offer_times.first_day.text.trim().to_string(),
+                last_day: s.offer_times.last_day.text.trim().to_string(),
+                google: vec![],
+            }));
+        },
+    ));
+
+    if let Some(offer) = state
+        .offer_times
+        .preview_offer_id
+        .as_ref()
+        .and_then(|id| state.calendar_offers.iter().find(|offer| &offer.id == id))
+    {
+        let mut results = col()
+            .key(format!("offer-results-{}", offer.id))
+            .w_full()
+            .gap(6.0)
+            .child(
+                text(format!(
+                    "Checked snapshot · {} · {}. Times are not reserved.",
+                    offer.settings.time_zone,
+                    if offer.google.is_empty() {
+                        "Local-only; every Google calendar excluded"
+                    } else {
+                        "Selected Google calendars and all Emc² events across accounts"
+                    }
+                ))
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_secondary)
+                .wrap(),
+            );
+        if offer.slots.is_empty() {
+            results = results.child(
+                text("No free slots in this range.")
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.text_secondary),
+            );
+        } else {
+            results = results.child(
+                text("Choose up to 10 offered times")
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(theme.text),
+            );
+            for (index, slot) in offer.slots.iter().enumerate() {
+                let selected = state.offer_times.selected.contains(&index);
+                results = results.child(
+                    row()
+                        .key(format!("offer-choice-{index}"))
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            Checkbox::new(selected)
+                                .label(emc2_core::offered_time(slot, &offer.settings.time_zone))
+                                .on_toggle(move |s: &mut AppState| {
+                                    if s.offer_times.selected.contains(&index) {
+                                        s.offer_times.selected.retain(|value| *value != index);
+                                    } else if s.offer_times.selected.len() < 10 {
+                                        s.offer_times.selected.push(index);
+                                        s.offer_times.selected.sort_unstable();
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!("offer-choice-check-{index}")),
+                        ),
+                );
+            }
+        }
+        let offer_id = offer.id.clone();
+        let source_id = mail.id.clone();
+        let fp = fingerprint.clone();
+        results = results.child(offer_action(
+            theme,
+            kit,
+            "prepare-offer-draft".into(),
+            "Prepare offered-times reply draft",
+            true,
+            move |s: &mut AppState| {
+                if s.offer_times.pending.is_some() {
+                    return;
+                }
+                let ready = s
+                    .calendar_offers
+                    .iter()
+                    .find(|offer| offer.id == offer_id)
+                    .is_some_and(|offer| offer.draft_id.is_none())
+                    && !s.offer_times.selected.is_empty();
+                if !ready {
+                    s.offer_times.error = Some("Choose at least one offered time.".into());
+                    return;
+                }
+                let selected = s.offer_times.selected.clone();
+                s.offer_times.pending = Some("draft");
+                s.offer_times.error = None;
+                s.pending_commands.push(BackendCommand::PrepareOfferDraft {
+                    offer_id: offer_id.clone(),
+                    source_mail_id: source_id.clone(),
+                    fingerprint: fp.clone(),
+                    selected,
+                });
+            },
+        ));
+        form = form.child(results);
+    }
+    if let Some(error) = &state.offer_times.error {
+        form = form.child(
+            text(state.display_text(error, Some(mail)))
+                .key("offer-times-error")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(theme.danger)
+                .wrap(),
+        );
+    }
+    section.child(form)
 }
 
 fn indented_message_content(content: El, indent: bool) -> El {
@@ -4203,6 +4840,171 @@ mod tests {
         assert!(
             !text.lines().any(|line| line.trim() == "label-clients"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn offer_times_check_and_reply_draft_use_explicit_commands() {
+        let settings = emc2_core::AvailabilitySettings {
+            days: vec![1, 2, 3, 4, 5],
+            start: "09:00".into(),
+            end: "17:00".into(),
+            duration_minutes: 30,
+            buffer_minutes: 0,
+            time_zone: "UTC".into(),
+        };
+        let mut state = AppState::demo();
+        state.availability_settings = Some(settings.clone());
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 1600.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime
+            .find("offer-times-toggle-work-001")
+            .expect("offer toggle");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("offer-times-form").is_some());
+
+        let (x, y) = runtime
+            .find("offer-local-only")
+            .expect("local-only checkbox");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.offer_times.local_only);
+        let rect = runtime
+            .elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("check-free-times"))
+            .expect("check action")
+            .rect;
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::CheckOfferTimes(input)
+                        if input.source_mail_id == "work-001"
+                            && input.fingerprint.len() == 64
+                            && input.google.is_empty()
+                )),
+            "pending={:?} error={:?} rect={rect:?} click=({x},{y})",
+            runtime.state.offer_times.pending,
+            runtime.state.offer_times.error
+        );
+        assert_eq!(runtime.state.offer_times.pending, Some("check"));
+
+        let fingerprint = runtime
+            .state
+            .offer_source_info_command("work-001")
+            .expect("source fingerprint")
+            .0;
+        let mut state = runtime.state.clone();
+        state.offer_times.pending = None;
+        state.calendar_offers = vec![emc2_core::CalendarOffer {
+            id: "offer-1".into(),
+            account_id: "acct-work".into(),
+            source_mail_id: "work-001".into(),
+            source_fingerprint: fingerprint.clone(),
+            recipient: "maya.chen@example.org".into(),
+            settings,
+            from: "2099-01-04T00:00:00.000Z".into(),
+            to: "2099-01-05T00:00:00.000Z".into(),
+            google: vec![],
+            slots: vec![
+                emc2_core::BusyPeriod {
+                    start: "2099-01-04T09:00:00.000Z".into(),
+                    end: "2099-01-04T09:30:00.000Z".into(),
+                },
+                emc2_core::BusyPeriod {
+                    start: "2099-01-04T10:00:00.000Z".into(),
+                    end: "2099-01-04T10:30:00.000Z".into(),
+                },
+            ],
+            input: "identity".into(),
+            created_at: 1,
+            selected: None,
+            draft_id: None,
+            booking: None,
+        }];
+        state.offer_times.preview_offer_id = Some("offer-1".into());
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 1600.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let choice = runtime.find("offer-choice-check-0");
+        assert!(
+            choice.is_some(),
+            "offer keys: {:?}",
+            runtime
+                .elements()
+                .iter()
+                .filter_map(|element| element.key.as_deref())
+                .filter(|key| key.contains("offer"))
+                .collect::<Vec<_>>()
+        );
+        let (x, y) = choice.expect("first slot choice");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.offer_times.selected, vec![0]);
+        let rect = runtime
+            .elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("prepare-offer-draft"))
+            .expect("prepare draft action")
+            .rect;
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::PrepareOfferDraft { offer_id, source_mail_id, fingerprint: fp, selected }
+                if offer_id == "offer-1"
+                    && source_mail_id == "work-001"
+                    && fp == &fingerprint
+                    && selected == &vec![0]
+        )));
+
+        let mut state = runtime.state.clone();
+        state.offer_times.pending = None;
+        state.offer_times.preview_offer_id = None;
+        state.calendar_offers[0].selected = Some(vec![0]);
+        state.calendar_offers[0].draft_id = Some("draft-1".into());
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 1600.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("book-offer-offer-1-0"))
+            .expect("book agreed time")
+            .rect;
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::BookOffer { offer_id, source_mail_id, fingerprint: fp, slot }
+                        if offer_id == "offer-1"
+                            && source_mail_id == "work-001"
+                            && fp == &fingerprint
+                            && *slot == 0
+                ))
         );
     }
 

@@ -6,16 +6,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::TimeZone;
 use emc2_core::{
-    Account, AgentGrant, AgentProposal, CalendarEvent, CalendarEventSource, CalendarOperation,
-    CalendarPerson, CalendarResponse, Commitment, CommitmentChange, ComposePreferences,
-    ContactImportFormat, ContactImportPreview, Draft, DraftCalendarContext, DraftContent,
-    DraftSummary, GmailLabel, InboxAutopilotSettings, Invitation, InvitationMethod,
-    InvitationResponse, Mail, MailDirection, MailInvitation, MailSearchMatch, MailSearchResult,
-    MailSummary, McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project,
-    ProjectDecision, RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView,
-    SavedViewDefinition, SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace,
-    compile_mail_search, contact_revision, mail_summary, parse_contact_import, rules_digest,
-    sha256_hex, valid_saved_view_definition, valid_saved_view_name,
+    Account, AgentGrant, AgentProposal, AvailabilitySettings, BusyPeriod, CalendarEvent,
+    CalendarEventSource, CalendarOffer, CalendarOperation, CalendarPerson, CalendarResponse,
+    Commitment, CommitmentChange, ComposePreferences, ContactImportFormat, ContactImportPreview,
+    Draft, DraftCalendarContext, DraftContent, DraftSummary, GmailLabel, InboxAutopilotSettings,
+    Invitation, InvitationMethod, InvitationResponse, Mail, MailDirection, MailInvitation,
+    MailSearchMatch, MailSearchResult, MailSummary, McpSettings, OfferCheckInput, OfferSourceInfo,
+    OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
+    RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView, SavedViewDefinition,
+    SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace, available_slots,
+    compile_mail_search, contact_revision, conversation_members, mail_summary, offered_time,
+    parse_contact_import, rules_digest, sha256_hex, valid_saved_view_definition,
+    valid_saved_view_name, validate_availability_settings, zoned_day_start_ms,
 };
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
@@ -45,6 +47,8 @@ pub(crate) const KIND_PROPOSAL: &str = "proposal";
 pub const KIND_AGENT: &str = "agent";
 pub(crate) const KIND_CALENDAR_EVENT: &str = "calendarEvent";
 pub(crate) const KIND_CALENDAR_OPERATION: &str = "calendarOperation";
+pub(crate) const KIND_AVAILABILITY: &str = "availability";
+pub(crate) const KIND_CALENDAR_OFFER: &str = "calendarOffer";
 pub(crate) const KIND_MCP: &str = "mcp";
 pub(crate) const KIND_COMPOSE: &str = "compose";
 pub(crate) const KIND_INBOX_AUTOPILOT: &str = "inboxAutopilot";
@@ -516,6 +520,215 @@ fn require_invitation_review(
         ));
     }
     Ok(())
+}
+
+fn rfc3339_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn offer_fingerprint(mail: &Mail, account_email: &str) -> String {
+    let value = serde_json::json!([
+        mail.id,
+        mail.account_id,
+        account_email,
+        mail.remote_id,
+        mail.message_id,
+        mail.thread_id,
+        mail.in_reply_to,
+        mail.references,
+        mail.address,
+        mail.reply_to,
+        mail.to,
+        mail.cc,
+        mail.subject,
+        mail.body,
+    ]);
+    sha256_hex(value.to_string().as_bytes())
+}
+
+fn header_addresses(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut angle_depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle_depth += 1,
+            '>' if !quoted => angle_depth = angle_depth.saturating_sub(1),
+            ',' if !quoted && angle_depth == 0 => {
+                out.push(std::mem::take(&mut current));
+            }
+            _ => {}
+        }
+        if !(ch == ',' && !quoted && angle_depth == 0) {
+            current.push(ch);
+        }
+    }
+    out.push(current);
+    out.into_iter()
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if let Some(start) = part.rfind('<')
+                && let Some(end) = part[start + 1..].find('>')
+            {
+                return Some(part[start + 1..start + 1 + end].trim().to_string());
+            }
+            part.split_whitespace()
+                .rfind(|token| token.contains('@'))
+                .map(|token| {
+                    token
+                        .trim_matches(|ch| matches!(ch, '<' | '>' | '(' | ')' | ';'))
+                        .to_string()
+                })
+        })
+        .collect()
+}
+
+fn valid_offer_address(value: &str) -> bool {
+    let Some((local, domain)) = value.rsplit_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && value.chars().count() <= 320
+        && value.chars().all(|ch| {
+            !ch.is_control() && !ch.is_whitespace() && ch != ',' && ch != '<' && ch != '>'
+        })
+}
+
+fn offer_source_tx(
+    session: &StoreSession<'_, '_>,
+    mail_id: &str,
+    expected: Option<&str>,
+) -> Result<(Mail, StoredAccount, String, String), StoreError> {
+    let mail: Mail =
+        get_record_tx(session.tx, session.key, KIND_MAIL, mail_id)?.ok_or_else(|| {
+            StoreError::conflict(
+                "Source email or account is unavailable. Reopen the source before continuing.",
+            )
+        })?;
+    let account: StoredAccount =
+        get_record_tx(session.tx, session.key, KIND_ACCOUNT, &mail.account_id)?.ok_or_else(
+            || {
+                StoreError::conflict(
+                    "Source email or account is unavailable. Reopen the source before continuing.",
+                )
+            },
+        )?;
+    let fingerprint = offer_fingerprint(&mail, &account.account.email);
+    if expected.is_some_and(|expected| expected != fingerprint) {
+        return Err(StoreError::conflict(
+            "Source email changed. Reopen it before continuing.",
+        ));
+    }
+    let header = if mail.direction == Some(MailDirection::Sent) {
+        mail.to.as_str()
+    } else {
+        mail.reply_to.as_deref().unwrap_or(&mail.address)
+    };
+    let recipients = header_addresses(header);
+    let own = list_records_tx::<StoredAccount>(session.tx, session.key, KIND_ACCOUNT)?
+        .iter()
+        .map(|account| account.account.email.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    if recipients.len() != 1
+        || !valid_offer_address(&recipients[0])
+        || own.contains(&recipients[0].to_ascii_lowercase())
+    {
+        return Err(StoreError::conflict(
+            "Offer times needs one exact external reply address. No aliases are inferred.",
+        ));
+    }
+    Ok((mail, account, fingerprint, recipients[0].clone()))
+}
+
+fn checked_offer_tx(
+    session: &StoreSession<'_, '_>,
+    offer_id: &str,
+    source_mail_id: &str,
+    fingerprint: &str,
+) -> Result<(CalendarOffer, Mail), StoreError> {
+    let offer: CalendarOffer =
+        get_record_tx(session.tx, session.key, KIND_CALENDAR_OFFER, offer_id)?
+            .ok_or_else(|| StoreError::not_found("Saved offer unavailable."))?;
+    let (original_mail, original_account, _, original_recipient) = offer_source_tx(
+        session,
+        &offer.source_mail_id,
+        Some(&offer.source_fingerprint),
+    )?;
+    let (current_mail, current_account, _, current_recipient) =
+        offer_source_tx(session, source_mail_id, Some(fingerprint))?;
+    if current_account.account.id != offer.account_id
+        || original_account.account.id != offer.account_id
+        || !current_recipient.eq_ignore_ascii_case(&offer.recipient)
+        || !original_recipient.eq_ignore_ascii_case(&offer.recipient)
+    {
+        return Err(StoreError::conflict(
+            "This offer belongs to a different source, conversation or account.",
+        ));
+    }
+    let all_mail = list_records_tx::<Mail>(session.tx, session.key, KIND_MAIL)?;
+    if !conversation_members(&current_mail, &all_mail)
+        .iter()
+        .any(|mail| mail.id == offer.source_mail_id)
+    {
+        return Err(StoreError::conflict(
+            "This offer belongs to a different source, conversation or account.",
+        ));
+    }
+    let settings: Option<AvailabilitySettings> =
+        get_record_tx(session.tx, session.key, KIND_AVAILABILITY, "working")?;
+    if settings.as_ref() != Some(&offer.settings) {
+        return Err(StoreError::conflict(
+            "Availability settings changed. Check and prepare a new offer.",
+        ));
+    }
+    Ok((offer, original_mail))
+}
+
+fn local_busy_periods(
+    events: &[CalendarEvent],
+    time_zone: &str,
+) -> Result<Vec<BusyPeriod>, StoreError> {
+    if events.len() > 10_000 {
+        return Err(StoreError::conflict(
+            "Too many local events to check availability safely.",
+        ));
+    }
+    let mut busy = Vec::new();
+    for event in events {
+        let included = if let Some(work) = &event.work_session {
+            work.status == emc2_core::WorkSessionStatus::Planned && work.busy
+        } else {
+            event.cancelled != Some(true) && event.my_response != Some(CalendarResponse::Declined)
+        };
+        if !included {
+            continue;
+        }
+        if event.all_day {
+            busy.push(BusyPeriod {
+                start: rfc3339_ms(
+                    zoned_day_start_ms(&event.start, time_zone).map_err(StoreError::conflict)?,
+                ),
+                end: rfc3339_ms(
+                    zoned_day_start_ms(&event.end, time_zone).map_err(StoreError::conflict)?,
+                ),
+            });
+        } else {
+            busy.push(BusyPeriod {
+                start: event.start.clone(),
+                end: event.end.clone(),
+            });
+        }
+    }
+    Ok(busy)
 }
 
 impl StoreSession<'_, '_> {
@@ -1884,6 +2097,382 @@ impl MailStore {
             decisions: self.list_decisions()?,
             coverage: self.list_coverage()?,
             proposals: self.list_agent_proposals()?,
+        })
+    }
+
+    // Availability settings and offered-times checks
+
+    pub fn availability_settings(&self) -> Result<Option<AvailabilitySettings>, StoreError> {
+        self.get_record(KIND_AVAILABILITY, "working")
+    }
+
+    pub fn save_availability_settings(
+        &self,
+        settings: &AvailabilitySettings,
+    ) -> Result<(), StoreError> {
+        validate_availability_settings(settings).map_err(StoreError::invalid)?;
+        self.put_record(KIND_AVAILABILITY, "working", settings)
+    }
+
+    pub fn list_calendar_offers(&self) -> Result<Vec<CalendarOffer>, StoreError> {
+        self.list_records(KIND_CALENDAR_OFFER)
+    }
+
+    pub fn offer_source_info(&self, mail_id: &str) -> Result<OfferSourceInfo, StoreError> {
+        self.with_transaction(|session| {
+            let (_, _, fingerprint, recipient) = offer_source_tx(session, mail_id, None)?;
+            Ok(OfferSourceInfo {
+                fingerprint,
+                recipient,
+            })
+        })
+    }
+
+    pub fn check_calendar_offer(
+        &self,
+        input: &OfferCheckInput,
+    ) -> Result<CalendarOffer, StoreError> {
+        if input.id.trim().is_empty()
+            || input.id.chars().count() > 100
+            || input.source_mail_id.trim().is_empty()
+            || input.source_mail_id.chars().count() > 300
+            || input.fingerprint.len() != 64
+            || !input.fingerprint.chars().all(|ch| ch.is_ascii_hexdigit())
+        {
+            return Err(StoreError::invalid(
+                "Invalid availability request. Check settings, dates and busy-data limits.",
+            ));
+        }
+        if !input.google.is_empty() {
+            return Err(StoreError::conflict(
+                "Google free/busy checks are not available in the native offer-times port yet. Use local-only mode.",
+            ));
+        }
+        self.with_transaction(|session| {
+            let settings: AvailabilitySettings =
+                get_record_tx(session.tx, session.key, KIND_AVAILABILITY, "working")?.ok_or_else(|| {
+                    StoreError::conflict("Save your availability settings first.")
+                })?;
+            validate_availability_settings(&settings).map_err(StoreError::conflict)?;
+            let first = chrono::NaiveDate::parse_from_str(&input.first_day, "%Y-%m-%d")
+                .map_err(|_| StoreError::invalid("Choose valid calendar dates."))?;
+            let last = chrono::NaiveDate::parse_from_str(&input.last_day, "%Y-%m-%d")
+                .map_err(|_| StoreError::invalid("Choose valid calendar dates."))?;
+            let days = (last - first).num_days() + 1;
+            if !(1..=31).contains(&days) {
+                return Err(StoreError::invalid("Choose at most 31 local dates."));
+            }
+            let from_ms = zoned_day_start_ms(&input.first_day, &settings.time_zone)
+                .map_err(StoreError::invalid)?;
+            let end_day = last
+                .checked_add_signed(chrono::Duration::days(1))
+                .ok_or_else(|| StoreError::invalid("Choose valid calendar dates."))?;
+            let end_day = end_day.format("%Y-%m-%d").to_string();
+            let to_ms = zoned_day_start_ms(&end_day, &settings.time_zone)
+                .map_err(StoreError::invalid)?;
+            let input_json = serde_json::json!({
+                "id": input.id,
+                "sourceMailId": input.source_mail_id,
+                "fingerprint": input.fingerprint,
+                "firstDay": input.first_day,
+                "lastDay": input.last_day,
+                "google": input.google,
+            });
+            let identity = sha256_hex(
+                serde_json::json!([input_json, settings]).to_string().as_bytes(),
+            );
+            if let Some(saved) = get_record_tx::<CalendarOffer>(
+                session.tx,
+                session.key,
+                KIND_CALENDAR_OFFER,
+                &input.id,
+            )? {
+                if saved.input == identity {
+                    return Ok(saved);
+                }
+                return Err(StoreError::conflict(
+                    "This availability request was already used. Review its saved offer or start a new check.",
+                ));
+            }
+            if list_records_tx::<CalendarOffer>(session.tx, session.key, KIND_CALENDAR_OFFER)?.len()
+                >= 500
+            {
+                return Err(StoreError::conflict(
+                    "Saved offer limit reached. No new offer was created.",
+                ));
+            }
+            let source = offer_source_tx(session, &input.source_mail_id, Some(&input.fingerprint))?;
+            let events = list_records_tx::<CalendarEvent>(session.tx, session.key, KIND_CALENDAR_EVENT)?;
+            let busy = local_busy_periods(&events, &settings.time_zone)?;
+            let slots = available_slots(&settings, from_ms, to_ms, &busy)
+                .map_err(StoreError::conflict)?
+                .into_iter()
+                .filter(|slot| {
+                    chrono::DateTime::parse_from_rfc3339(&slot.start)
+                        .map(|start| start.timestamp_millis() > now_ms())
+                        .unwrap_or(false)
+                })
+                .collect();
+            let offer = CalendarOffer {
+                id: input.id.clone(),
+                account_id: source.1.account.id.clone(),
+                source_mail_id: source.0.id.clone(),
+                source_fingerprint: source.2,
+                recipient: source.3,
+                settings,
+                from: rfc3339_ms(from_ms),
+                to: rfc3339_ms(to_ms),
+                google: input.google.clone(),
+                slots,
+                input: identity.clone(),
+                created_at: now_ms(),
+                selected: None,
+                draft_id: None,
+                booking: None,
+            };
+            if let Some(raced) = get_record_tx::<CalendarOffer>(
+                session.tx,
+                session.key,
+                KIND_CALENDAR_OFFER,
+                &input.id,
+            )? {
+                if raced.input == identity {
+                    return Ok(raced);
+                }
+                return Err(StoreError::conflict("Availability request changed."));
+            }
+            session.put_record(KIND_CALENDAR_OFFER, &offer.id, &offer)?;
+            Ok(offer)
+        })
+    }
+
+    pub fn prepare_offer_draft(
+        &self,
+        offer_id: &str,
+        source_mail_id: &str,
+        fingerprint: &str,
+        selected: &[usize],
+    ) -> Result<Draft, StoreError> {
+        self.with_transaction(|session| {
+            let (offer, original) = checked_offer_tx(
+                session,
+                offer_id,
+                source_mail_id,
+                fingerprint,
+            )?;
+            let mut selected = selected.to_vec();
+            selected.sort_unstable();
+            if selected.is_empty()
+                || selected.len() > 10
+                || selected.iter().collect::<HashSet<_>>().len() != selected.len()
+                || selected.iter().any(|index| *index >= 200)
+            {
+                return Err(StoreError::invalid(
+                    "Choose valid distinct offered times.",
+                ));
+            }
+            if let Some(draft_id) = &offer.draft_id {
+                if offer.selected.as_deref() != Some(selected.as_slice()) {
+                    return Err(StoreError::conflict(
+                        "This offer already has a reviewed draft with different slots. Start a new check.",
+                    ));
+                }
+                let draft: Draft = get_record_tx(session.tx, session.key, KIND_DRAFT, draft_id)?
+                    .filter(|draft: &Draft| draft.account_id == offer.account_id)
+                    .ok_or_else(|| {
+                        StoreError::conflict(
+                            "The prepared draft was sent or removed. No replacement was created.",
+                        )
+                    })?;
+                return Ok(draft);
+            }
+            if selected.iter().any(|index| {
+                offer.slots.get(*index).is_none_or(|slot| {
+                    chrono::DateTime::parse_from_rfc3339(&slot.start)
+                        .map(|start| start.timestamp_millis() <= now_ms())
+                        .unwrap_or(true)
+                })
+            }) {
+                return Err(StoreError::conflict(
+                    "An offered time is unavailable or past. Check again.",
+                ));
+            }
+            let subject = if original.subject.to_ascii_lowercase().starts_with("re:") {
+                original.subject.clone()
+            } else {
+                format!("Re: {}", original.subject)
+            };
+            let lines = selected
+                .iter()
+                .map(|index| offered_time(&offer.slots[*index], &offer.settings.time_zone))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut references = original.references.clone().unwrap_or_default();
+            if let Some(message_id) = &original.message_id {
+                references.push(message_id.clone());
+            }
+            if references.len() > 100 {
+                references = references.split_off(references.len() - 100);
+            }
+            let content = DraftContent {
+                html: None,
+                invitation: None,
+                cc: Some(vec![]),
+                bcc: None,
+                attachments: None,
+                to: vec![offer.recipient.clone()],
+                subject,
+                body: format!(
+                    "Would one of these times work for you?\nTime zone: {}\n\n{}\n\nPlease reply with your preferred time. These times are not reserved.",
+                    offer.settings.time_zone, lines
+                ),
+                in_reply_to: original.message_id.clone(),
+                thread_id: original.thread_id.clone(),
+                references: Some(references),
+                send_unknown: Some(false),
+            };
+            let draft = create_draft_tx(session, &offer.account_id, content, None)?;
+            let mut saved = offer.clone();
+            saved.selected = Some(selected);
+            saved.draft_id = Some(draft.id.clone());
+            session.put_record(KIND_CALENDAR_OFFER, &saved.id, &saved)?;
+            Ok(draft)
+        })
+    }
+
+    pub fn book_calendar_offer(
+        &self,
+        offer_id: &str,
+        source_mail_id: &str,
+        fingerprint: &str,
+        slot_index: usize,
+    ) -> Result<CalendarEvent, StoreError> {
+        self.with_transaction(|session| {
+            let (offer, original) = checked_offer_tx(
+                session,
+                offer_id,
+                source_mail_id,
+                fingerprint,
+            )?;
+            if offer.draft_id.is_none()
+                || !offer
+                    .selected
+                    .as_deref()
+                    .is_some_and(|selected| selected.contains(&slot_index))
+            {
+                return Err(StoreError::conflict(
+                    "Choose a slot from the saved reviewed offer.",
+                ));
+            }
+            if let Some(booking) = &offer.booking {
+                let booked_slot = booking.get("slot").and_then(serde_json::Value::as_u64);
+                let event_id = booking.get("eventId").and_then(serde_json::Value::as_str);
+                if booked_slot != Some(slot_index as u64) {
+                    return Err(StoreError::conflict(
+                        "This offer was already booked for another slot.",
+                    ));
+                }
+                let event: CalendarEvent = event_id
+                    .and_then(|id| {
+                        get_record_tx(session.tx, session.key, KIND_CALENDAR_EVENT, id).transpose()
+                    })
+                    .transpose()?
+                    .ok_or_else(|| {
+                        StoreError::conflict(
+                            "The booked event was removed. No replacement was created.",
+                        )
+                    })?;
+                return Ok(event);
+            }
+            let slot = offer.slots.get(slot_index).ok_or_else(|| {
+                StoreError::conflict("Choose a slot from the saved reviewed offer.")
+            })?;
+            let events = list_records_tx::<CalendarEvent>(session.tx, session.key, KIND_CALENDAR_EVENT)?;
+            let busy = local_busy_periods(&events, &offer.settings.time_zone)?;
+            let from_ms = chrono::DateTime::parse_from_rfc3339(&offer.from)
+                .map_err(|_| StoreError::conflict("Saved offer unavailable."))?
+                .timestamp_millis();
+            let to_ms = chrono::DateTime::parse_from_rfc3339(&offer.to)
+                .map_err(|_| StoreError::conflict("Saved offer unavailable."))?
+                .timestamp_millis();
+            let free = available_slots(&offer.settings, from_ms, to_ms, &busy)
+                .map_err(StoreError::conflict)?;
+            if chrono::DateTime::parse_from_rfc3339(&slot.start)
+                .map(|start| start.timestamp_millis() <= now_ms())
+                .unwrap_or(true)
+                || !free
+                    .iter()
+                    .any(|value| value.start == slot.start && value.end == slot.end)
+            {
+                return Err(StoreError::conflict(
+                    "This slot is no longer free. Nothing was booked. Check and prepare a new offer.",
+                ));
+            }
+            let mut title = original.subject.trim().to_string();
+            loop {
+                let lower = title.to_ascii_lowercase();
+                let stripped = ["re:", "fw:", "fwd:"].iter().find_map(|prefix| {
+                    lower.starts_with(prefix).then(|| {
+                        title[prefix.len()..]
+                            .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':')
+                            .to_string()
+                    })
+                });
+                if let Some(next) = stripped {
+                    title = next;
+                } else {
+                    break;
+                }
+            }
+            if title.chars().count() > 300 {
+                title = title.chars().take(300).collect();
+            }
+            if title.is_empty() {
+                title = "Meeting".into();
+            }
+            let event = CalendarEvent {
+                id: Uuid::new_v4().to_string(),
+                source: CalendarEventSource::Local,
+                title,
+                start: slot.start.clone(),
+                end: slot.end.clone(),
+                all_day: false,
+                account_id: Some(offer.account_id.clone()),
+                location: None,
+                description: None,
+                meet_link: None,
+                attendees: vec![CalendarPerson {
+                    email: offer.recipient.clone(),
+                    name: None,
+                    response: None,
+                    self_person: None,
+                    organizer: None,
+                }],
+                source_mail_id: Some(offer.source_mail_id.clone()),
+                remote_id: None,
+                calendar_id: None,
+                calendar_name: None,
+                color: None,
+                html_link: None,
+                my_response: None,
+                uid: None,
+                sequence: None,
+                organizer: None,
+                cancelled: None,
+                revision: 1,
+                updated_at: now_ms(),
+                work_session: None,
+            };
+            validate_event_bounds(&event)?;
+            check_work_session_conflicts_tx(session.tx, session.key, &event)?;
+            session.put_record(KIND_CALENDAR_EVENT, &event.id, &event)?;
+            let mut saved = offer.clone();
+            saved.booking = Some(serde_json::json!({
+                "slot": slot_index,
+                "eventId": event.id,
+            }));
+            session.put_record(KIND_CALENDAR_OFFER, &saved.id, &saved)?;
+            Ok(event)
         })
     }
 

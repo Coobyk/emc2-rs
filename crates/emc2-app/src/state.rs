@@ -939,6 +939,58 @@ impl ComposeState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct OfferTimesForm {
+    pub open: bool,
+    pub mail_id: Option<String>,
+    pub preferences_open: bool,
+    pub days: [bool; 7],
+    pub start: TextEdit,
+    pub end: TextEdit,
+    pub duration_minutes: TextEdit,
+    pub buffer_minutes: TextEdit,
+    pub time_zone: TextEdit,
+    pub first_day: TextEdit,
+    pub last_day: TextEdit,
+    pub local_only: bool,
+    pub recipient_zone: TextEdit,
+    pub preview_offer_id: Option<String>,
+    pub selected: Vec<usize>,
+    pub pending: Option<&'static str>,
+    pub error: Option<String>,
+}
+
+impl Default for OfferTimesForm {
+    fn default() -> Self {
+        let mut days = [false; 7];
+        days[1..=5].fill(true);
+        let today = chrono::Local::now().date_naive();
+        Self {
+            open: false,
+            mail_id: None,
+            preferences_open: false,
+            days,
+            start: TextEdit::new("09:00"),
+            end: TextEdit::new("17:00"),
+            duration_minutes: TextEdit::new("30"),
+            buffer_minutes: TextEdit::new("0"),
+            time_zone: TextEdit::new("UTC"),
+            first_day: TextEdit::new(today.format("%Y-%m-%d").to_string()),
+            last_day: TextEdit::new(
+                (today + chrono::Duration::days(6))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            ),
+            local_only: false,
+            recipient_zone: TextEdit::new(""),
+            preview_offer_id: None,
+            selected: Vec::new(),
+            pending: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConnectAccountForm {
     pub provider: Provider,
     pub email: TextEdit,
@@ -1434,6 +1486,20 @@ pub enum BackendCommand {
     },
     SaveCommitment(Commitment),
     SaveProject(Project),
+    SaveAvailabilitySettings(emc2_core::AvailabilitySettings),
+    CheckOfferTimes(emc2_core::OfferCheckInput),
+    PrepareOfferDraft {
+        offer_id: String,
+        source_mail_id: String,
+        fingerprint: String,
+        selected: Vec<usize>,
+    },
+    BookOffer {
+        offer_id: String,
+        source_mail_id: String,
+        fingerprint: String,
+        slot: usize,
+    },
     SaveCalendarEvent(CalendarEvent),
     DeleteCalendarEvent {
         event_id: String,
@@ -1634,6 +1700,7 @@ pub struct AppState {
     pub contacts_search_edit: TextEdit,
     pub compose: Option<ComposeState>,
     pub connect_form: ConnectAccountForm,
+    pub offer_times: OfferTimesForm,
     pub teach_form: Option<TeachForm>,
     pub calendar_event_form: Option<CalendarEventForm>,
     pub quick_track_edit: TextEdit,
@@ -1662,6 +1729,8 @@ pub struct AppState {
     pub projects: Vec<Project>,
     pub decisions: Vec<ProjectDecision>,
     pub calendar_events: Vec<CalendarEvent>,
+    pub availability_settings: Option<emc2_core::AvailabilitySettings>,
+    pub calendar_offers: Vec<emc2_core::CalendarOffer>,
     pub google_calendars: Vec<emc2_core::GoogleCalendarConnection>,
     pub google_calendar_windows: Vec<emc2_core::GoogleCalendarWindow>,
     pub calendar_operations: Vec<emc2_core::CalendarOperation>,
@@ -1843,6 +1912,7 @@ impl AppState {
             contacts_search_edit: TextEdit::new(""),
             compose: None,
             connect_form: ConnectAccountForm::default(),
+            offer_times: OfferTimesForm::default(),
             teach_form: None,
             calendar_event_form: None,
             quick_track_edit: TextEdit::new(""),
@@ -1870,6 +1940,8 @@ impl AppState {
             projects: Vec::new(),
             decisions: Vec::new(),
             calendar_events: Vec::new(),
+            availability_settings: None,
+            calendar_offers: Vec::new(),
             google_calendars: Vec::new(),
             google_calendar_windows: Vec::new(),
             calendar_operations: Vec::new(),
@@ -2585,6 +2657,100 @@ impl AppState {
                     .is_none_or(|account| *account == mail.account_id)
             })
             .count()
+    }
+
+    pub fn offer_source_info_command(&self, mail_id: &str) -> Option<(String, String)> {
+        let mail = self.messages.iter().find(|mail| mail.id == mail_id)?;
+        let account = self
+            .accounts
+            .iter()
+            .find(|account| account.id == mail.account_id)?;
+        let value = serde_json::json!([
+            mail.id,
+            mail.account_id,
+            account.email,
+            mail.remote_id,
+            mail.message_id,
+            mail.thread_id,
+            mail.in_reply_to,
+            mail.references,
+            mail.address,
+            mail.reply_to,
+            mail.to,
+            mail.cc,
+            mail.subject,
+            mail.body,
+        ]);
+        let fingerprint = emc2_core::sha256_hex(value.to_string().as_bytes());
+        let header = if mail.direction == Some(emc2_core::MailDirection::Sent) {
+            mail.to.as_str()
+        } else {
+            mail.reply_to.as_deref().unwrap_or(&mail.address)
+        };
+        let recipient = if let Some(start) = header.rfind('<') {
+            let end = header[start + 1..].find('>')?;
+            header[start + 1..start + 1 + end].trim().to_string()
+        } else {
+            header
+                .split_whitespace()
+                .rfind(|token| token.contains('@'))?
+                .trim_matches(|ch| matches!(ch, '<' | '>' | '(' | ')' | ';' | ','))
+                .to_string()
+        };
+        Some((fingerprint, recipient))
+    }
+
+    pub fn availability_from_offer_form(&self) -> Result<emc2_core::AvailabilitySettings, String> {
+        let form = &self.offer_times;
+        let days = form
+            .days
+            .iter()
+            .enumerate()
+            .filter_map(|(day, enabled)| enabled.then_some(day as u8))
+            .collect::<Vec<_>>();
+        let duration_minutes = form
+            .duration_minutes
+            .text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Meeting length must be between 5 and 480 minutes.".to_string())?;
+        let buffer_minutes = form
+            .buffer_minutes
+            .text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Buffer must be at most 120 minutes.".to_string())?;
+        let settings = emc2_core::AvailabilitySettings {
+            days,
+            start: form.start.text.trim().to_string(),
+            end: form.end.text.trim().to_string(),
+            duration_minutes,
+            buffer_minutes,
+            time_zone: form.time_zone.text.trim().to_string(),
+        };
+        emc2_core::validate_availability_settings(&settings)?;
+        Ok(settings)
+    }
+
+    pub fn apply_offer_settings_to_form(&mut self) {
+        let Some(settings) = self.availability_settings.clone() else {
+            return;
+        };
+        self.offer_times.days = [false; 7];
+        for day in settings.days {
+            if let Some(enabled) = self.offer_times.days.get_mut(day as usize) {
+                *enabled = true;
+            }
+        }
+        self.offer_times.start.replace_text(settings.start);
+        self.offer_times.end.replace_text(settings.end);
+        self.offer_times
+            .duration_minutes
+            .replace_text(settings.duration_minutes.to_string());
+        self.offer_times
+            .buffer_minutes
+            .replace_text(settings.buffer_minutes.to_string());
+        self.offer_times.time_zone.replace_text(settings.time_zone);
     }
 
     pub fn snoozed_count(&self) -> usize {

@@ -1129,6 +1129,51 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 }
             }
         }
+        BackendEvent::OfferTimesFinished { action, result } => {
+            state.offer_times.pending = None;
+            match (action, result) {
+                (
+                    crate::backend::OfferTimesAction::SaveSettings,
+                    Ok(crate::backend::OfferTimesOutcome::Settings),
+                ) => {
+                    state.offer_times.error = None;
+                    state.offer_times.preferences_open = false;
+                    state.status_note = Some("Availability preferences saved.".into());
+                }
+                (
+                    crate::backend::OfferTimesAction::Check,
+                    Ok(crate::backend::OfferTimesOutcome::Check(offer)),
+                ) => {
+                    state.offer_times.error = None;
+                    state.offer_times.preview_offer_id = Some(offer.id.clone());
+                    state.offer_times.selected.clear();
+                    state.status_note = Some(format!(
+                        "{} offered times are available.",
+                        offer.slots.len()
+                    ));
+                }
+                (
+                    crate::backend::OfferTimesAction::PrepareDraft,
+                    Ok(crate::backend::OfferTimesOutcome::Draft(draft)),
+                ) => {
+                    state.offer_times.error = None;
+                    state.compose = Some(ComposeState::from_draft(&draft));
+                    state.status_note = Some("Draft prepared. Review it and press Send.".into());
+                }
+                (
+                    crate::backend::OfferTimesAction::Book,
+                    Ok(crate::backend::OfferTimesOutcome::Booking(_)),
+                ) => {
+                    state.offer_times.error = None;
+                    state.status_note = Some("Chosen time booked in Calendar.".into());
+                }
+                (_, Err(error)) => {
+                    state.offer_times.error = Some(error.clone());
+                    state.status_note = Some("Offer times action failed.".into());
+                }
+                _ => {}
+            }
+        }
         BackendEvent::Notice { kind, message } => {
             state.status_note = Some(message.clone());
             push_backend_toast(state, kind, message);
@@ -1167,6 +1212,8 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.projects = snapshot.projects;
     state.decisions = snapshot.decisions;
     state.calendar_events = snapshot.calendar_events;
+    state.availability_settings = snapshot.availability_settings;
+    state.calendar_offers = snapshot.calendar_offers;
     state.google_calendars = snapshot.google_calendars;
     state.google_calendar_windows = snapshot.google_calendar_windows;
     state.calendar_operations = snapshot.calendar_operations;

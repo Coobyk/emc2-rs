@@ -2538,6 +2538,60 @@ pub struct CalendarOffer {
     pub booking: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferSourceInfo {
+    pub fingerprint: String,
+    pub recipient: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferCheckInput {
+    pub id: String,
+    pub source_mail_id: String,
+    pub fingerprint: String,
+    pub first_day: String,
+    pub last_day: String,
+    pub google: Vec<BusySelection>,
+}
+
+pub fn offered_time(slot: &BusyPeriod, time_zone: &str) -> String {
+    let Ok(zone) = time_zone.parse::<chrono_tz::Tz>() else {
+        return format!("{} to {} ({time_zone})", slot.start, slot.end);
+    };
+    let endpoint = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map(|instant| {
+                instant
+                    .with_timezone(&zone)
+                    .format("%a, %b %-d, %Y, %I:%M %p UTC%:z")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| value.to_string())
+    };
+    format!(
+        "{} to {} ({time_zone})",
+        endpoint(&slot.start),
+        endpoint(&slot.end)
+    )
+}
+
+pub fn zoned_day_start_ms(day: &str, time_zone: &str) -> Result<i64, String> {
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .map_err(|_| "Choose valid calendar dates.".to_string())?;
+    let zone: chrono_tz::Tz = time_zone
+        .parse()
+        .map_err(|_| "Enter a valid IANA time zone.".to_string())?;
+    let midnight = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| "This calendar date does not exist in the chosen time zone.".to_string())?;
+    match zone.from_local_datetime(&midnight) {
+        chrono::LocalResult::Single(value) => Ok(value.timestamp_millis()),
+        _ => Err("This calendar date does not exist unambiguously in the chosen time zone.".into()),
+    }
+}
+
 fn valid_clock_time(value: &str) -> bool {
     chrono::NaiveTime::parse_from_str(value, "%H:%M").is_ok()
 }
@@ -2594,8 +2648,7 @@ pub fn validate_offer_selection(offer: &CalendarOffer, selected: &[usize]) -> Re
     Ok(())
 }
 
-/// Compute bounded UTC availability slots. Arbitrary IANA-zone conversion is a
-/// backend integration concern because the core crate intentionally has no timezone database.
+/// Compute bounded UTC availability slots in the selected IANA zone.
 pub fn available_slots(
     settings: &AvailabilitySettings,
     from_ms: i64,

@@ -3,11 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use emc2_core::{
-    Account, AccountCredentials, CalendarEvent, CalendarEventSource, Commitment, CommitmentStatus,
-    ComposePreferences, ComposeTemplate, ContactImportFormat, DraftContent, InboxTab, Mail,
-    MailSearchMatch, OutboxState, Project, Provider, ReadFilter, RelevanceFilter, Rule,
-    SavedViewDefinition, SavedViewKind, SavedViewSort, SendPayload, StoredAccount, WorkSession,
-    WorkSessionStatus, preview_contact_import,
+    Account, AccountCredentials, AvailabilitySettings, CalendarEvent, CalendarEventSource,
+    Commitment, CommitmentStatus, ComposePreferences, ComposeTemplate, ContactImportFormat,
+    DraftContent, InboxTab, Mail, MailSearchMatch, OfferCheckInput, OutboxState, Project, Provider,
+    ReadFilter, RelevanceFilter, Rule, SavedViewDefinition, SavedViewKind, SavedViewSort,
+    SendPayload, StoredAccount, WorkSession, WorkSessionStatus, preview_contact_import,
 };
 use emc2_store::{
     DataKey, MailStore, StoreError, backup_sha256, encode_key_for_environment, generate_key,
@@ -800,4 +800,118 @@ fn embedded_attachment_bytes_are_encrypted_and_roundtrip() {
         .expect("encrypted attachment record");
     assert!(!encrypted.contains("logo.png"));
     assert!(!encrypted.contains("aW1hZ2U"));
+}
+
+#[test]
+fn availability_offers_validate_source_identity_and_exclude_local_busy_time() {
+    let profile = TempProfile::new("availability-offers");
+    let store = open_store(&profile);
+    save_account(&store, "acct");
+    let message = mail("acct", "offer-source", "Planning", "Can we meet?");
+    store.save_mail(&message).unwrap();
+    let source = store.offer_source_info(&message.id).unwrap();
+    assert_eq!(source.recipient, "alice@example.com");
+    assert_eq!(source.fingerprint.len(), 64);
+
+    let settings = AvailabilitySettings {
+        days: vec![0, 1, 2, 3, 4, 5, 6],
+        start: "00:00".into(),
+        end: "23:59".into(),
+        duration_minutes: 60,
+        buffer_minutes: 0,
+        time_zone: "UTC".into(),
+    };
+    store.save_availability_settings(&settings).unwrap();
+    let day = (chrono::Utc::now() + chrono::Duration::days(2))
+        .format("%Y-%m-%d")
+        .to_string();
+    store
+        .save_calendar_event(
+            &event(
+                "busy",
+                &format!("{day}T12:00:00.000Z"),
+                &format!("{day}T13:00:00.000Z"),
+                None,
+            ),
+            None,
+        )
+        .unwrap();
+    let input = OfferCheckInput {
+        id: Uuid::new_v4().to_string(),
+        source_mail_id: message.id.clone(),
+        fingerprint: source.fingerprint.clone(),
+        first_day: day.clone(),
+        last_day: day,
+        google: vec![],
+    };
+    let offer = store.check_calendar_offer(&input).unwrap();
+    assert_eq!(offer.account_id, "acct");
+    assert_eq!(offer.recipient, "alice@example.com");
+    assert!(!offer.slots.is_empty());
+    assert!(
+        offer
+            .slots
+            .iter()
+            .all(|slot| slot.start != format!("{}T12:00:00.000Z", input.first_day))
+    );
+    let replay = store.check_calendar_offer(&input).unwrap();
+    assert_eq!(replay, offer);
+    let mut changed = input.clone();
+    changed.fingerprint = "0".repeat(64);
+    assert!(matches!(
+        store.check_calendar_offer(&changed).unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+    let mut google = input.clone();
+    google.id = Uuid::new_v4().to_string();
+    google.google = vec![emc2_core::BusySelection {
+        account_id: "acct".into(),
+        calendar_ids: vec!["primary".into()],
+    }];
+    assert!(matches!(
+        store.check_calendar_offer(&google).unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+
+    let draft = store
+        .prepare_offer_draft(&offer.id, &message.id, &source.fingerprint, &[1, 0])
+        .unwrap();
+    assert_eq!(draft.account_id, "acct");
+    assert_eq!(draft.to, vec!["alice@example.com"]);
+    assert_eq!(draft.subject, "Re: Planning");
+    assert!(
+        draft
+            .body
+            .contains("Would one of these times work for you?")
+    );
+    assert!(draft.body.contains("Time zone: UTC"));
+    assert!(draft.body.contains("These times are not reserved."));
+    let replayed = store
+        .prepare_offer_draft(&offer.id, &message.id, &source.fingerprint, &[0, 1])
+        .unwrap();
+    assert_eq!(replayed.id, draft.id);
+    assert!(matches!(
+        store
+            .prepare_offer_draft(&offer.id, &message.id, &source.fingerprint, &[0])
+            .unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+
+    let booked = store
+        .book_calendar_offer(&offer.id, &message.id, &source.fingerprint, 0)
+        .unwrap();
+    assert_eq!(booked.source, CalendarEventSource::Local);
+    assert_eq!(booked.account_id.as_deref(), Some("acct"));
+    assert_eq!(booked.source_mail_id.as_deref(), Some(message.id.as_str()));
+    assert_eq!(booked.attendees[0].email, "alice@example.com");
+    let replayed_booking = store
+        .book_calendar_offer(&offer.id, &message.id, &source.fingerprint, 0)
+        .unwrap();
+    assert_eq!(replayed_booking.id, booked.id);
+    assert!(matches!(
+        store
+            .book_calendar_offer(&offer.id, &message.id, &source.fingerprint, 1)
+            .unwrap_err(),
+        StoreError::Conflict(_)
+    ));
 }

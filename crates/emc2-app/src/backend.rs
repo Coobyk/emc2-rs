@@ -230,6 +230,22 @@ pub fn default_profile_dir() -> PathBuf {
         .join("emc2")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferTimesAction {
+    SaveSettings,
+    Check,
+    PrepareDraft,
+    Book,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OfferTimesOutcome {
+    Settings,
+    Check(emc2_core::CalendarOffer),
+    Draft(Draft),
+    Booking(CalendarEvent),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendEvent {
     ConnectAccountFinished {
@@ -301,6 +317,10 @@ pub enum BackendEvent {
         run_id: u64,
         cancelled: bool,
         result: Result<ProviderSearchResult, String>,
+    },
+    OfferTimesFinished {
+        action: OfferTimesAction,
+        result: Result<OfferTimesOutcome, String>,
     },
     Notice {
         kind: ToastKind,
@@ -542,6 +562,8 @@ pub(crate) struct StateSnapshot {
     pub projects: Vec<Project>,
     pub decisions: Vec<ProjectDecision>,
     pub calendar_events: Vec<CalendarEvent>,
+    pub availability_settings: Option<emc2_core::AvailabilitySettings>,
+    pub calendar_offers: Vec<emc2_core::CalendarOffer>,
     pub google_calendars: Vec<emc2_core::GoogleCalendarConnection>,
     pub google_calendar_windows: Vec<emc2_core::GoogleCalendarWindow>,
     pub calendar_operations: Vec<emc2_core::CalendarOperation>,
@@ -1071,6 +1093,9 @@ impl BackendBridge {
         state.decisions = workspace.decisions;
         state.proposals = workspace.proposals;
         state.calendar_events = self.store.list_calendar_events()?;
+        state.availability_settings = self.store.availability_settings()?;
+        state.calendar_offers = self.store.list_calendar_offers()?;
+        state.apply_offer_settings_to_form();
         state.contacts = self.store.list_contacts()?;
         state.recent_recipients = self.store.list_recent_recipients(None)?;
         state.saved_views = self.store.list_views()?;
@@ -1633,6 +1658,8 @@ fn capture_state_snapshot(
         projects: workspace.projects,
         decisions: workspace.decisions,
         calendar_events,
+        availability_settings: store.availability_settings().ok()?,
+        calendar_offers: store.list_calendar_offers().ok()?,
         google_calendars: store.list_records("googleCalendar").ok()?,
         google_calendar_windows,
         calendar_operations,
@@ -1940,6 +1967,64 @@ impl BackendWorker {
             }
             BackendCommand::SaveCommitment(commitment) => self.save_commitment(&commitment),
             BackendCommand::SaveProject(project) => self.save_project(&project),
+            BackendCommand::SaveAvailabilitySettings(settings) => {
+                let result = self
+                    .store
+                    .save_availability_settings(&settings)
+                    .map(|_| OfferTimesOutcome::Settings)
+                    .map_err(|error| error.to_string());
+                self.sink.emit(BackendEvent::OfferTimesFinished {
+                    action: OfferTimesAction::SaveSettings,
+                    result,
+                });
+                Ok(())
+            }
+            BackendCommand::CheckOfferTimes(input) => {
+                let result = self
+                    .store
+                    .check_calendar_offer(&input)
+                    .map(OfferTimesOutcome::Check)
+                    .map_err(|error| error.to_string());
+                self.sink.emit(BackendEvent::OfferTimesFinished {
+                    action: OfferTimesAction::Check,
+                    result,
+                });
+                Ok(())
+            }
+            BackendCommand::PrepareOfferDraft {
+                offer_id,
+                source_mail_id,
+                fingerprint,
+                selected,
+            } => {
+                let result = self
+                    .store
+                    .prepare_offer_draft(&offer_id, &source_mail_id, &fingerprint, &selected)
+                    .map(OfferTimesOutcome::Draft)
+                    .map_err(|error| error.to_string());
+                self.sink.emit(BackendEvent::OfferTimesFinished {
+                    action: OfferTimesAction::PrepareDraft,
+                    result,
+                });
+                Ok(())
+            }
+            BackendCommand::BookOffer {
+                offer_id,
+                source_mail_id,
+                fingerprint,
+                slot,
+            } => {
+                let result = self
+                    .store
+                    .book_calendar_offer(&offer_id, &source_mail_id, &fingerprint, slot)
+                    .map(OfferTimesOutcome::Booking)
+                    .map_err(|error| error.to_string());
+                self.sink.emit(BackendEvent::OfferTimesFinished {
+                    action: OfferTimesAction::Book,
+                    result,
+                });
+                Ok(())
+            }
             BackendCommand::SaveCalendarEvent(event) => self.save_calendar_event(&event),
             BackendCommand::DeleteCalendarEvent { event_id, revision } => self
                 .store
@@ -5803,7 +5888,8 @@ mod tests {
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
-                | BackendEvent::ProviderSearchFinished { .. } => {}
+                | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
         assert!(saw_connect);
@@ -5941,7 +6027,8 @@ mod tests {
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
-                | BackendEvent::ProviderSearchFinished { .. } => {}
+                | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
 
@@ -6224,7 +6311,8 @@ mod tests {
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
-                | BackendEvent::ProviderSearchFinished { .. } => {}
+                | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
 
@@ -6306,7 +6394,8 @@ mod tests {
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
-                | BackendEvent::ProviderSearchFinished { .. } => {}
+                | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
 
@@ -6728,7 +6817,8 @@ mod tests {
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
-                | BackendEvent::ProviderSearchFinished { .. } => {}
+                | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
 

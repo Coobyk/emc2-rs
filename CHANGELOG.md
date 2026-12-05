@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Offer times now support the Electron reviewed local-only workflow in the mail reader: encrypted availability preferences, deterministic free-time checks with source fingerprints, selectable slots, idempotent reply-draft preparation, explicit agreement-only booking into Calendar, replay/conflict protection and recipient time-zone display validation. Google free/busy selection remains unavailable and the native UI requires explicit local-only mode.
 - Custom IMAP SMTP security now uses the Electron fixed 465/TLS or 587/STARTTLS selector instead of a free-form port field.
 - Account connection detail dialogs now use fixed provider-specific titles/forms like Electron instead of switching provider pills mid-entry.
 - Account connection forms now use the Electron provider guidance copy, expose official app-password help as an external link, and show the credential-storage footer in the dialog actions.
