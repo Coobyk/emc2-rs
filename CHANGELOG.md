@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Sorting and connection settings now mirror the Electron disclosure behavior more closely: sorting details are collapsed behind a summary, autopilot precedes sender rules, rule rows use the original destination/provenance/relevance wording, and Google setup plus sorting keys are hidden until their details row is opened.
 - Account disconnection now uses a blocking modal confirmation with the original privacy-safe warning copy instead of expanding an inline panel, while still avoiding optimistic removal before the backend accepts the command.
 - Sidebar navigation groups now mirror the Electron source-list structure more closely: compose and sections use the original spacing, sticky opaque fold headings use the final 12px semibold sentence-case style, selected rows use the asymmetric accent wash and inset border, and count pills use the accent-soft treatment including zero-count drafts.
 - Accounts settings now use the original connected/connect group structure, provider-mark rows, privacy-safe fixed status copy, duplicate account labels and link-style Rename / Retry connection / Disconnect actions plus inline provider choices; sidebar attention counts also match the Electron rule that cleanup warnings alone do not count as attention.

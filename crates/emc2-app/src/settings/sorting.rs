@@ -1,33 +1,42 @@
 use emc2_core::{INBOX_AUTOPILOT_TABS, InboxTab};
-use rune::{El, col, el, row};
+use rune::{El, TextStyle, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::{
-    card, description_text, integration_note, label_text, setting_row, switch_control,
-    switch_control_disabled,
+    card, description_text, integration_note, label_text, setting_row, settings_ui,
+    settings_ui_mut, switch_control, switch_control_disabled,
 };
 use crate::state::{AppState, BackendCommand};
 use crate::theme::Emc2Theme;
 
-fn rule_destination(rule: &emc2_core::Rule) -> String {
-    let category = match rule.category {
-        emc2_core::Category::Important => "Important",
-        emc2_core::Category::Other => "Other",
-    };
-    let tab = rule
-        .tab
-        .map(|tab| match tab {
-            emc2_core::InboxTab::Primary => "Primary",
-            emc2_core::InboxTab::Social => "Social",
-            emc2_core::InboxTab::Promotions => "Promotions",
-            emc2_core::InboxTab::Newsletters => "Newsletters",
-            emc2_core::InboxTab::Transactions => "Transactions",
-            emc2_core::InboxTab::Updates => "Updates",
-        })
-        .unwrap_or("Inbox");
-    format!("{tab} · {category} · relevance {}", rule.relevance)
+fn tab_label(tab: InboxTab) -> &'static str {
+    match tab {
+        InboxTab::Primary => "Primary",
+        InboxTab::Social => "Social",
+        InboxTab::Promotions => "Promotions",
+        InboxTab::Newsletters => "Newsletters",
+        InboxTab::Transactions => "Transactions",
+        InboxTab::Updates => "Updates",
+    }
 }
 
+fn rule_destination(rule: &emc2_core::Rule) -> String {
+    if let Some(tab) = rule.tab {
+        format!("Routed to {}", tab_label(tab))
+    } else if rule.category == emc2_core::Category::Important {
+        "Pinned to Primary".into()
+    } else {
+        "Sorted by type".into()
+    }
+}
+
+fn relevance_label(relevance: u8) -> &'static str {
+    match relevance {
+        1 => "low",
+        3 => "high",
+        _ => "medium",
+    }
+}
 fn save_inbox_autopilot(s: &mut AppState, settings: emc2_core::InboxAutopilotSettings) {
     if settings.validate().is_err() {
         return;
@@ -151,11 +160,6 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
     let mut rows = Vec::new();
     for rule in &state.rules {
         let id = rule.id.clone();
-        let provenance = if rule.agent_id.is_some() {
-            "Created by a reviewed agent proposal"
-        } else {
-            "Created through Teach"
-        };
         rows.push(
             row()
                 .key(format!("sorting-rule-{}", rule.id))
@@ -171,16 +175,21 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
                         .child(label_text(state.display_text(&rule.sender, None), theme))
                         .child(description_text(
                             format!(
-                                "{} · {} · {}",
+                                "{}{}{} · {} relevance",
                                 rule_destination(rule),
-                                provenance,
-                                state.display_text(&rule.instruction, None)
+                                if rule.agent_id.is_some() {
+                                    " · Set by an assistant"
+                                } else {
+                                    ""
+                                },
+                                state.display_text(&rule.sender, None),
+                                relevance_label(rule.relevance),
                             ),
                             theme,
                         )),
                 )
                 .child(
-                    Button::new("Delete rule")
+                    Button::new("Remove")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -196,8 +205,8 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
         rows.push(setting_row(
             "sorting-empty-row",
             theme,
-            "No teach rules",
-            "Use Teach from a message to create sender rules.",
+            "No sender rules yet.",
+            "Press m on any email to teach Emc² how to sort that sender.",
             el(),
         ));
     }
@@ -220,15 +229,51 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
             "Local sorting is on. Optional AI sorting keys are under Google and connections.".into()
         }
     );
+    let details_open = settings_ui(|ui| ui.sorting_details_open);
+    let mut details_disclosure = col().key("sorting-details").w_full().gap(6.0).child(
+        row()
+            .key("sorting-details-summary")
+            .label(if details_open {
+                "Hide sorting details"
+            } else {
+                "Show sorting details"
+            })
+            .role("button")
+            .focusable(true)
+            .w_full()
+            .min_h(28.0)
+            .center_y()
+            .gap(6.0)
+            .on_press(|_: &mut AppState| {
+                settings_ui_mut(|ui| ui.sorting_details_open = !ui.sorting_details_open);
+            })
+            .child(
+                icon(
+                    if details_open {
+                        &crate::icons::CHEVRON_UP
+                    } else {
+                        &crate::icons::CHEVRON_DOWN
+                    },
+                    12.0,
+                )
+                .color(theme.text_muted),
+            )
+            .child(
+                text("Sorting details")
+                    .font(TextStyle::new(13.0, 500.0).lh(17.0))
+                    .color(theme.text),
+            ),
+    );
+    if details_open {
+        details_disclosure =
+            details_disclosure.child(integration_note("sorting-details-note", theme, &details));
+    }
     col()
         .key("settings-sorting")
         .w_full()
         .gap(14.0)
-        .child(integration_note(
-            "sorting-details-note",
-            theme,
-            &details,
-        ))
+        .child(details_disclosure)
+        .child(inbox_autopilot_card(state, theme, kit))
         .child(card(
             "sorting-rules-card",
             theme,
@@ -236,7 +281,6 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
             "Sender rules sort matching mail into tabs and categories. Instructions and sender names are redacted in privacy mode.",
             rows,
         ))
-        .child(inbox_autopilot_card(state, theme, kit))
 }
 
 #[cfg(test)]

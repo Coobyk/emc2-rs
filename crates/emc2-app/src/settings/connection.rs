@@ -1,5 +1,5 @@
 use emc2_core::{JevProvider, jev_provider_metadata, jev_provider_of};
-use rune::{El, TextStyle, col, row, text};
+use rune::{El, TextStyle, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::{card, segmented, settings_ui, settings_ui_mut};
@@ -288,17 +288,61 @@ pub(crate) fn connection_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
             ),
     );
 
-    col()
+    let details_open = settings_ui(|ui| ui.connection_details_open);
+    let summary = row()
+        .key("connection-details-summary")
+        .label(if details_open {
+            "Hide Google setup and sorting keys"
+        } else {
+            "Show Google setup and sorting keys"
+        })
+        .role("button")
+        .focusable(true)
+        .w_full()
+        .max_w(780.0)
+        .min_h(44.0)
+        .px(14.0)
+        .py(12.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .radius(10.0)
+        .fill(theme.surface)
+        .border(1.0, theme.line)
+        .on_press(|_: &mut AppState| {
+            settings_ui_mut(|ui| ui.connection_details_open = !ui.connection_details_open);
+        })
+        .child(
+            text("Google setup and sorting keys")
+                .font(TextStyle::new(13.0, 500.0).lh(17.0))
+                .color(theme.text),
+        )
+        .child(
+            icon(
+                if details_open {
+                    &crate::icons::CHEVRON_UP
+                } else {
+                    &crate::icons::CHEVRON_DOWN
+                },
+                12.0,
+            )
+            .color(theme.text_muted),
+        );
+    let mut section = col()
         .key("settings-connection")
         .w_full()
-        .gap(14.0)
-        .child(card(
+        .gap(10.0)
+        .child(summary);
+    if details_open {
+        section = section.child(card(
             "connection-google-card",
             theme,
             "Google setup and sorting keys",
             "Set up Google sign-in and optional sorting providers on this computer.",
             rows,
-        ))
+        ));
+    }
+    section
 }
 
 #[cfg(test)]
@@ -330,7 +374,9 @@ mod tests {
 
     #[test]
     fn connection_form_groups_google_and_provider_keys() {
-        let rt = runtime(AppState::demo());
+        let mut rt = runtime(AppState::demo());
+        assert!(rt.find("connection-client-id-input").is_none());
+        click(&mut rt, "connection-details-summary");
         for key in [
             "connection-google-card",
             "connection-client-id-input",
@@ -346,6 +392,7 @@ mod tests {
     #[test]
     fn save_queues_one_connection_command_and_clears_secret_edits() {
         let mut rt = runtime(AppState::demo());
+        click(&mut rt, "connection-details-summary");
         rt.update(|state, _| {
             state.connection_client_id.replace_text(" client-id ");
             state
@@ -380,7 +427,8 @@ mod tests {
         state.ai_sort.provider = "typesafe".into();
         state.ai_sort.key_present = true;
         settings_ui_mut(|ui| ui.ai_sort.provider = "vercel".into());
-        let rt = runtime(state);
+        let mut rt = runtime(state);
+        click(&mut rt, "connection-details-summary");
         assert!(rt.find("connection-provider-change-clears-key").is_some());
         assert!(rt.find("connection-ai-key-stored-row").is_none());
         settings_ui_mut(|ui| ui.ai_sort.provider.clear());

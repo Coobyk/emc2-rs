@@ -64,6 +64,8 @@ struct SettingsUiState {
     compose_feedback: Option<String>,
     compose_private_revealed: bool,
     privacy_feedback: Option<String>,
+    sorting_details_open: bool,
+    connection_details_open: bool,
 }
 
 #[derive(Default)]
@@ -816,6 +818,7 @@ mod tests {
     fn connection_save_queues_write_only_google_settings() {
         let mut rt = runtime_for(SettingsSection::Connection);
         rt.frame(0.0);
+        click_key(&mut rt, "connection-details-summary");
         rt.state
             .connection_client_id
             .replace_text("client.apps.googleusercontent.com");
@@ -1059,6 +1062,10 @@ mod tests {
         ] {
             let mut rt = runtime_for(section);
             rt.frame(0.0);
+            if section == SettingsSection::Connection {
+                assert_key(&mut rt, "connection-details-summary");
+                click_key(&mut rt, "connection-details-summary");
+            }
             for key in keys {
                 assert_key(&mut rt, key);
             }
