@@ -52,12 +52,11 @@ pub enum SettingsSection {
     Compose,
     Branding,
     Connection,
+    PhoneAccess,
     Notifications,
     Privacy,
     Interaction,
-    AiAgents,
     Mcp,
-    Backup,
     About,
 }
 

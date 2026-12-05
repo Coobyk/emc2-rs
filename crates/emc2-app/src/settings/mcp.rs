@@ -75,7 +75,7 @@ pub(crate) fn mcp_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El 
                 .build(kit)
                 .key("regenerate-mcp-token-button"),
         );
-    col().key("settings-mcp").w_full().gap(14.0)
+    col().key("settings-mcp-local").w_full().gap(14.0)
         .child(card("mcp-access-card", theme, "Local MCP", "MCP is loopback-only and remains off unless explicitly enabled.", vec![
             setting_row("mcp-enabled-row", theme, "Enable local loopback MCP", "Off by default. Enables local tools over 127.0.0.1 only.", switch_control(kit, "mcp-enabled-switch", "Enable local loopback MCP", state.mcp.enabled, |s| update_mcp(s, |mcp| mcp.enabled = !mcp.enabled))),
             setting_row("mcp-send-row", theme, "Allow sending replies", "Separate opt-in, disabled while MCP itself is off. Approved replies still open in Drafts for review.", Switch::new(state.mcp.allow_sending).label("Allow sending replies").hide_label().disabled(!state.mcp.enabled)

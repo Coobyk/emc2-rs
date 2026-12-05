@@ -9,6 +9,7 @@ mod connection;
 mod interaction;
 mod mcp;
 mod notifications;
+mod phone;
 mod privacy;
 mod sorting;
 mod theme_editor;
@@ -16,7 +17,7 @@ mod theme_editor;
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use rune::{Color, El, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
 
 use self::about::about_section;
@@ -30,6 +31,7 @@ use self::connection::connection_section;
 use self::interaction::interaction_section;
 use self::mcp::mcp_section;
 use self::notifications::notifications_section;
+use self::phone::phone_access_section;
 use self::privacy::privacy_section;
 use self::sorting::sorting_section;
 use crate::icons;
@@ -54,6 +56,7 @@ struct SettingsUiState {
     disconnect_confirm: Option<String>,
     renaming_account: Option<String>,
     rename_revealed: bool,
+    phone_help_open: bool,
     selected_template: Option<String>,
     selected_signature_account: Option<String>,
     compose_feedback: Option<String>,
@@ -322,76 +325,85 @@ fn integration_note(key: &'static str, theme: &Emc2Theme, text_value: &str) -> E
 
 fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
     match section {
-        SettingsSection::Appearance => (
-            "Appearance",
-            "Theme, materials, reading layout and text presentation.",
+        SettingsSection::Accounts => ("Accounts", "Connect email and check each account’s status."),
+        SettingsSection::Mcp => (
+            "AI and agents",
+            "Set up assistants, keys and account permissions.",
         ),
-        SettingsSection::Accounts => (
-            "Accounts",
-            "Connected mail accounts, synchronization health and irreversible removal.",
-        ),
-        SettingsSection::Sorting => ("Sorting", "Teach rules and local/AI sorting behavior."),
-        SettingsSection::Compose => (
-            "Compose",
-            "Undo send, signatures and reusable plain-text templates.",
-        ),
-        SettingsSection::Branding => (
-            "Sender logos",
-            "Fetch and cache company logos for sender avatars.",
+        SettingsSection::PhoneAccess => (
+            "Phone access",
+            "Open Emc² securely from your phone through private Tailscale HTTPS.",
         ),
         SettingsSection::Connection => (
             "Google and connections",
-            "Google sign-in and optional sorting-provider connection settings.",
+            "Set up Google sign-in and optional sorting providers on this computer.",
+        ),
+        SettingsSection::Sorting => (
+            "Sorting and Teach",
+            "Review the rules you taught Emc² to organize your mail.",
+        ),
+        SettingsSection::Compose => (
+            "Templates and signatures",
+            "Reuse message text and add a sign-off to your emails.",
         ),
         SettingsSection::Notifications => (
             "Notifications",
-            "In-app and desktop new-mail notification behavior.",
+            "Choose which floating notices appear and where they show.",
+        ),
+        SettingsSection::Interaction => (
+            "Keyboard and mouse",
+            "Choose how mail opens and customize your keyboard shortcuts.",
         ),
         SettingsSection::Privacy => (
             "Privacy",
-            "Privacy mode, remote images and exact name redaction rules.",
+            "Choose which names stay hidden or visible when personal information is hidden.",
         ),
-        SettingsSection::Interaction => (
-            "Interaction",
-            "Pointer behavior, gestures and every mail keyboard shortcut.",
+        SettingsSection::Appearance => (
+            "Appearance",
+            "Choose a comfortable theme, reading layout and window style.",
         ),
-        SettingsSection::AiAgents => (
-            "AI and agents",
-            "Local agent review, provider access and automation boundaries.",
-        ),
-        SettingsSection::Mcp => (
-            "MCP",
-            "Local loopback MCP access and its explicit permissions.",
-        ),
-        SettingsSection::Backup => (
-            "Backup",
-            "User-passphrase encrypted export, preview and restore.",
-        ),
+        SettingsSection::Branding => ("Sender logos", "Fetch and cache company logos for senders."),
         SettingsSection::About => (
-            "About",
-            "Version, update, storage and local behavior facts.",
+            "About and storage",
+            "Understand local storage, sync and what happens when the app closes.",
         ),
     }
 }
 
 #[cfg(test)]
-fn all_sections() -> [SettingsSection; 13] {
+fn all_sections() -> [SettingsSection; 12] {
     [
-        SettingsSection::Appearance,
         SettingsSection::Accounts,
+        SettingsSection::Mcp,
+        SettingsSection::PhoneAccess,
+        SettingsSection::Connection,
         SettingsSection::Sorting,
         SettingsSection::Compose,
-        SettingsSection::Branding,
-        SettingsSection::Connection,
         SettingsSection::Notifications,
-        SettingsSection::Privacy,
         SettingsSection::Interaction,
-        SettingsSection::AiAgents,
-        SettingsSection::Mcp,
-        SettingsSection::Backup,
+        SettingsSection::Privacy,
+        SettingsSection::Appearance,
+        SettingsSection::Branding,
         SettingsSection::About,
     ]
 }
+
+fn section_icon(section: SettingsSection) -> &'static rune::Icon {
+    match section {
+        SettingsSection::Accounts => &icons::AT_SIGN,
+        SettingsSection::Mcp => &icons::CPU,
+        SettingsSection::PhoneAccess | SettingsSection::Connection => &icons::PLUG,
+        SettingsSection::Sorting => &icons::SORT,
+        SettingsSection::Compose => &icons::COMPOSE,
+        SettingsSection::Notifications => &icons::TAB_UPDATES,
+        SettingsSection::Interaction => &icons::KEYBOARD,
+        SettingsSection::Privacy => &icons::PRIVACY_OFF,
+        SettingsSection::Appearance => &icons::PALETTE,
+        SettingsSection::Branding => &icons::IMAGES,
+        SettingsSection::About => &icons::INFO,
+    }
+}
+
 fn rail_section_button(
     theme: &Emc2Theme,
     section: SettingsSection,
@@ -404,6 +416,7 @@ fn rail_section_button(
         .w_full()
         .h(32.0)
         .px(10.0)
+        .gap(8.0)
         .center_y()
         .radius(RADIUS_CONTROL)
         .fill(if active {
@@ -417,6 +430,11 @@ fn rail_section_button(
         .role("button")
         .label(format!("Open {label} settings"))
         .on_press(move |s: &mut AppState| s.route = NavRoute::Settings(section))
+        .child(icon(section_icon(section), 15.0).color(if active {
+            theme.text
+        } else {
+            theme.text_secondary
+        }))
         .child(
             text(label)
                 .font(TextStyle::new(12.5, if active { 600.0 } else { 450.0 }).lh(16.0))
@@ -439,7 +457,12 @@ fn rail_group(
         .iter()
         .copied()
         .filter(|section| {
-            query.is_empty() || section_meta(*section).0.to_lowercase().contains(query)
+            query.is_empty() || {
+                let (label, description) = section_meta(*section);
+                format!("{label} {description}")
+                    .to_lowercase()
+                    .contains(query)
+            }
         })
         .collect();
     if visible.is_empty() {
@@ -470,7 +493,11 @@ fn section_rail(state: &AppState, theme: &Emc2Theme, kit: &Kit, selected: Settin
         rail_group(
             theme,
             "Connections",
-            &[SettingsSection::Accounts, SettingsSection::Connection],
+            &[
+                SettingsSection::Accounts,
+                SettingsSection::PhoneAccess,
+                SettingsSection::Connection,
+            ],
             selected,
             &query,
         ),
@@ -488,7 +515,7 @@ fn section_rail(state: &AppState, theme: &Emc2Theme, kit: &Kit, selected: Settin
         rail_group(
             theme,
             "Assistants",
-            &[SettingsSection::AiAgents, SettingsSection::Mcp],
+            &[SettingsSection::Mcp],
             selected,
             &query,
         ),
@@ -504,13 +531,7 @@ fn section_rail(state: &AppState, theme: &Emc2Theme, kit: &Kit, selected: Settin
             selected,
             &query,
         ),
-        rail_group(
-            theme,
-            "System",
-            &[SettingsSection::Backup, SettingsSection::About],
-            selected,
-            &query,
-        ),
+        rail_group(theme, "System", &[SettingsSection::About], selected, &query),
     ]
     .into_iter()
     .flatten()
@@ -574,10 +595,19 @@ fn settings_content(
         SettingsSection::Notifications => notifications_section(state, theme, kit),
         SettingsSection::Privacy => privacy_section(state, theme, kit),
         SettingsSection::Interaction => interaction_section(state, theme, kit),
-        SettingsSection::AiAgents => agents_section(state, theme, kit),
-        SettingsSection::Mcp => mcp_section(state, theme, kit),
-        SettingsSection::Backup => backup_section(state, theme, kit),
-        SettingsSection::About => about_section(state, theme),
+        SettingsSection::Mcp => col()
+            .key("settings-assistants-combined")
+            .w_full()
+            .gap(14.0)
+            .child(agents_section(state, theme, kit))
+            .child(mcp_section(state, theme, kit)),
+        SettingsSection::PhoneAccess => phone_access_section(state, theme, kit),
+        SettingsSection::About => col()
+            .key("settings-about-combined")
+            .w_full()
+            .gap(14.0)
+            .child(about_section(state, theme))
+            .child(backup_section(state, theme, kit)),
     };
     col()
         .key("settings-content-pane")
@@ -676,8 +706,9 @@ mod tests {
             "settings-group-System",
             "settings-section-Appearance",
             "settings-section-AI and agents",
-            "settings-section-MCP",
-            "settings-section-About",
+            "settings-section-Phone access",
+            "settings-section-Google and connections",
+            "settings-section-About and storage",
         ] {
             assert_key(&mut rt, key);
         }
@@ -686,9 +717,9 @@ mod tests {
     #[test]
     fn settings_filter_visibly_narrows_sections() {
         let mut rt = runtime_for(SettingsSection::Appearance);
-        rt.update(|state, _| state.settings_filter_edit.replace_text("mcp"));
+        rt.update(|state, _| state.settings_filter_edit.replace_text("agents"));
         rt.frame(0.0);
-        assert_key(&mut rt, "settings-section-MCP");
+        assert_key(&mut rt, "settings-section-AI and agents");
         assert!(rt.find("settings-section-Appearance").is_none());
         rt.update(|state, _| state.settings_filter_edit.replace_text("zzzz-no-match"));
         rt.frame(0.0);
@@ -1070,17 +1101,13 @@ mod tests {
     fn mcp_backup_about_and_agents_render_backend_boundaries() {
         for (section, keys) in [
             (
-                SettingsSection::AiAgents,
-                vec![
-                    "settings-ai-agents",
-                    "open-agent-review-button",
-                    "ai-management-gap",
-                ],
-            ),
-            (
                 SettingsSection::Mcp,
                 vec![
-                    "settings-mcp",
+                    "settings-assistants-combined",
+                    "settings-agent-grants",
+                    "open-agent-review-button",
+                    "ai-management-gap",
+                    "settings-mcp-local",
                     "mcp-enabled-switch",
                     "mcp-allow-sending-switch",
                     "mcp-endpoint-row",
@@ -1091,9 +1118,27 @@ mod tests {
                 ],
             ),
             (
-                SettingsSection::Backup,
+                SettingsSection::PhoneAccess,
                 vec![
-                    "settings-backup",
+                    "settings-phone-access",
+                    "phone-access-card",
+                    "phone-connection-help",
+                    "phone-browser-host-required",
+                    "refresh-phone-access-button",
+                    "phone-pairing-unavailable-card",
+                ],
+            ),
+            (
+                SettingsSection::About,
+                vec![
+                    "settings-about-combined",
+                    "settings-about-details",
+                    "about-version-row",
+                    "about-updates-row",
+                    "about-storage-row",
+                    "about-disconnect-row",
+                    "missing-sections-gap",
+                    "settings-backup-details",
                     "backup-export-card",
                     "backup-export-passphrase-input",
                     "backup-export-confirm-input",
@@ -1103,17 +1148,6 @@ mod tests {
                     "backup-import-passphrase-input",
                     "preview-backup-button",
                     "backup-excluded-secrets-row",
-                ],
-            ),
-            (
-                SettingsSection::About,
-                vec![
-                    "settings-about",
-                    "about-version-row",
-                    "about-updates-row",
-                    "about-storage-row",
-                    "about-disconnect-row",
-                    "missing-sections-gap",
                 ],
             ),
         ] {
@@ -1135,22 +1169,21 @@ mod tests {
     }
 
     #[test]
-    fn all_thirteen_settings_sections_render_without_panic() {
+    fn all_twelve_settings_sections_render_without_panic() {
         for (section, key) in all_sections().into_iter().map(|section| {
             let key = match section {
-                SettingsSection::Appearance => "settings-appearance",
                 SettingsSection::Accounts => "settings-accounts",
+                SettingsSection::Mcp => "settings-assistants-combined",
+                SettingsSection::PhoneAccess => "settings-phone-access",
+                SettingsSection::Connection => "settings-connection",
                 SettingsSection::Sorting => "settings-sorting",
                 SettingsSection::Compose => "settings-compose",
-                SettingsSection::Branding => "settings-branding",
-                SettingsSection::Connection => "settings-connection",
                 SettingsSection::Notifications => "settings-notifications",
-                SettingsSection::Privacy => "settings-privacy",
                 SettingsSection::Interaction => "settings-interaction",
-                SettingsSection::AiAgents => "settings-ai-agents",
-                SettingsSection::Mcp => "settings-mcp",
-                SettingsSection::Backup => "settings-backup",
-                SettingsSection::About => "settings-about",
+                SettingsSection::Privacy => "settings-privacy",
+                SettingsSection::Appearance => "settings-appearance",
+                SettingsSection::Branding => "settings-branding",
+                SettingsSection::About => "settings-about-combined",
             };
             (section, key)
         }) {

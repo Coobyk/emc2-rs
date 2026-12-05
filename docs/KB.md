@@ -171,9 +171,9 @@ pretending parity:
   disabled; System default and Off are implemented. Desktop notification clicks
   can open locally cached mail, but platform window activation/focus behavior
   is not yet exact.
-- Settings → Backup has no scheduled or automatic backups; export and import
-  are manual only, and the wired UI flow is covered by synthetic tests rather
-  than an installed or real-account verification.
+- Workspace backup export and import are manual in the original app too;
+  the wired UI flow is covered by synthetic tests rather than an installed
+  or real-account verification.
 - Scoped one-click external client setup has no backend/UI contract. Typed
   sorting-provider keys are implemented in Settings → Sorting, but that
   surface is not yet grouped exactly like the Electron connection card.

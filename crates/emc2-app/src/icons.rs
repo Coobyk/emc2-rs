@@ -411,3 +411,34 @@ mod tests {
         }
     }
 }
+
+stroke_icon!(
+    AT_SIGN,
+    "emc2-at-sign",
+    r#"<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>"#
+);
+stroke_icon!(
+    CPU,
+    "emc2-cpu",
+    r#"<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/>"#
+);
+stroke_icon!(
+    PLUG,
+    "emc2-plug",
+    r#"<path d="M9 7V2M15 7V2"/><path d="M7 7h10v4a5 5 0 0 1-10 0V7z"/><path d="M12 16v6"/>"#
+);
+stroke_icon!(
+    SORT,
+    "emc2-sort",
+    r#"<path d="M11 5h10M11 9h7M11 13h4M3 17l3 3 3-3M6 5v16"/>"#
+);
+stroke_icon!(
+    PALETTE,
+    "emc2-palette",
+    r#"<path d="M12 22a10 10 0 1 1 10-10c0 2.5-1.5 4-4 4h-2a2 2 0 0 0-1.5 3.3c.5.6.5 1.7-.5 2.7z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10.5" cy="7.5" r="1"/><circle cx="15.5" cy="7.5" r="1"/><circle cx="17.5" cy="11.5" r="1"/>"#
+);
+stroke_icon!(
+    INFO,
+    "emc2-info",
+    r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>"#
+);

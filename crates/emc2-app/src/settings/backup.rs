@@ -561,7 +561,7 @@ fn import_card(state: &AppState, theme: &Emc2Theme, kit: &Kit, revealed: bool) -
 pub(crate) fn backup_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let revealed = settings_ui(|ui| ui.backup.reveal_passphrase);
     let mut section = col()
-        .key("settings-backup")
+        .key("settings-backup-details")
         .w_full()
         .gap(14.0)
         .child(export_card(state, theme, kit, revealed))

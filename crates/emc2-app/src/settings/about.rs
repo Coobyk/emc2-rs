@@ -115,7 +115,7 @@ pub(crate) fn about_section(state: &AppState, theme: &Emc2Theme) -> El {
     ));
 
     col()
-        .key("settings-about")
+        .key("settings-about-details")
         .w_full()
         .gap(14.0)
         .child(card(
@@ -243,7 +243,7 @@ pub(crate) fn about_section(state: &AppState, theme: &Emc2Theme) -> El {
             vec![integration_note(
                 "missing-sections-gap",
                 theme,
-                "Phone access still has no native settings surface. Other original surfaces now have native equivalents, although exact grouping, spacing and some integration details are not yet pixel-identical to the Electron app.",
+                "Phone access intentionally directs desktop users to the separate protected browser host, matching the Electron desktop surface. The Rust browser host itself is not implemented, and exact icons, spacing and some integration details are not yet pixel-identical.",
             )],
         ))
 }
@@ -376,7 +376,7 @@ mod tests {
         runtime.frame(0.0);
 
         for key in [
-            "settings-about",
+            "settings-about-details",
             "about-version-row",
             "about-updates-card",
             "about-updates-row",

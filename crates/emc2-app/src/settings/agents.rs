@@ -512,7 +512,7 @@ pub(crate) fn agents_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> 
     ));
 
     col()
-        .key("settings-ai-agents")
+        .key("settings-agent-grants")
         .w_full()
         .gap(14.0)
         .child(card(
@@ -719,7 +719,7 @@ mod tests {
         let mut rt = runtime();
         rt.frame(0.0);
         for key in [
-            "settings-ai-agents",
+            "settings-agent-grants",
             "open-agent-review-button",
             "ai-management-gap",
             "agent-grants-empty-row",
