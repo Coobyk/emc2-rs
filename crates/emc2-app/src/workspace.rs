@@ -1534,6 +1534,22 @@ fn rsvp_controls(theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) -> El {
     ))
 }
 
+fn event_edit_controls(kit: &Kit, event: &CalendarEvent) -> El {
+    let key = format!("event-edit-controls-{}", event.id);
+    if event.source != CalendarEventSource::Local || event.work_session.is_some() {
+        return el().key(key).h(0.0).a11y_hidden();
+    }
+    let edit_id = event.id.clone();
+    row().key(key).w_full().gap(8.0).center_y().child(
+        Button::new("Edit event")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut AppState| s.open_calendar_event_editor(&edit_id))
+            .build(kit)
+            .key(format!("edit-event-{}", event.id)),
+    )
+}
+
 fn agenda_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) -> El {
     let mut badges = row().key("event-badges").gap(6.0).center_y();
     if let Some(session) = &event.work_session {
@@ -1620,6 +1636,7 @@ fn agenda_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, event: &CalendarEv
                 .as_ref()
                 .map(|notes| muted(state.display_text(notes, None), theme)),
         )
+        .child(event_edit_controls(kit, event))
         .child(event_invitation_controls(state, theme, kit, event))
         .child(rsvp_controls(theme, kit, event))
         .child(work_session_controls(theme, kit, event))
@@ -1774,6 +1791,14 @@ fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                         .key("calendar-actions")
                         .gap(8.0)
                         .center_y()
+                        .child(
+                            Button::new("New event")
+                                .variant(ButtonVariant::Outline)
+                                .icon(&icons::PLUS)
+                                .on_press(|s: &mut AppState| s.open_new_calendar_event())
+                                .build(kit)
+                                .key("new-calendar-event"),
+                        )
                         .child(
                             Button::new("New local session")
                                 .variant(ButtonVariant::Submit)

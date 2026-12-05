@@ -1653,6 +1653,10 @@ impl BackendWorker {
             BackendCommand::SaveCommitment(commitment) => self.save_commitment(&commitment),
             BackendCommand::SaveProject(project) => self.save_project(&project),
             BackendCommand::SaveCalendarEvent(event) => self.save_calendar_event(&event),
+            BackendCommand::DeleteCalendarEvent { event_id, revision } => self
+                .store
+                .delete_calendar_event(&event_id, revision)
+                .map_err(BackendError::from),
             BackendCommand::PrepareEventInvitation {
                 event_id,
                 revision,

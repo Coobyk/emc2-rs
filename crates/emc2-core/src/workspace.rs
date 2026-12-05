@@ -1,4 +1,4 @@
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1839,6 +1839,135 @@ pub struct EventFields {
     pub source_mail_id: Option<String>,
 }
 
+pub fn blank_event_fields(
+    now_ms: i64,
+    selected_day: Option<&str>,
+    account_id: &str,
+) -> EventFields {
+    let now = Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .unwrap_or_else(Local::now);
+    let today = now.format("%Y-%m-%d").to_string();
+    let selected_differs = selected_day.is_some_and(|day| day != today);
+    let (start_date, start_time) = if selected_differs {
+        (
+            selected_day.unwrap_or(&today).to_string(),
+            "09:00".to_string(),
+        )
+    } else {
+        let next = now + Duration::hours(1);
+        let next = next
+            .with_minute(0)
+            .and_then(|value| value.with_second(0))
+            .and_then(|value| value.with_nanosecond(0))
+            .unwrap_or(next);
+        (
+            next.format("%Y-%m-%d").to_string(),
+            next.format("%H:%M").to_string(),
+        )
+    };
+    let naive = chrono::NaiveDateTime::parse_from_str(
+        &format!("{start_date}T{start_time}:00"),
+        "%Y-%m-%dT%H:%M:%S",
+    )
+    .ok()
+    .and_then(|value| Local.from_local_datetime(&value).earliest())
+    .unwrap_or(now);
+    let end = naive + Duration::minutes(30);
+    EventFields {
+        start_date,
+        start_time,
+        end_date: end.format("%Y-%m-%d").to_string(),
+        end_time: end.format("%H:%M").to_string(),
+        account_id: account_id.into(),
+        ..Default::default()
+    }
+}
+
+pub fn event_fields(event: &CalendarEvent) -> EventFields {
+    let base = EventFields {
+        title: event.title.clone(),
+        all_day: event.all_day,
+        attendees: event
+            .attendees
+            .iter()
+            .map(|person| person.email.clone())
+            .collect::<Vec<_>>()
+            .join(", "),
+        location: event.location.clone().unwrap_or_default(),
+        meet_link: event.meet_link.clone().unwrap_or_default(),
+        notes: event.description.clone().unwrap_or_default(),
+        account_id: event.account_id.clone().unwrap_or_default(),
+        source_mail_id: event.source_mail_id.clone(),
+        ..Default::default()
+    };
+    if event.all_day {
+        return EventFields {
+            start_date: event.start.clone(),
+            start_time: "09:00".into(),
+            end_date: add_days_to_date(&event.end, -1).unwrap_or_else(|| event.end.clone()),
+            end_time: "09:30".into(),
+            ..base
+        };
+    }
+    let parse = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
+    let start = parse(&event.start).map(|value| value.with_timezone(&Local));
+    let end = parse(&event.end).map(|value| value.with_timezone(&Local));
+    EventFields {
+        start_date: start
+            .map(|value| value.format("%Y-%m-%d").to_string())
+            .unwrap_or_default(),
+        start_time: start
+            .map(|value| value.format("%H:%M").to_string())
+            .unwrap_or_default(),
+        end_date: end
+            .map(|value| value.format("%Y-%m-%d").to_string())
+            .unwrap_or_default(),
+        end_time: end
+            .map(|value| value.format("%H:%M").to_string())
+            .unwrap_or_default(),
+        ..base
+    }
+}
+
+fn strip_reply_prefixes(subject: &str) -> String {
+    static PREFIX: OnceLock<Regex> = OnceLock::new();
+    let prefix = PREFIX
+        .get_or_init(|| Regex::new(r"(?i)^\s*(?:re|fw|fwd|aw|sv|wg)(?:\s*\[\d+\])?\s*:").unwrap());
+    let mut value = subject.chars().take(4096).collect::<String>();
+    while let Some(found) = prefix.find(&value) {
+        value = value[found.end()..].to_string();
+    }
+    value.trim().chars().take(300).collect()
+}
+
+pub fn meeting_fields(mail: &Mail, own_emails: &[String], now_ms: i64) -> EventFields {
+    let own: HashSet<String> = own_emails
+        .iter()
+        .map(|email| email.to_lowercase())
+        .collect();
+    let combined = [
+        mail.address.as_str(),
+        mail.to.as_str(),
+        mail.cc.as_deref().unwrap_or(""),
+    ]
+    .join(", ");
+    let attendees = parse_attendee_list(&combined)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|email| !own.contains(&email.to_lowercase()))
+        .take(50)
+        .collect::<Vec<_>>();
+    EventFields {
+        title: strip_reply_prefixes(&mail.subject),
+        attendees: attendees.join(", "),
+        account_id: mail.account_id.clone(),
+        source_mail_id: Some(mail.id.clone()),
+        ..blank_event_fields(now_ms, None, &mail.account_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEventInput {
@@ -1894,7 +2023,25 @@ fn parse_local_event_time(
 pub fn parse_attendee_list(value: &str) -> Result<Vec<String>, String> {
     let mut attendees = Vec::new();
     let mut seen = HashSet::new();
-    for raw in value.split([',', ';']) {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut angle_depth = 0usize;
+    let mut quoted = false;
+    for ch in value.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle_depth += 1,
+            '>' if !quoted => angle_depth = angle_depth.saturating_sub(1),
+            ',' | ';' if !quoted && angle_depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    parts.push(current);
+    for raw in parts {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -1978,8 +2125,16 @@ fn event_input_with_mode(
             return Err(error());
         };
         (
-            start.with_timezone(&chrono::Utc).to_rfc3339(),
-            end.with_timezone(&chrono::Utc).to_rfc3339(),
+            format!(
+                "{}.000Z",
+                start
+                    .with_timezone(&chrono::Utc)
+                    .format("%Y-%m-%dT%H:%M:%S")
+            ),
+            format!(
+                "{}.000Z",
+                end.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S")
+            ),
             end.timestamp_millis() - start.timestamp_millis(),
         )
     };
@@ -2887,6 +3042,7 @@ Bad\u{ad} Name,bad@example.com
         assert_eq!(input.start, "2026-03-10");
         assert_eq!(input.end, "2026-03-12");
         assert!(input.all_day);
+        assert_eq!(strip_reply_prefixes("Re: FW[2]: Keep Case"), "Keep Case");
         let timed = EventFields {
             title: "Block".into(),
             start_date: "2026-03-10".into(),

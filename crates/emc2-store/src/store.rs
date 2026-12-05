@@ -1869,8 +1869,33 @@ impl MailStore {
         Ok(events)
     }
 
-    pub fn delete_calendar_event(&self, id: &str) -> Result<bool, StoreError> {
-        self.delete_record(KIND_CALENDAR_EVENT, id)
+    pub fn delete_calendar_event(
+        &self,
+        id: &str,
+        expected_revision: u32,
+    ) -> Result<(), StoreError> {
+        self.with_transaction(|session| {
+            let current: CalendarEvent =
+                get_record_tx(session.tx, session.key, KIND_CALENDAR_EVENT, id)?
+                    .ok_or_else(|| StoreError::not_found("Event not found."))?;
+            if current.work_session.is_some() {
+                return Err(StoreError::conflict(
+                    "Use the work session controls. Sessions cannot be changed through ordinary events.",
+                ));
+            }
+            if current.source != CalendarEventSource::Local {
+                return Err(StoreError::conflict(
+                    "Delete synced events in their own calendar.",
+                ));
+            }
+            if current.revision != expected_revision {
+                return Err(StoreError::conflict(
+                    "Event changed. Refresh before deleting.",
+                ));
+            }
+            session.delete_record(KIND_CALENDAR_EVENT, id)?;
+            Ok(())
+        })
     }
 
     pub fn transition_work_session(

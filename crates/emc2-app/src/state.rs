@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use chrono::{Datelike, TimeZone, Utc};
 use emc2_core::{
-    Account, AgentProposal, AgentProposalStatus, CalendarEvent, Category, Commitment,
-    CommitmentChange, CommitmentStatus, ComposePreferences, Draft, DraftContent, InboxTab, Mail,
-    MailContentNode, MailDirection, MailHandled, MailHandledBy, MailMailbox, MailPrivacyInput,
-    McpSettings, OutboxState, OutboxStatus, PrivacyAccount, PrivacyWords, Project, ProjectDecision,
-    Provider, RecentRecipient, Rule, SavedContact, SavedView, SavedViewKind, SavedViewSort,
-    SyntheticDataset, apply_privacy_words, collect_mail_private_names, compile_mail_search,
-    compose_markup, embedded_attachment, image_source, inbox_tab, learned_owner_names,
+    Account, AgentProposal, AgentProposalStatus, CalendarEvent, CalendarPerson, Category,
+    Commitment, CommitmentChange, CommitmentStatus, ComposePreferences, Draft, DraftContent,
+    InboxTab, Mail, MailContentNode, MailDirection, MailHandled, MailHandledBy, MailMailbox,
+    MailPrivacyInput, McpSettings, OutboxState, OutboxStatus, PrivacyAccount, PrivacyWords,
+    Project, ProjectDecision, Provider, RecentRecipient, Rule, SavedContact, SavedView,
+    SavedViewKind, SavedViewSort, SyntheticDataset, apply_privacy_words, blank_event_fields,
+    collect_mail_private_names, compile_mail_search, compose_markup, embedded_attachment,
+    event_fields, event_input, image_source, inbox_tab, learned_owner_names, meeting_fields,
     parse_mail_content, redact_private_text, scoped_message_names,
 };
 use rune::{Image, ImageCache, Key, Mods, TextEdit};
@@ -979,6 +980,73 @@ pub struct TeachForm {
     pub account_scoped: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalendarEventForm {
+    pub creation_id: String,
+    pub event_id: Option<String>,
+    pub revision: Option<u32>,
+    pub all_day: bool,
+    pub account_id: Option<String>,
+    pub source_mail_id: Option<String>,
+    pub confirm_delete: bool,
+    pub error: Option<String>,
+    pub title: TextEdit,
+    pub start_date: TextEdit,
+    pub start_time: TextEdit,
+    pub end_date: TextEdit,
+    pub end_time: TextEdit,
+    pub attendees: TextEdit,
+    pub location: TextEdit,
+    pub meet_link: TextEdit,
+    pub notes: TextEdit,
+}
+
+impl CalendarEventForm {
+    fn new(
+        fields: emc2_core::EventFields,
+        creation_id: String,
+        event_id: Option<String>,
+        revision: Option<u32>,
+    ) -> Self {
+        Self {
+            creation_id,
+            event_id,
+            revision,
+            all_day: fields.all_day,
+            account_id: (!fields.account_id.is_empty()).then_some(fields.account_id),
+            source_mail_id: fields.source_mail_id,
+            confirm_delete: false,
+            error: None,
+            title: TextEdit::new(fields.title),
+            start_date: TextEdit::new(fields.start_date),
+            start_time: TextEdit::new(fields.start_time),
+            end_date: TextEdit::new(fields.end_date),
+            end_time: TextEdit::new(fields.end_time),
+            attendees: TextEdit::new(fields.attendees),
+            location: TextEdit::new(fields.location),
+            meet_link: TextEdit::new(fields.meet_link),
+            notes: TextEdit::new(fields.notes),
+        }
+    }
+
+    fn fields(&self) -> emc2_core::EventFields {
+        emc2_core::EventFields {
+            title: self.title.text.clone(),
+            all_day: self.all_day,
+            start_date: self.start_date.text.clone(),
+            start_time: self.start_time.text.clone(),
+            end_date: self.end_date.text.clone(),
+            end_time: self.end_time.text.clone(),
+            attendees: self.attendees.text.clone(),
+            location: self.location.text.clone(),
+            meet_link: self.meet_link.text.clone(),
+            notes: self.notes.text.clone(),
+            account_id: self.account_id.clone().unwrap_or_default(),
+            source_mail_id: self.source_mail_id.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogKind {
     CommandPalette,
@@ -986,6 +1054,7 @@ pub enum DialogKind {
     Teach,
     ConnectAccount,
     DisconnectAccount(String),
+    CalendarEventEditor,
     Shortcuts,
     UnsubscribeReview(String),
     ReaderMoreMenu(String),
@@ -1224,6 +1293,10 @@ pub enum BackendCommand {
     SaveCommitment(Commitment),
     SaveProject(Project),
     SaveCalendarEvent(CalendarEvent),
+    DeleteCalendarEvent {
+        event_id: String,
+        revision: u32,
+    },
     PrepareEventInvitation {
         event_id: String,
         revision: u32,
@@ -1335,6 +1408,7 @@ pub struct AppState {
     pub compose: Option<ComposeState>,
     pub connect_form: ConnectAccountForm,
     pub teach_form: Option<TeachForm>,
+    pub calendar_event_form: Option<CalendarEventForm>,
     pub quick_track_edit: TextEdit,
     pub outbox_reschedule_edit: TextEdit,
     pub privacy_hidden_edit: TextEdit,
@@ -1523,6 +1597,7 @@ impl AppState {
             compose: None,
             connect_form: ConnectAccountForm::default(),
             teach_form: None,
+            calendar_event_form: None,
             quick_track_edit: TextEdit::new(""),
             outbox_reschedule_edit: TextEdit::new(""),
             privacy_hidden_edit: TextEdit::new(""),
@@ -3722,6 +3797,224 @@ impl AppState {
         self.change_commitment_status(id, CommitmentStatus::NeedsWork, "Reopened by user");
     }
 
+    pub fn open_new_calendar_event(&mut self) {
+        let fields = blank_event_fields(self.now_ms(), Some(&self.selected_calendar_day), "");
+        self.calendar_event_form = Some(CalendarEventForm::new(
+            fields,
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            None,
+        ));
+        self.dialog = Some(DialogKind::CalendarEventEditor);
+    }
+
+    pub fn open_calendar_event_editor(&mut self, event_id: &str) {
+        let Some(event) = self
+            .calendar_events
+            .iter()
+            .find(|event| event.id == event_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.calendar_event_form = Some(CalendarEventForm::new(
+            event_fields(&event),
+            uuid::Uuid::new_v4().to_string(),
+            Some(event.id.clone()),
+            Some(event.revision),
+        ));
+        self.dialog = Some(DialogKind::CalendarEventEditor);
+    }
+
+    pub fn open_meeting_dialog(&mut self, mail_id: &str) {
+        let Some(mail) = self
+            .messages
+            .iter()
+            .find(|mail| mail.id == mail_id)
+            .cloned()
+        else {
+            return;
+        };
+        let own = self
+            .accounts
+            .iter()
+            .map(|account| account.email.clone())
+            .collect::<Vec<_>>();
+        self.calendar_event_form = Some(CalendarEventForm::new(
+            meeting_fields(&mail, &own, self.now_ms()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            None,
+        ));
+        self.dialog = Some(DialogKind::CalendarEventEditor);
+    }
+
+    pub fn save_calendar_event_form(&mut self) {
+        let Some(form) = self.calendar_event_form.clone() else {
+            return;
+        };
+        let input = match event_input(&form.fields()) {
+            Ok(input) => input,
+            Err(error) => {
+                if let Some(form) = self.calendar_event_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        if input
+            .account_id
+            .as_deref()
+            .is_some_and(|account_id| !self.accounts.iter().any(|account| account.id == account_id))
+        {
+            if let Some(form) = self.calendar_event_form.as_mut() {
+                form.error = Some("Choose a connected account.".into());
+            }
+            return;
+        }
+        if let Some(source_mail_id) = input.source_mail_id.as_deref() {
+            let source = self.messages.iter().find(|mail| mail.id == source_mail_id);
+            let source_account = source.map(|mail| mail.account_id.as_str()).or_else(|| {
+                form.event_id.as_deref().and_then(|id| {
+                    self.calendar_events
+                        .iter()
+                        .find(|event| event.id == id)
+                        .and_then(|event| event.account_id.as_deref())
+                })
+            });
+            if source.is_none()
+                && form.event_id.as_deref().and_then(|id| {
+                    self.calendar_events
+                        .iter()
+                        .find(|event| event.id == id)
+                        .and_then(|event| event.source_mail_id.as_deref())
+                }) != Some(source_mail_id)
+            {
+                if let Some(form) = self.calendar_event_form.as_mut() {
+                    form.error = Some("The linked email is no longer available.".into());
+                }
+                return;
+            }
+            if input.account_id.as_deref() != source_account {
+                if let Some(form) = self.calendar_event_form.as_mut() {
+                    form.error = Some("The linked email belongs to another account.".into());
+                }
+                return;
+            }
+        }
+        let attendees = input
+            .attendees
+            .iter()
+            .map(|email| CalendarPerson {
+                email: email.clone(),
+                name: None,
+                response: None,
+                self_person: None,
+                organizer: None,
+            })
+            .collect::<Vec<_>>();
+        let now = self.now_ms();
+        let next = if let Some(event_id) = form.event_id.as_deref() {
+            let Some(existing) = self
+                .calendar_events
+                .iter()
+                .find(|event| event.id == event_id)
+                .cloned()
+            else {
+                if let Some(form) = self.calendar_event_form.as_mut() {
+                    form.error = Some("Event not found.".into());
+                }
+                return;
+            };
+            if existing.work_session.is_some()
+                || existing.source != emc2_core::CalendarEventSource::Local
+            {
+                if let Some(form) = self.calendar_event_form.as_mut() {
+                    form.error = Some("Edit synced events in their own calendar.".into());
+                }
+                return;
+            }
+            if existing.uid.is_some() && input.account_id != existing.account_id {
+                if let Some(form) = self.calendar_event_form.as_mut() {
+                    form.error = Some("An invited event cannot change accounts.".into());
+                }
+                return;
+            }
+            CalendarEvent {
+                title: input.title.clone(),
+                start: input.start.clone(),
+                end: input.end.clone(),
+                all_day: input.all_day,
+                account_id: input.account_id.clone(),
+                location: input.location.clone(),
+                description: input.description.clone(),
+                meet_link: input.meet_link.clone(),
+                attendees,
+                source_mail_id: input.source_mail_id.clone(),
+                revision: existing.revision + 1,
+                updated_at: now,
+                ..existing
+            }
+        } else {
+            CalendarEvent {
+                id: form.creation_id.clone(),
+                source: emc2_core::CalendarEventSource::Local,
+                title: input.title.clone(),
+                start: input.start.clone(),
+                end: input.end.clone(),
+                all_day: input.all_day,
+                account_id: input.account_id.clone(),
+                location: input.location.clone(),
+                description: input.description.clone(),
+                meet_link: input.meet_link.clone(),
+                attendees,
+                source_mail_id: input.source_mail_id.clone(),
+                remote_id: None,
+                calendar_id: None,
+                calendar_name: None,
+                color: None,
+                html_link: None,
+                my_response: None,
+                uid: None,
+                sequence: None,
+                organizer: None,
+                cancelled: None,
+                revision: 1,
+                updated_at: now,
+                work_session: None,
+            }
+        };
+        if let Some(index) = self
+            .calendar_events
+            .iter()
+            .position(|event| event.id == next.id)
+        {
+            self.calendar_events[index] = next.clone();
+        } else {
+            self.calendar_events.push(next.clone());
+        }
+        self.pending_commands
+            .push(BackendCommand::SaveCalendarEvent(next));
+        self.calendar_event_form = None;
+        self.dialog = None;
+        self.status_note = Some("Calendar event saved locally.".into());
+    }
+
+    pub fn delete_calendar_event_from_form(&mut self) {
+        let Some(form) = self.calendar_event_form.clone() else {
+            return;
+        };
+        let (Some(event_id), Some(revision)) = (form.event_id, form.revision) else {
+            return;
+        };
+        self.calendar_events.retain(|event| event.id != event_id);
+        self.pending_commands
+            .push(BackendCommand::DeleteCalendarEvent { event_id, revision });
+        self.calendar_event_form = None;
+        self.dialog = None;
+        self.status_note = Some("Calendar event deleted locally.".into());
+    }
+
     pub fn quick_add_commitment(&mut self) {
         let text = self.quick_track_edit.text.trim().to_string();
         if text.is_empty() {
@@ -4361,6 +4654,17 @@ impl AppState {
             || self.settings_filter_edit.focused
             || self.contacts_search_edit.focused
             || self.quick_track_edit.focused
+            || self.calendar_event_form.as_ref().is_some_and(|form| {
+                form.title.focused
+                    || form.start_date.focused
+                    || form.start_time.focused
+                    || form.end_date.focused
+                    || form.end_time.focused
+                    || form.attendees.focused
+                    || form.location.focused
+                    || form.meet_link.focused
+                    || form.notes.focused
+            })
             || self.outbox_reschedule_edit.focused
             || self.privacy_hidden_edit.focused
             || self.privacy_visible_edit.focused

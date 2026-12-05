@@ -7,7 +7,8 @@ use emc2_core::{
 };
 use rune::{Color, El, Key, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, State, TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, State,
+    TextInput,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -55,6 +56,9 @@ thread_local! {
 }
 
 fn close_dialog(s: &mut AppState) {
+    if matches!(s.dialog, Some(DialogKind::CalendarEventEditor)) {
+        s.calendar_event_form = None;
+    }
     if matches!(s.dialog, Some(DialogKind::ConnectAccount)) {
         s.connect_form.form_visible = false;
     }
@@ -392,7 +396,6 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
             .compose
             .is_some()
             .then(|| "Another action is in progress".into()),
-        MailActionKind::Meeting => Some("Meeting scheduling is not connected in this build".into()),
         MailActionKind::Trash => {
             trash_unavailable_reason(state, mail).or_else(|| mail_busy_reason(state, mail))
         }
@@ -445,9 +448,7 @@ fn execute_mail_action(s: &mut AppState, kind: MailActionKind, mail_id: &str) {
             )));
         }
         MailActionKind::Track => track_as_commitment(s, mail_id),
-        MailActionKind::Meeting => {
-            s.status_note = Some("Meeting scheduling is not connected in this build".into());
-        }
+        MailActionKind::Meeting => s.open_meeting_dialog(mail_id),
         MailActionKind::Teach => {
             if let Some(mail) = s.messages.iter().find(|mail| mail.id == mail_id).cloned() {
                 s.open_teach_dialog(&mail.id);
@@ -1546,6 +1547,320 @@ fn connect_provider_label(provider: Provider) -> &'static str {
         Provider::Imap => "Custom IMAP",
         _ => provider_name(provider),
     }
+}
+
+fn event_input_field(
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: &'static str,
+    key: &'static str,
+    kit: &Kit,
+    select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    input_field(edit, label, placeholder, key, kit, select)
+}
+
+fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let Some(form) = &state.calendar_event_form else {
+        return el().key("event-editor-missing").h(0.0).a11y_hidden();
+    };
+    let editing = form.event_id.is_some();
+    let title = if editing { "Edit event" } else { "New event" };
+    let mut body = col()
+        .key("event-editor-body")
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .child(event_input_field(
+            &form.title,
+            "Title",
+            "Event title",
+            "event-title-input",
+            kit,
+            |s: &mut AppState| {
+                &mut s.calendar_event_form.as_mut().expect("event editor open").title
+            },
+        ))
+        .child(
+            row().key("event-all-day-row").center_y().gap(8.0).child(
+                Checkbox::new(form.all_day)
+                    .label("All day")
+                    .on_toggle(|s: &mut AppState| {
+                        if let Some(form) = s.calendar_event_form.as_mut() {
+                            form.all_day = !form.all_day;
+                        }
+                    })
+                    .build(kit)
+                    .key("event-all-day"),
+            ),
+        )
+        .child(
+            row().key("event-start-row").w_full().gap(8.0).center_y().children([
+                event_input_field(
+                    &form.start_date,
+                    if form.all_day { "First day" } else { "Start date" },
+                    "YYYY-MM-DD",
+                    "event-start-date",
+                    kit,
+                    |s: &mut AppState| {
+                        &mut s.calendar_event_form.as_mut().expect("event editor open").start_date
+                    },
+                ),
+                event_input_field(
+                    &form.start_time,
+                    "Start time",
+                    "HH:MM",
+                    "event-start-time",
+                    kit,
+                    |s: &mut AppState| {
+                        &mut s.calendar_event_form.as_mut().expect("event editor open").start_time
+                    },
+                ),
+            ]),
+        )
+        .child(
+            row().key("event-end-row").w_full().gap(8.0).center_y().children([
+                event_input_field(
+                    &form.end_date,
+                    if form.all_day { "Last day" } else { "End date" },
+                    "YYYY-MM-DD",
+                    "event-end-date",
+                    kit,
+                    |s: &mut AppState| {
+                        &mut s.calendar_event_form.as_mut().expect("event editor open").end_date
+                    },
+                ),
+                event_input_field(
+                    &form.end_time,
+                    "End time",
+                    "HH:MM",
+                    "event-end-time",
+                    kit,
+                    |s: &mut AppState| {
+                        &mut s.calendar_event_form.as_mut().expect("event editor open").end_time
+                    },
+                ),
+            ]),
+        )
+        .child(
+            text("Times use this device's time zone.")
+                .key("event-timezone-note")
+                .font(kit.ty.text_xsmall)
+                .color(theme.text_faint),
+        )
+        .child(event_input_field(
+            &form.attendees,
+            "Attendees",
+            "one@example.com, two@example.com",
+            "event-attendees-input",
+            kit,
+            |s: &mut AppState| {
+                &mut s.calendar_event_form.as_mut().expect("event editor open").attendees
+            },
+        ))
+        .child(
+            text("Separate email addresses with commas. Saving records attendees in Emc² only; no invitation is sent.")
+                .key("event-attendees-note")
+                .font(kit.ty.text_xsmall)
+                .color(theme.text_faint)
+                .wrap()
+                .w_full(),
+        )
+        .child(event_input_field(
+            &form.location,
+            "Location",
+            "Location",
+            "event-location-input",
+            kit,
+            |s: &mut AppState| {
+                &mut s.calendar_event_form.as_mut().expect("event editor open").location
+            },
+        ))
+        .child(event_input_field(
+            &form.meet_link,
+            "Meet link",
+            "https://…",
+            "event-meet-link-input",
+            kit,
+            |s: &mut AppState| {
+                &mut s.calendar_event_form.as_mut().expect("event editor open").meet_link
+            },
+        ))
+        .child(event_input_field(
+            &form.notes,
+            "Notes",
+            "Notes",
+            "event-notes-input",
+            kit,
+            |s: &mut AppState| {
+                &mut s.calendar_event_form.as_mut().expect("event editor open").notes
+            },
+        ));
+
+    if form.source_mail_id.is_some() {
+        body = body.child(
+            row()
+                .key("event-source-row")
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Linked to source email.")
+                        .font(kit.ty.text_xsmall)
+                        .color(theme.text_faint),
+                )
+                .child(text_button(
+                    "Unlink source email",
+                    "event-unlink-source",
+                    kit,
+                    ButtonVariant::GhostMuted,
+                    |s: &mut AppState| {
+                        if let Some(form) = s.calendar_event_form.as_mut() {
+                            form.source_mail_id = None;
+                        }
+                    },
+                )),
+        );
+    }
+
+    let mut accounts = col().key("event-account-choices").w_full().gap(5.0).child(
+        text("Account")
+            .key("event-account-label")
+            .font(kit.ty.text_xsmall)
+            .color(theme.text_faint),
+    );
+    let none_selected = form.account_id.is_none();
+    accounts = accounts.child(
+        Button::new("No account")
+            .variant(if none_selected {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut AppState| {
+                if let Some(form) = s.calendar_event_form.as_mut() {
+                    form.account_id = None;
+                }
+            })
+            .build(kit)
+            .key("event-account-none"),
+    );
+    for account in &state.accounts {
+        let id = account.id.clone();
+        let selected = form.account_id.as_deref() == Some(account.id.as_str());
+        let label = account
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| account.email.clone());
+        accounts = accounts.child(
+            Button::new(label)
+                .variant(if selected {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    if let Some(form) = s.calendar_event_form.as_mut() {
+                        form.account_id = Some(id.clone());
+                    }
+                })
+                .build(kit)
+                .key(format!("event-account-{}", account.id)),
+        );
+    }
+    body = body.child(accounts);
+
+    if let Some(error) = &form.error {
+        body = body.child(
+            text(error.clone())
+                .key("event-editor-error")
+                .font(kit.ty.ui)
+                .color(theme.danger)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if editing {
+        if form.confirm_delete {
+            body = body.child(
+                col()
+                    .key("event-delete-confirm")
+                    .w_full()
+                    .gap(8.0)
+                    .padding(10.0)
+                    .radius(RADIUS_CONTROL)
+                    .fill(theme.danger_soft)
+                    .child(
+                        text("Delete this event from your Emc² calendar? This cannot be undone. No cancellation is sent to attendees.")
+                            .key("event-delete-copy")
+                            .font(kit.ty.ui)
+                            .color(theme.text)
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(
+                        row().key("event-delete-actions").gap(8.0).center_y().child(text_button(
+                            "Delete event",
+                            "confirm-delete-event",
+                            kit,
+                            ButtonVariant::Danger,
+                            |s: &mut AppState| s.delete_calendar_event_from_form(),
+                        )).child(text_button(
+                            "Keep event",
+                            "cancel-delete-event",
+                            kit,
+                            ButtonVariant::Outline,
+                            |s: &mut AppState| {
+                                if let Some(form) = s.calendar_event_form.as_mut() {
+                                    form.confirm_delete = false;
+                                }
+                            },
+                        )),
+                    ),
+            );
+        } else {
+            body = body.child(text_button(
+                "Delete event",
+                "delete-event",
+                kit,
+                ButtonVariant::Danger,
+                |s: &mut AppState| {
+                    if let Some(form) = s.calendar_event_form.as_mut() {
+                        form.confirm_delete = true;
+                    }
+                },
+            ));
+        }
+    }
+    body = body.child(
+        row()
+            .key("event-editor-actions")
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .center_y()
+            .child(text_button(
+                "Cancel",
+                "cancel-event-editor",
+                kit,
+                ButtonVariant::GhostMuted,
+                close_dialog,
+            ))
+            .child(text_button(
+                if editing {
+                    "Save changes"
+                } else {
+                    "Save event"
+                },
+                "save-event-editor",
+                kit,
+                ButtonVariant::Submit,
+                |s: &mut AppState| s.save_calendar_event_form(),
+            )),
+    );
+    dialog_frame("event-dialog", title, 560.0, theme, kit, body)
 }
 
 fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -2868,6 +3183,7 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
             DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit),
             DialogKind::Teach => teach_dialog(state, theme, kit),
             DialogKind::ConnectAccount => connect_dialog(state, theme, kit),
+            DialogKind::CalendarEventEditor => calendar_event_dialog(state, theme, kit),
             DialogKind::DisconnectAccount(account_id) => {
                 disconnect_dialog(account_id, state, theme, kit)
             }
@@ -3410,6 +3726,78 @@ mod tests {
         rt.update(|state, _| {
             assert_eq!(state.route, original_route);
             assert_eq!(state.dialog, Some(DialogKind::CommandPalette));
+        });
+    }
+
+    #[test]
+    fn event_editor_saves_and_deletes_local_events() {
+        let mut state = AppState::demo();
+        state.open_new_calendar_event();
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "event-dialog"));
+        rt.update(|state, _| {
+            state
+                .calendar_event_form
+                .as_mut()
+                .expect("form")
+                .title
+                .replace_text("Synthetic review");
+        });
+        rt.frame(0.0);
+        click(&mut rt, "save-event-editor");
+        rt.update(|state, _| {
+            assert!(state.dialog.is_none());
+            assert!(state.calendar_events.iter().any(|event| {
+                event.title == "Synthetic review" && event.work_session.is_none()
+            }));
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::SaveCalendarEvent(event) if event.title == "Synthetic review"
+            )));
+        });
+    }
+
+    #[test]
+    fn event_editor_requires_confirmation_before_delete() {
+        let mut state = AppState::demo();
+        state.calendar_events.push(emc2_core::CalendarEvent {
+            id: "event-delete-test".into(),
+            source: emc2_core::CalendarEventSource::Local,
+            title: "Delete me".into(),
+            start: "2026-12-10T10:00:00.000Z".into(),
+            end: "2026-12-10T11:00:00.000Z".into(),
+            all_day: false,
+            account_id: None,
+            location: None,
+            description: None,
+            meet_link: None,
+            attendees: Vec::new(),
+            source_mail_id: None,
+            remote_id: None,
+            calendar_id: None,
+            calendar_name: None,
+            color: None,
+            html_link: None,
+            my_response: None,
+            uid: None,
+            sequence: None,
+            organizer: None,
+            cancelled: None,
+            revision: 1,
+            updated_at: 0,
+            work_session: None,
+        });
+        state.open_calendar_event_editor("event-delete-test");
+        let mut rt = runtime(state);
+        click(&mut rt, "delete-event");
+        assert!(has_key(&rt, "event-delete-confirm"));
+        click(&mut rt, "confirm-delete-event");
+        rt.update(|state, _| {
+            assert!(!state.calendar_events.iter().any(|event| event.id == "event-delete-test"));
+            assert!(state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::DeleteCalendarEvent { event_id, revision: 1 } if event_id == "event-delete-test"
+            )));
         });
     }
 }
