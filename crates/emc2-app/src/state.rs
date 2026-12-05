@@ -1293,6 +1293,13 @@ pub enum BackendCommand {
         request_id: String,
         reconcile: bool,
     },
+    GoogleEventRsvp {
+        account_id: String,
+        event_id: String,
+        response: emc2_core::CalendarResponse,
+        request_id: String,
+        reconcile: bool,
+    },
     ConnectAccount {
         provider: Provider,
         email: String,

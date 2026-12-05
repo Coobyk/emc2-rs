@@ -1507,31 +1507,96 @@ fn response_label(response: CalendarResponse) -> &'static str {
     }
 }
 
-fn rsvp_controls(theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) -> El {
+fn rsvp_controls(state: &AppState, theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) -> El {
     let key = format!("rsvp-controls-{}", event.id);
-    if event.my_response != Some(CalendarResponse::NeedsAction) {
+    let Some(account_id) = event.account_id.clone() else {
         return el().key(key).h(0.0).a11y_hidden();
+    };
+    if event.source != CalendarEventSource::Google
+        || !state
+            .google_calendars
+            .iter()
+            .any(|connection| connection.account_id == account_id && connection.access)
+    {
+        return el().key(key).h(0.0).a11y_hidden();
+    }
+    if let Some(operation) = state.calendar_operations.iter().find(|operation| {
+        operation.kind == "google-rsvp"
+            && operation.account_id == account_id
+            && operation.event_id == event.id
+            && operation.state == "unknown"
+    }) {
+        let request_id = operation.request_id.clone().unwrap_or_default();
+        let response = operation.response;
+        let account = account_id.clone();
+        let event_id = event.id.clone();
+        return col()
+            .key(key)
+            .w_full()
+            .gap(5.0)
+            .child(
+                text("A Google action has an unknown outcome. No automatic retry is allowed.")
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.danger)
+                    .wrap(),
+            )
+            .child(
+                Button::new("Check submitted Google action")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(
+                        response.is_none_or(|response| response == CalendarResponse::NeedsAction),
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        if let Some(response) = response {
+                            s.pending_commands.push(BackendCommand::GoogleEventRsvp {
+                                account_id: account.clone(),
+                                event_id: event_id.clone(),
+                                response,
+                                request_id: request_id.clone(),
+                                reconcile: true,
+                            });
+                        }
+                    })
+                    .build(kit)
+                    .key(format!("rsvp-reconcile-{}", event.id)),
+            );
     }
     let mut controls = row().key(key).w_full().gap(6.0).center_y();
     for (label, response) in [
-        ("Accept", "accepted"),
-        ("Maybe", "tentative"),
-        ("Decline", "declined"),
+        (
+            "Accept on Google and notify organizer",
+            CalendarResponse::Accepted,
+        ),
+        (
+            "Maybe on Google and notify organizer",
+            CalendarResponse::Tentative,
+        ),
+        (
+            "Decline on Google and notify organizer",
+            CalendarResponse::Declined,
+        ),
     ] {
+        let account = account_id.clone();
+        let event_id = event.id.clone();
         controls = controls.child(
             Button::new(label)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(true)
-                .help("RSVP requires fingerprint-bound draft preparation in the backend")
+                .on_press(move |s: &mut AppState| {
+                    s.pending_commands.push(BackendCommand::GoogleEventRsvp {
+                        account_id: account.clone(),
+                        event_id: event_id.clone(),
+                        response,
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        reconcile: false,
+                    });
+                })
                 .build(kit)
-                .key(format!("rsvp-{response}-{}", event.id)),
+                .key(format!("rsvp-{response:?}-{}", event.id)),
         );
     }
-    controls.child(faint(
-        "RSVP is disabled until invitation fingerprint, request id, reconciliation and unknown-outcome review commands exist.",
-        theme,
-    ))
+    controls
 }
 
 fn event_edit_controls(kit: &Kit, event: &CalendarEvent) -> El {
@@ -1638,7 +1703,7 @@ fn agenda_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, event: &CalendarEv
         )
         .child(event_edit_controls(kit, event))
         .child(event_invitation_controls(state, theme, kit, event))
-        .child(rsvp_controls(theme, kit, event))
+        .child(rsvp_controls(state, theme, kit, event))
         .child(work_session_controls(theme, kit, event))
 }
 
@@ -2732,6 +2797,76 @@ mod tests {
             command,
             BackendCommand::UpdateGoogleCalendarSelection { account_id: id, selected_ids }
                 if id == &account && selected_ids == &vec!["primary".to_string(), "team".to_string()]
+        )));
+    }
+
+    #[test]
+    fn google_event_rsvp_control_queues_direct_write() {
+        let mut rt = runtime_for(WorkView::Calendar);
+        let account = rt
+            .state
+            .accounts
+            .iter()
+            .find(|account| account.provider == emc2_core::Provider::Gmail)
+            .expect("demo includes a Gmail account")
+            .id
+            .clone();
+        rt.update(|state, _| {
+            state
+                .google_calendars
+                .push(emc2_core::GoogleCalendarConnection {
+                    account_id: account.clone(),
+                    access: true,
+                    free_busy_access: true,
+                    generation: "synthetic".into(),
+                    calendars: Vec::new(),
+                    selected_ids: None,
+                    error: None,
+                });
+            let day = state.selected_calendar_day.clone();
+            state.calendar_events.push(CalendarEvent {
+                id: "google-event".into(),
+                source: CalendarEventSource::Google,
+                title: "Google event".into(),
+                start: format!("{day}T10:00:00Z"),
+                end: format!("{day}T11:00:00Z"),
+                all_day: false,
+                account_id: Some(account.clone()),
+                location: None,
+                description: None,
+                meet_link: None,
+                attendees: Vec::new(),
+                source_mail_id: None,
+                remote_id: Some("remote".into()),
+                calendar_id: Some("primary".into()),
+                calendar_name: None,
+                color: None,
+                html_link: None,
+                my_response: Some(CalendarResponse::NeedsAction),
+                uid: Some("uid".into()),
+                sequence: Some(1),
+                organizer: Some("organizer@example.test".into()),
+                cancelled: None,
+                revision: 1,
+                updated_at: 1,
+                work_session: None,
+            });
+        });
+        rt.frame(0.0);
+        let key = "rsvp-Accepted-google-event";
+        let (x, y) = rt.find(key).expect("direct Google RSVP control");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::GoogleEventRsvp {
+                account_id: id,
+                event_id,
+                response: CalendarResponse::Accepted,
+                reconcile: false,
+                ..
+            } if id == &account && event_id == "google-event"
         )));
     }
 

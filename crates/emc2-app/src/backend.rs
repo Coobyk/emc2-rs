@@ -1734,6 +1734,17 @@ impl BackendWorker {
                 .await;
                 return;
             }
+            BackendCommand::GoogleEventRsvp {
+                account_id,
+                event_id,
+                response,
+                request_id,
+                reconcile,
+            } => {
+                self.google_event_rsvp(&account_id, &event_id, response, &request_id, reconcile)
+                    .await;
+                return;
+            }
             BackendCommand::CancelGmailOAuth => {
                 self.cancel_gmail_oauth();
                 Ok(())
@@ -2688,8 +2699,7 @@ impl BackendWorker {
         &self,
         account: &StoredAccount,
         connection: &emc2_core::GoogleCalendarConnection,
-        mail_id: &str,
-        fingerprint: &str,
+        source: Option<(&str, &str)>,
     ) -> bool {
         let account_current = self
             .store
@@ -2712,12 +2722,13 @@ impl BackendWorker {
             .ok()
             .flatten()
             .is_some_and(|current| current.generation == connection.generation);
-        let source_current = self
-            .store
-            .get_mail(mail_id)
-            .ok()
-            .flatten()
-            .is_some_and(|mail| emc2_core::invitation_fingerprint(&mail) == fingerprint);
+        let source_current = source.is_none_or(|(mail_id, fingerprint)| {
+            self.store
+                .get_mail(mail_id)
+                .ok()
+                .flatten()
+                .is_some_and(|mail| emc2_core::invitation_fingerprint(&mail) == fingerprint)
+        });
         account_current && generation_current && source_current
     }
 
@@ -2842,6 +2853,62 @@ impl BackendWorker {
         self.publish_snapshot();
     }
 
+    async fn google_event_rsvp(
+        &mut self,
+        account_id: &str,
+        event_id: &str,
+        response: emc2_core::CalendarResponse,
+        request_id: &str,
+        reconcile: bool,
+    ) {
+        let result = self
+            .google_event_rsvp_inner(account_id, event_id, response, request_id, reconcile)
+            .await;
+        match result {
+            Ok(state) => self.sink.notice(
+                if state == "complete" {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Warning
+                },
+                if state == "complete" {
+                    "Google accepted the calendar change and attendee notification request."
+                } else {
+                    "Google outcome unknown. Do not resend. Check the submitted action to reconcile."
+                },
+            ),
+            Err(error) => self.sink.error(error),
+        }
+        self.publish_snapshot();
+    }
+
+    async fn google_event_rsvp_inner(
+        &mut self,
+        account_id: &str,
+        event_id: &str,
+        response: emc2_core::CalendarResponse,
+        request_id: &str,
+        reconcile: bool,
+    ) -> Result<String, BackendError> {
+        uuid::Uuid::parse_str(request_id)
+            .map_err(|_| BackendError("Calendar request identity is invalid.".into()))?;
+        if response == emc2_core::CalendarResponse::NeedsAction {
+            return Err(BackendError("Choose Accept, Maybe or Decline.".into()));
+        }
+        let account = self
+            .store
+            .get_account(account_id)?
+            .ok_or_else(|| BackendError("Choose a Gmail account.".into()))?;
+        let connection = self.google_calendar_connection(&account)?;
+        let cached = self
+            .unique_cached_google_event(account_id, event_id)?
+            .ok_or_else(|| BackendError("Sync this account before responding.".into()))?;
+        self.google_rsvp_write_inner(
+            account, connection, cached, response, request_id, reconcile, None,
+        )
+        .await
+    }
+
     async fn google_invitation_rsvp_inner(
         &mut self,
         mail_id: &str,
@@ -2857,25 +2924,13 @@ impl BackendWorker {
             reconcile,
         };
         emc2_core::validate_rsvp_request(&request).map_err(BackendError)?;
+        uuid::Uuid::parse_str(request_id)
+            .map_err(|_| BackendError("Calendar request identity is invalid.".into()))?;
         let (account, _mail, invitation) = self.google_invitation_source(mail_id, fingerprint)?;
         if invitation.method != emc2_core::InvitationMethod::Request {
             return Err(BackendError("Only invitation requests accept RSVP.".into()));
         }
-        if account.account.provider != emc2_core::Provider::Gmail {
-            return Err(BackendError(
-                "Connect Google Calendar for this Gmail account first.".into(),
-            ));
-        }
-        let connection = self
-            .store
-            .get_record::<emc2_core::GoogleCalendarConnection>(
-                "googleCalendar",
-                &account.account.id,
-            )?
-            .filter(|connection| connection.access)
-            .ok_or_else(|| {
-                BackendError("Connect Google Calendar for this Gmail account first.".into())
-            })?;
+        let connection = self.google_calendar_connection(&account)?;
         let cached = self
             .unique_google_invitation_match(&account, &invitation)?
             .ok_or_else(|| {
@@ -2883,6 +2938,70 @@ impl BackendWorker {
                     "No unique Google event matches. Prepare a local reply draft instead.".into(),
                 )
             })?;
+        self.google_rsvp_write_inner(
+            account,
+            connection,
+            cached,
+            emc2_core::invitation_local_response(response),
+            request_id,
+            reconcile,
+            Some((mail_id, fingerprint)),
+        )
+        .await
+    }
+
+    fn google_calendar_connection(
+        &self,
+        account: &StoredAccount,
+    ) -> Result<emc2_core::GoogleCalendarConnection, BackendError> {
+        if account.account.provider != emc2_core::Provider::Gmail {
+            return Err(BackendError(
+                "Connect Google Calendar for this Gmail account first.".into(),
+            ));
+        }
+        self.store
+            .get_record::<emc2_core::GoogleCalendarConnection>(
+                "googleCalendar",
+                &account.account.id,
+            )?
+            .filter(|connection| connection.access)
+            .ok_or_else(|| {
+                BackendError("Connect Google Calendar for this Gmail account first.".into())
+            })
+    }
+
+    fn unique_cached_google_event(
+        &self,
+        account_id: &str,
+        event_id: &str,
+    ) -> Result<Option<CalendarEvent>, BackendError> {
+        let windows: Vec<emc2_core::GoogleCalendarWindow> =
+            self.store.list_records("googleCalendarWindow")?;
+        let mut matches = std::collections::BTreeMap::new();
+        for window in windows
+            .iter()
+            .filter(|window| window.account_id == account_id && !window.stale)
+        {
+            for event in &window.events {
+                if event.id == event_id {
+                    matches.insert(event.id.clone(), event.clone());
+                }
+            }
+        }
+        Ok((matches.len() == 1).then(|| matches.into_values().next().expect("one match")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn google_rsvp_write_inner(
+        &mut self,
+        account: StoredAccount,
+        connection: emc2_core::GoogleCalendarConnection,
+        cached: CalendarEvent,
+        answer: emc2_core::CalendarResponse,
+        request_id: &str,
+        reconcile: bool,
+        source: Option<(&str, &str)>,
+    ) -> Result<String, BackendError> {
         let (Some(calendar_id), Some(remote_id), Some(uid)) = (
             cached.calendar_id.clone(),
             cached.remote_id.clone(),
@@ -2893,7 +3012,6 @@ impl BackendWorker {
                     .into(),
             ));
         };
-        let answer = emc2_core::invitation_local_response(response);
         let answer_text = match answer {
             emc2_core::CalendarResponse::Accepted => "accepted",
             emc2_core::CalendarResponse::Tentative => "tentative",
@@ -2909,15 +3027,14 @@ impl BackendWorker {
             .unwrap_or_default()
             .as_bytes(),
         );
-        let input = serde_json::to_string(&serde_json::json!([
-            calendar_id,
-            remote_id,
-            uid,
-            answer_text,
-            mail_id,
-            fingerprint
-        ]))
-        .unwrap_or_default();
+        let mut input_value = serde_json::json!([calendar_id, remote_id, uid, answer_text]);
+        if let Some((mail_id, fingerprint)) = source {
+            input_value
+                .as_array_mut()
+                .expect("input array")
+                .extend([serde_json::json!(mail_id), serde_json::json!(fingerprint)]);
+        }
+        let input = serde_json::to_string(&input_value).unwrap_or_default();
         let saved = self
             .store
             .get_record::<emc2_core::CalendarOperation>("calendarOperation", &operation_id)?;
@@ -2963,7 +3080,7 @@ impl BackendWorker {
         let writer = client.writer(&account).await.map_err(BackendError::from)?;
         let identity = writer.gmail_identity().await.map_err(BackendError::from)?;
         if !identity.eq_ignore_ascii_case(&account.account.email)
-            || !self.google_source_current(&account, &connection, mail_id, fingerprint)
+            || !self.google_source_current(&account, &connection, source)
         {
             return Err(BackendError(
                 "Google identity changed. Reconnect the selected account.".into(),
@@ -2973,7 +3090,7 @@ impl BackendWorker {
             .read_event(&calendar_id, &remote_id)
             .await
             .map_err(BackendError::from)?;
-        if !self.google_source_current(&account, &connection, mail_id, fingerprint) {
+        if !self.google_source_current(&account, &connection, source) {
             return Err(BackendError(
                 "Source email changed. Reopen it before responding.".into(),
             ));
@@ -3067,14 +3184,14 @@ impl BackendWorker {
             request_id: Some(request_id.into()),
             response: Some(answer),
             result: None,
-            source_mail_id: Some(mail_id.into()),
-            source_fingerprint: Some(fingerprint.into()),
+            source_mail_id: source.map(|(mail_id, _)| mail_id.into()),
+            source_fingerprint: source.map(|(_, fingerprint)| fingerprint.into()),
         };
         if saved.is_none() {
             self.store
                 .put_record("calendarOperation", &operation_id, &operation)?;
         }
-        if !self.google_source_current(&account, &connection, mail_id, fingerprint) {
+        if !self.google_source_current(&account, &connection, source) {
             return Ok("unknown".into());
         }
         let mut updated_attendees = attendees;
@@ -3091,7 +3208,7 @@ impl BackendWorker {
             Ok(updated) => updated,
             Err(_) => return Ok("unknown".into()),
         };
-        if !self.google_source_current(&account, &connection, mail_id, fingerprint) {
+        if !self.google_source_current(&account, &connection, source) {
             return Ok("unknown".into());
         }
         let result = emc2_mail::google_calendar::google_event(
