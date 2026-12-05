@@ -78,9 +78,29 @@ fn strip_tags(value: &str) -> String {
     result
 }
 
+fn utf16_prefix(value: &str, limit: usize) -> String {
+    let mut result = String::new();
+    let mut units = 0;
+    for ch in value.chars() {
+        let width = ch.len_utf16();
+        if units + width > limit {
+            if width == 2 && units + 1 == limit {
+                result.push('\u{fffd}');
+            }
+            break;
+        }
+        result.push(ch);
+        units += width;
+        if units == limit {
+            break;
+        }
+    }
+    result
+}
+
 pub fn notification_text(value: &str, limit: usize) -> String {
-    let truncated: String = value.chars().take(8192).collect();
-    strip_tags(&truncated)
+    let truncated = utf16_prefix(value, 8192);
+    let collapsed = strip_tags(&truncated)
         .chars()
         .map(|ch| {
             if ch.is_control()
@@ -95,10 +115,8 @@ pub fn notification_text(value: &str, limit: usize) -> String {
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(limit)
-        .collect()
+        .join(" ");
+    utf16_prefix(&collapsed, limit)
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +228,14 @@ mod tests {
         prefs.subject = false;
         prefs.preview = false;
         assert_eq!(mail_notice(mail, &prefs, false), "1 new unread email.");
+    }
+
+    #[test]
+    fn notification_text_uses_utf16_unit_limits_for_astral_characters() {
+        assert_eq!(notification_text("😀", 1), "\u{fffd}");
+        assert_eq!(notification_text("😀", 2), "😀");
+        assert_eq!(notification_text("a😀b", 2), "a\u{fffd}");
+        assert_eq!(notification_text("a😀b", 3), "a😀");
     }
 
     #[test]

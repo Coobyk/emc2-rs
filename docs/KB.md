@@ -183,7 +183,8 @@ pretending parity:
   interactions are still not proven pixel- or timing-exact.
 - Custom notification audio import, private storage, playback and reset are
   implemented. Desktop notification clicks can open locally cached mail, but
-  platform window activation/focus behavior is not yet exact.
+  UTF-16 notification truncation is exact, but platform window activation/focus
+  behavior is not yet exact.
 - Workspace backup export and import are manual in the original app too;
   the wired UI flow is covered by synthetic tests rather than an installed
   or real-account verification.
