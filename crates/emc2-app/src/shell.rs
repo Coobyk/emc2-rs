@@ -1278,29 +1278,37 @@ pub(crate) fn account_status_copy(account: &Account) -> String {
     status
 }
 
-pub(crate) fn provider_mark(account: &Account, size: f32, theme: &Emc2Theme) -> El {
-    let content =
-        if let Some(mark) = crate::provider_marks::brand_mark(account.provider, &account.email) {
-            icon(mark, size)
-        } else if matches!(
-            account.provider,
-            emc2_core::Provider::Gmail | emc2_core::Provider::GmailImap
-        ) {
-            icon(&crate::provider_marks::GMAIL_MARK, size)
-        } else if account.provider == emc2_core::Provider::Icloud {
-            icon(&crate::provider_marks::ICLOUD_MARK, size * 0.68).color(if theme.is_dark {
-                hex("#3d9bff")
-            } else {
-                hex("#1877d6")
-            })
+pub(crate) fn provider_mark_for(
+    provider: emc2_core::Provider,
+    email: &str,
+    size: f32,
+    theme: &Emc2Theme,
+) -> El {
+    let content = if let Some(mark) = crate::provider_marks::brand_mark(provider, email) {
+        icon(mark, size)
+    } else if matches!(
+        provider,
+        emc2_core::Provider::Gmail | emc2_core::Provider::GmailImap
+    ) {
+        icon(&crate::provider_marks::GMAIL_MARK, size)
+    } else if provider == emc2_core::Provider::Icloud {
+        icon(&crate::provider_marks::ICLOUD_MARK, size * 0.68).color(if theme.is_dark {
+            hex("#3d9bff")
         } else {
-            icon(&icons::MAIL, size).color(theme.text_muted)
-        };
+            hex("#1877d6")
+        })
+    } else {
+        icon(&icons::MAIL, size).color(theme.text_muted)
+    };
     el().size(size, size)
         .center()
         .radius(3.0)
         .child(content)
         .a11y_hidden()
+}
+
+pub(crate) fn provider_mark(account: &Account, size: f32, theme: &Emc2Theme) -> El {
+    provider_mark_for(account.provider, &account.email, size, theme)
 }
 
 fn account_dot(color: Color) -> El {

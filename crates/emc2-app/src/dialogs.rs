@@ -1881,7 +1881,7 @@ fn parse_port(value: &str) -> Result<Option<u16>, String> {
         .map_err(|_| format!("Invalid port: {trimmed}"))
 }
 
-fn connect_account(s: &mut AppState) {
+pub(crate) fn connect_account(s: &mut AppState) {
     if s.connect_form.pending {
         return;
     }

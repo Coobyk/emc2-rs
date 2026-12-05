@@ -1,3 +1,4 @@
+use emc2_core::Provider;
 use rune::{El, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
@@ -5,7 +6,7 @@ use super::{
     description_text, group_heading, integration_note, label_text, setting_row, settings_ui,
     settings_ui_mut,
 };
-use crate::state::{AppState, BackendCommand, DialogKind};
+use crate::state::{AppState, BackendCommand, ConnectAccountForm, DialogKind};
 use crate::theme::Emc2Theme;
 
 const ACCOUNT_NAME_MAX: usize = 80;
@@ -294,6 +295,104 @@ fn account_row(
     panel
 }
 
+fn provider_action(
+    key: String,
+    label: &'static str,
+    disabled: bool,
+    theme: &Emc2Theme,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    el().key(key)
+        .label(label)
+        .center_y()
+        .disabled(disabled)
+        .focusable(!disabled)
+        .child(
+            text(label)
+                .font(TextStyle::new(13.0 * theme.font_scale, 400.0).lh(17.0))
+                .color(if disabled {
+                    theme.text_faint
+                } else {
+                    theme.link
+                })
+                .single_line(),
+        )
+        .on_press(on_press)
+}
+
+fn provider_choice_row(
+    provider: Provider,
+    title: &'static str,
+    description: &'static str,
+    action: &'static str,
+    google: bool,
+    busy: bool,
+    theme: &Emc2Theme,
+) -> El {
+    row()
+        .key(format!("provider-choice-{}", provider_name_key(provider)))
+        .w_full()
+        .min_h(44.0)
+        .center_y()
+        .child(crate::shell::provider_mark_for(provider, "", 20.0, theme).mr(12.0))
+        .child(
+            text(title)
+                .font(TextStyle::new(13.0 * theme.font_scale, 500.0).lh(17.0))
+                .color(theme.text)
+                .w(130.0)
+                .single_line(),
+        )
+        .child(
+            text(description)
+                .font(TextStyle::new(13.0 * theme.font_scale, 400.0).lh(17.0))
+                .color(theme.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(if google && busy {
+            text("Wait for the current action")
+                .font(TextStyle::new(13.0 * theme.font_scale, 400.0).lh(17.0))
+                .color(theme.text_faint)
+                .single_line()
+        } else {
+            provider_action(
+                format!("connect-provider-{}", provider_name_key(provider)),
+                action,
+                busy,
+                theme,
+                move |s: &mut AppState| {
+                    settings_ui_mut(|ui| ui.renaming_account = None);
+                    s.connect_form = ConnectAccountForm {
+                        provider,
+                        form_visible: true,
+                        ..ConnectAccountForm::default()
+                    };
+                    if provider == Provider::Imap {
+                        s.connect_form.imap_port.replace_text("993");
+                        s.connect_form.smtp_port.replace_text("465");
+                    }
+                    if google {
+                        crate::dialogs::connect_account(s);
+                    } else {
+                        s.dialog = Some(DialogKind::ConnectAccount);
+                    }
+                },
+            )
+        })
+}
+
+fn provider_name_key(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Gmail => "gmail",
+        Provider::GmailImap => "gmail-imap",
+        Provider::Icloud => "icloud",
+        Provider::Fastmail => "fastmail",
+        Provider::Yahoo => "yahoo",
+        Provider::Imap => "imap",
+    }
+}
+
 fn settings_group(key: &'static str, theme: &Emc2Theme, rows: Vec<El>) -> El {
     let mut group = col()
         .key(key)
@@ -334,22 +433,40 @@ pub(crate) fn accounts_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -
             el(),
         ));
     }
-    let connect_rows = vec![setting_row(
-        "connect-account-row",
-        theme,
-        "Connect account",
-        "Add Gmail, iCloud, Fastmail, Yahoo or custom IMAP.",
-        Button::new("Connect account")
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut AppState| {
-                settings_ui_mut(|ui| ui.renaming_account = None);
-                s.connect_form.name.replace_text("");
-                s.dialog = Some(DialogKind::ConnectAccount);
-            })
-            .build(kit)
-            .key("connect-account-button"),
-    )];
+    let busy = state.connect_form.pending;
+    let mut connect_rows = Vec::new();
+    if state.google_configured {
+        connect_rows.push(provider_choice_row(
+            Provider::Gmail,
+            "Gmail",
+            "Gmail and Workspace",
+            "Continue with Google",
+            true,
+            busy,
+            theme,
+        ));
+    }
+    for (provider, title, action) in [
+        (Provider::GmailImap, "Gmail / Workspace", "Use app password"),
+        (Provider::Icloud, "iCloud", "Connect"),
+        (Provider::Fastmail, "Fastmail", "Connect"),
+        (Provider::Yahoo, "Yahoo", "Connect"),
+        (Provider::Imap, "Custom IMAP", "Connect"),
+    ] {
+        connect_rows.push(provider_choice_row(
+            provider,
+            title,
+            if provider == Provider::Imap {
+                "TLS IMAP and SMTP"
+            } else {
+                "Email and app password"
+            },
+            action,
+            false,
+            busy,
+            theme,
+        ));
+    }
     col()
         .key("settings-accounts")
         .w_full()
@@ -361,6 +478,6 @@ pub(crate) fn accounts_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -
         .child(integration_note(
             "accounts-backend-gap",
             theme,
-            "Account-specific retry and encrypted rename persistence are wired through backend commands. Busy status and richer per-command failure/rollback signals remain backend contracts. Disconnect is confirmation-gated and does not optimistically remove the row before the backend accepts the command. The inline Electron provider-choice rows are not fully mirrored yet.",
+            "Account-specific retry and encrypted rename persistence are wired through backend commands. Busy status and richer per-command failure/rollback signals remain backend contracts. Disconnect is confirmation-gated and does not optimistically remove the row before the backend accepts the command. The browser-style disconnect confirmation and exact wrapping behavior are still not fully mirrored.",
         ))
 }
