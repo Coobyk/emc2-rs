@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Reader attachment downloads now expose loading state and cancellation. Cancellation is cooperative and prevents downloaded bytes from being cached or rebound; Gmail network futures are dropped promptly, while blocking IMAP sockets can still finish in the background before being discarded.
 - Image attachments now expose Preview/Hide preview in the reader. Previews are provider/store-identity checked, limited to the original image MIME types and 512 KiB cap, rendered through the existing memory-only image pipeline, carry the privacy warning, and are discarded when privacy mode changes.
 - IMAP attachments can now be retrieved through mailbox/UID/envelope/bodystructure validation and MIME transfer decoding, then pass the same size/source-hash checks and encrypted rebind flow as Gmail. Retrieval remains memory-buffered rather than stream/cancel-exact.
 - Oversized IMAP messages are now synchronized from bounded envelope/bodystructure metadata instead of being downloaded wholesale and then dropped: unavailable bodies are explicit, and MIME part locators preserve estimated size, sanitized names and stable account/remote/part identities for later retrieval.

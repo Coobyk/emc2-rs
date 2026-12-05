@@ -912,6 +912,19 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 None => Some("Local MCP is off.".into()),
             };
         }
+        BackendEvent::AttachmentDownloadFinished {
+            key,
+            cancelled,
+            error,
+        } => {
+            state.attachment_downloads_busy.remove(&key);
+            if let Some(error) = error {
+                push_backend_toast(state, ToastKind::Error, error.clone());
+                state.status_note = Some(error);
+            } else if cancelled {
+                state.status_note = Some("Attachment download cancelled.".into());
+            }
+        }
         BackendEvent::RemoteImageLoaded { src, result } => {
             state.receive_remote_image(&src, result);
         }

@@ -295,6 +295,11 @@ pub enum BackendEvent {
         src: String,
         result: Result<Arc<[u8]>, String>,
     },
+    AttachmentDownloadFinished {
+        key: String,
+        cancelled: bool,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -832,6 +837,7 @@ impl BackendBridge {
         let snapshots = Arc::new(Mutex::new(None));
         let worker_snapshots = Arc::clone(&snapshots);
         let worker_profile_dir = profile_dir.clone();
+        let worker_commands = commands.clone();
         thread::Builder::new()
             .name("emc2-backend".into())
             .spawn(move || {
@@ -868,6 +874,8 @@ impl BackendBridge {
                         online: false,
                         outbox_heartbeat_monitor: OutboxHeartbeatMonitor::default(),
                         key_source,
+                        commands: worker_commands,
+                        attachment_downloads: BTreeMap::new(),
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -1626,6 +1634,8 @@ struct BackendWorker {
     online: bool,
     outbox_heartbeat_monitor: OutboxHeartbeatMonitor,
     key_source: Option<KeySource>,
+    commands: tokio_mpsc::UnboundedSender<BackendCommand>,
+    attachment_downloads: BTreeMap<String, watch::Sender<bool>>,
 }
 
 impl BackendWorker {
@@ -1649,7 +1659,27 @@ impl BackendWorker {
             BackendCommand::RetrieveAttachment {
                 mail_id,
                 attachment_id,
-            } => self.retrieve_attachment(&mail_id, &attachment_id).await,
+            } => self.start_attachment_download(mail_id, attachment_id),
+            BackendCommand::CancelAttachmentDownload {
+                mail_id,
+                attachment_id,
+            } => {
+                let key = format!("{mail_id}:{attachment_id}");
+                if let Some(cancel) = self.attachment_downloads.get(&key) {
+                    let _ = cancel.send(true);
+                }
+                Ok(())
+            }
+            BackendCommand::CancelAllAttachmentDownloads => {
+                for cancel in self.attachment_downloads.values() {
+                    let _ = cancel.send(true);
+                }
+                Ok(())
+            }
+            BackendCommand::AttachmentDownloadTaskSettled { key } => {
+                self.attachment_downloads.remove(&key);
+                return;
+            }
             BackendCommand::SaveAttachment {
                 mail_id,
                 attachment_id,
@@ -2009,13 +2039,58 @@ impl BackendWorker {
         self.publish_snapshot();
     }
 
+    fn start_attachment_download(
+        &mut self,
+        mail_id: String,
+        attachment_id: String,
+    ) -> Result<(), BackendError> {
+        let key = format!("{mail_id}:{attachment_id}");
+        if self.attachment_downloads.contains_key(&key) {
+            return Ok(());
+        }
+        let (cancel, mut cancelled) = watch::channel(false);
+        self.attachment_downloads.insert(key.clone(), cancel);
+        let store = Arc::clone(&self.store);
+        let service = Arc::clone(&self.service);
+        let snapshots = Arc::clone(&self.snapshots);
+        let sink = self.sink.clone();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let task_store = Arc::clone(&store);
+            let task_service = Arc::clone(&service);
+            let task_mail_id = mail_id.clone();
+            let task_attachment_id = attachment_id.clone();
+            let (was_cancelled, error) = tokio::select! {
+                result = BackendWorker::retrieve_attachment(
+                    &task_store,
+                    &task_service,
+                    &task_mail_id,
+                    &task_attachment_id,
+                ) => (false, result.err().map(|error| error.to_string())),
+                changed = cancelled.changed() => {
+                    let _ = changed;
+                    (true, None)
+                }
+            };
+            publish_state_snapshot(&store, &snapshots);
+            let _ =
+                commands.send(BackendCommand::AttachmentDownloadTaskSettled { key: key.clone() });
+            sink.emit(BackendEvent::AttachmentDownloadFinished {
+                key,
+                cancelled: was_cancelled,
+                error,
+            });
+        });
+        Ok(())
+    }
+
     async fn retrieve_attachment(
-        &self,
+        store: &Arc<MailStore>,
+        service: &Arc<MailService>,
         mail_id: &str,
         attachment_id: &str,
     ) -> Result<(), BackendError> {
-        let before = self
-            .store
+        let before = store
             .get_mail(mail_id)?
             .ok_or_else(|| BackendError("This email is unavailable.".into()))?;
         let file = before
@@ -2033,16 +2108,14 @@ impl BackendWorker {
         if file.unavailable != Some(true) {
             return Ok(());
         }
-        let account = self
-            .store
+        let account = store
             .get_account(&before.account_id)?
             .ok_or_else(|| BackendError("Account not found.".into()))?;
-        let bytes = self
-            .service
+        let bytes = service
             .transport()
             .retrieve_attachment(&account, &before, &file)
             .await?;
-        let saved = self.store.store_upload_bytes(
+        let saved = store.store_upload_bytes(
             &account.account.id,
             &file.filename,
             &file.content_type,
@@ -2054,8 +2127,7 @@ impl BackendWorker {
             DraftAttachment::Inline { .. } => unreachable!("store_upload_bytes returns stored"),
         };
         let finish = || -> Result<(), BackendError> {
-            let current = self
-                .store
+            let current = store
                 .get_mail(mail_id)?
                 .ok_or_else(|| BackendError("This email is unavailable.".into()))?;
             let current_file = current
@@ -2064,7 +2136,7 @@ impl BackendWorker {
                 .unwrap_or(&[])
                 .iter()
                 .find(|candidate| candidate.id == attachment_id);
-            let current_account = self.store.get_account(&account.account.id)?;
+            let current_account = store.get_account(&account.account.id)?;
             if current.account_id != before.account_id
                 || current.remote_id != before.remote_id
                 || current.message_id != before.message_id
@@ -2076,12 +2148,11 @@ impl BackendWorker {
                     "Account or attachment identity changed. Download was not cached.".into(),
                 ));
             }
-            self.store
-                .rebind_downloaded_attachment(mail_id, attachment_id, &upload_id)?;
+            store.rebind_downloaded_attachment(mail_id, attachment_id, &upload_id)?;
             Ok(())
         };
         if let Err(error) = finish() {
-            let _ = self.store.erase_upload(&upload_id);
+            let _ = store.erase_upload(&upload_id);
             return Err(error);
         }
         Ok(())
@@ -5304,6 +5375,7 @@ mod tests {
                 | BackendEvent::NotificationSoundFinished { .. }
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
+                | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -5434,6 +5506,7 @@ mod tests {
                 | BackendEvent::NotificationSoundFinished { .. }
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
+                | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -5712,6 +5785,7 @@ mod tests {
                 | BackendEvent::NotificationSoundFinished { .. }
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
+                | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -5790,6 +5864,7 @@ mod tests {
                 | BackendEvent::NotificationSoundFinished { .. }
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
+                | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -6207,6 +6282,7 @@ mod tests {
                 | BackendEvent::NotificationSoundFinished { .. }
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
+                | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }

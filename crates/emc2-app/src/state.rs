@@ -1408,6 +1408,14 @@ pub enum BackendCommand {
         mail_id: String,
         attachment_id: String,
     },
+    CancelAttachmentDownload {
+        mail_id: String,
+        attachment_id: String,
+    },
+    CancelAllAttachmentDownloads,
+    AttachmentDownloadTaskSettled {
+        key: String,
+    },
     SaveAttachment {
         mail_id: String,
         attachment_id: String,
@@ -1574,6 +1582,7 @@ pub struct AppState {
     pub image_cache: Option<Arc<ImageCache>>,
     pub remote_images: BTreeMap<String, RemoteImageLoad>,
     pub attachment_previews: BTreeSet<String>,
+    pub attachment_downloads_busy: BTreeSet<String>,
     pub logo_images: BTreeMap<String, RemoteImageLoad>,
     pub logo_scan_busy: bool,
 
@@ -1772,6 +1781,7 @@ impl AppState {
             image_cache: None,
             remote_images: BTreeMap::new(),
             attachment_previews: BTreeSet::new(),
+            attachment_downloads_busy: BTreeSet::new(),
             logo_images: BTreeMap::new(),
             logo_scan_busy: false,
             fixed_now_ms,
@@ -2424,6 +2434,11 @@ impl AppState {
             self.remote_images.remove(&key);
         }
         self.attachment_previews.clear();
+        if !self.attachment_downloads_busy.is_empty() {
+            self.attachment_downloads_busy.clear();
+            self.pending_commands
+                .push(BackendCommand::CancelAllAttachmentDownloads);
+        }
         if !self.privacy_mode {
             self.request_logo_images();
         }

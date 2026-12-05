@@ -1748,7 +1748,48 @@ fn attachment_list(
         const DOWNLOAD_LIMIT: u64 = 25 * 1024 * 1024;
         let oversized =
             attachment.size > DOWNLOAD_LIMIT && attachment.size_is_estimate != Some(true);
-        let download: El = if oversized {
+        let download_key = format!("{}:{}", mail.id, attachment.id);
+        let download_busy = state.attachment_downloads_busy.contains(&download_key);
+        let download: El = if download_busy {
+            let mail_id = mail.id.clone();
+            let attachment_id = attachment.id.clone();
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text("Loading attachment…")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_muted),
+                )
+                .child(
+                    row()
+                        .key(format!("attachment-cancel-{}", attachment.id))
+                        .role("button")
+                        .label(format!("Cancel download {}", attachment.filename))
+                        .focusable(true)
+                        .h(26.0)
+                        .px(8.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(theme.hover)
+                        .on_press(move |state: &mut AppState| {
+                            state
+                                .attachment_downloads_busy
+                                .remove(&format!("{mail_id}:{attachment_id}"));
+                            state
+                                .pending_commands
+                                .push(BackendCommand::CancelAttachmentDownload {
+                                    mail_id: mail_id.clone(),
+                                    attachment_id: attachment_id.clone(),
+                                });
+                        })
+                        .child(
+                            text("Cancel download")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(theme.link),
+                        ),
+                )
+        } else if oversized {
             text("Over 25 MB download limit")
                 .font(TextStyle::new(11.5, 400.0))
                 .color(theme.text_muted)
@@ -1766,6 +1807,9 @@ fn attachment_list(
                 .radius(6.0)
                 .hover(theme.hover)
                 .on_press(move |state: &mut AppState| {
+                    state
+                        .attachment_downloads_busy
+                        .insert(format!("{mail_id}:{attachment_id}"));
                     state
                         .pending_commands
                         .push(BackendCommand::RetrieveAttachment {
@@ -1865,7 +1909,7 @@ fn attachment_list(
         let can_preview =
             image_type && attachment.size <= 524_288 && attachment.unavailable != Some(true);
         let preview_open = state.attachment_previews.contains(&preview_key);
-        let preview_button: Option<El> = can_preview.then(|| {
+        let preview_button: Option<El> = (can_preview && !download_busy).then(|| {
             let mail_id = mail.id.clone();
             let attachment_id = attachment.id.clone();
             let key = preview_key.clone();
@@ -3693,6 +3737,72 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("attachment-preview-panel-preview-1").is_none());
+    }
+
+    #[test]
+    fn unavailable_attachment_download_shows_loading_and_cancel() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "personal-005")
+                .expect("fixture mail");
+            mail.attachments = Some(vec![emc2_core::MailAttachment {
+                id: "download-1".into(),
+                filename: "large.png".into(),
+                content_type: "image/png".into(),
+                size: 1024,
+                unavailable: Some(true),
+                content_id: None,
+                upload_id: None,
+                source_index: Some(0),
+                remote_part: Some("2".into()),
+                size_is_estimate: None,
+                content: None,
+            }]);
+        }
+        state.open_mail("personal-005");
+        state.pending_commands.clear();
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime
+            .find("attachment-download-download-1")
+            .expect("download button");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("attachment-cancel-download-1").is_some());
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::RetrieveAttachment { mail_id, attachment_id }
+                        if mail_id == "personal-005" && attachment_id == "download-1"
+                ))
+        );
+        runtime.state.pending_commands.clear();
+        let (x, y) = runtime
+            .find("attachment-cancel-download-1")
+            .expect("cancel control");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("attachment-cancel-download-1").is_none());
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::CancelAttachmentDownload { mail_id, attachment_id }
+                        if mail_id == "personal-005" && attachment_id == "download-1"
+                ))
+        );
     }
 
     #[test]
