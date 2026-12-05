@@ -55,23 +55,24 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
         )
         .on_press(|s: &mut AppState| s.open_new_compose());
 
+    let compose_group = el().key("sidebar-primary").w_full().pb(6.0).child(compose);
     let mut navigation = col()
         .key("sidebar-nav-content")
         .w_full()
         .px(12.0)
         .pt(6.0)
         .pb(16.0)
-        .gap(1.0)
-        .child(compose);
+        .child(compose_group);
 
-    navigation = navigation.child(fold_heading("workspace", "Workspace", state, theme, kit));
+    let mut workspace_rows = Vec::new();
     if !state.sidebar_folded.contains("workspace") {
         for (key, glyph, label, route, count) in workspace_items(state) {
-            navigation = navigation.child(nav_item(
+            workspace_rows.push(nav_item(
                 key,
                 glyph,
                 label,
                 count,
+                false,
                 !state.settings_modal && state.route == route,
                 theme,
                 kit,
@@ -79,16 +80,25 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
             ));
         }
     }
+    navigation = navigation.child(sidebar_group(
+        "workspace",
+        "Workspace",
+        state,
+        theme,
+        kit,
+        workspace_rows,
+    ));
 
-    navigation = navigation.child(fold_heading("mail", "Mail", state, theme, kit));
+    let mut mail_rows = Vec::new();
     if !state.sidebar_folded.contains("mail") {
         for (view, key, glyph, label, count) in mail_items(state) {
             let route = NavRoute::Mail(view);
-            navigation = navigation.child(nav_item(
+            mail_rows.push(nav_item(
                 key,
                 glyph,
                 label,
                 count,
+                view == MailView::Drafts,
                 !state.settings_modal && state.route == route,
                 theme,
                 kit,
@@ -96,16 +106,17 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
             ));
         }
     }
+    navigation = navigation.child(sidebar_group("mail", "Mail", state, theme, kit, mail_rows));
 
-    navigation = navigation.child(fold_heading("accounts", "Accounts", state, theme, kit));
+    let mut account_rows = Vec::new();
     if !state.sidebar_folded.contains("accounts") {
         if !state.accounts.is_empty() {
-            navigation = navigation.child(account_item(state, None, theme, kit));
+            account_rows.push(account_item(state, None, theme, kit));
         }
         for (index, account) in state.accounts.iter().enumerate() {
-            navigation = navigation.child(account_entry(state, index, account, theme, kit));
+            account_rows.push(account_entry(state, index, account, theme, kit));
         }
-        navigation = navigation.child(
+        account_rows.push(
             row()
                 .key("nav-connect-account")
                 .label("Add account")
@@ -133,20 +144,22 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
                 }),
         );
     }
+    navigation = navigation.child(sidebar_group(
+        "accounts",
+        "Accounts",
+        state,
+        theme,
+        kit,
+        account_rows,
+    ));
 
     if !state.saved_views.is_empty() {
-        navigation = navigation.child(fold_heading(
-            "saved-views",
-            "Saved views",
-            state,
-            theme,
-            kit,
-        ));
+        let mut saved_rows = Vec::new();
         if !state.sidebar_folded.contains("saved-views") {
             for view in &state.saved_views {
                 let id = view.id.clone();
                 let name = state.display_text(&view.name, None);
-                navigation = navigation.child(
+                saved_rows.push(
                     row()
                         .key(format!("nav-saved-view-{id}"))
                         .label(name.clone())
@@ -175,6 +188,14 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
                 );
             }
         }
+        navigation = navigation.child(sidebar_group(
+            "saved-views",
+            "Saved views",
+            state,
+            theme,
+            kit,
+            saved_rows,
+        ));
     }
 
     let scroll = col()
@@ -847,6 +868,26 @@ fn type_style(kit: &Kit, size: f32, weight: f32, theme: &Emc2Theme) -> TextStyle
     style
 }
 
+fn sidebar_group(
+    id: &'static str,
+    label: &'static str,
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    rows: Vec<El>,
+) -> El {
+    let mut group = col()
+        .key(format!("sidebar-group-{id}"))
+        .w_full()
+        .mt(16.0)
+        .gap(1.0)
+        .child(fold_heading(id, label, state, theme, kit));
+    for row in rows {
+        group = group.child(row);
+    }
+    group
+}
+
 fn fold_heading(
     id: &'static str,
     label: &'static str,
@@ -868,13 +909,12 @@ fn fold_heading(
         .w_full()
         .min_h(28.0 * theme.font_scale)
         .px(10.0)
-        .mt(15.0)
         .center_y()
         .justify_between()
         .focusable(true)
         .child(
             text(label)
-                .font(type_style(kit, 11.0, 500.0, theme))
+                .font(type_style(kit, 12.0, 600.0, theme))
                 .color(theme.text_muted)
                 .single_line(),
         )
@@ -890,6 +930,8 @@ fn fold_heading(
             .color(theme.text_faint)
             .opacity(if reveal { 1.0 } else { 0.0 }),
         )
+        .sticky_top(0.0)
+        .fill(theme.sidebar_bg)
         .on_hover_change(move |s: &mut AppState, inside, _| {
             if inside {
                 s.sidebar_heading_hovered = Some(id.to_string());
@@ -1031,18 +1073,19 @@ fn nav_item(
     glyph: &'static rune::Icon,
     label: &'static str,
     count: Option<usize>,
+    show_zero: bool,
     selected: bool,
     theme: &Emc2Theme,
     kit: &Kit,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let ink = if selected {
-        theme.accent
+        theme.accent_ink
     } else {
         theme.nav_ink
     };
     let icon_ink = if selected {
-        theme.accent
+        theme.accent_ink
     } else {
         theme.text_muted
     };
@@ -1056,7 +1099,7 @@ fn nav_item(
         .gap(10.0)
         .radius(RADIUS_CONTROL)
         .hover_fill(if selected {
-            active_nav_fill(theme)
+            theme.accent_soft
         } else {
             theme.hover
         })
@@ -1077,48 +1120,40 @@ fn nav_item(
                 .truncate(),
         );
     if selected {
-        item = item.fill(active_nav_fill(theme));
+        item = item
+            .fill(theme.accent_soft)
+            .corners([3.0, 10.0, 3.0, 10.0])
+            .border(1.0, crate::theme::mix_srgb(theme.accent, theme.line, 0.22));
     }
-    if let Some(count) = count.filter(|count| *count > 0) {
-        item = item.child(count_badge(count, selected, theme, kit));
+    if let Some(count) = count.filter(|count| *count > 0 || show_zero) {
+        item = item.child(count_badge(key, count, theme, kit));
     }
     item.on_press(on_press)
 }
 
-fn active_nav_fill(theme: &Emc2Theme) -> Color {
-    if theme.is_dark {
-        theme.selected_soft
-    } else {
-        theme.accent_soft
-    }
-}
-
-fn count_badge(count: usize, selected: bool, theme: &Emc2Theme, kit: &Kit) -> El {
-    let mut style = type_style(kit, 10.5, 650.0, theme);
+fn count_badge(key: &str, count: usize, theme: &Emc2Theme, kit: &Kit) -> El {
+    let mut style = type_style(kit, 11.0, 600.0, theme);
     style.features = "'tnum' 1";
-    el().h(18.0)
-        .min_w(if count > 99 { 28.0 } else { 22.0 })
-        .px(5.0)
+    el().key(format!("{key}-count"))
+        .h(18.0)
+        .min_w(18.0)
+        .px(7.0)
+        .py(1.0)
         .center()
-        .radius(9.0)
-        .fill(if selected {
-            theme.surface
-        } else {
-            theme.raised
-        })
+        .radius(999.0)
+        .fill(theme.accent_soft)
         .child(
             text(count.to_string())
                 .font(style)
-                .color(if selected {
-                    theme.accent
+                .color(if count == 0 {
+                    theme.text_faint
                 } else {
-                    theme.text_secondary
+                    theme.accent_ink
                 })
                 .single_line(),
         )
         .a11y_hidden()
 }
-
 fn account_item(
     state: &AppState,
     account: Option<(usize, &Account)>,
@@ -1189,7 +1224,7 @@ fn account_item(
                     .font(type_style(
                         kit,
                         13.0,
-                        if selected { 500.0 } else { 400.0 },
+                        if selected { 600.0 } else { 400.0 },
                         theme,
                     ))
                     .color(ink)
@@ -1798,6 +1833,9 @@ mod tests {
             "sidebar",
             "new-message-btn",
             "sidebar-nav-scroll",
+            "sidebar-group-workspace",
+            "sidebar-group-mail",
+            "sidebar-group-accounts",
             "nav-today",
             "nav-calendar",
             "nav-projects",
@@ -1853,6 +1891,7 @@ mod tests {
         assert!(rt.accessibility_action("nav-today", Action::Click, None));
         settle(&mut rt);
         assert_eq!(rt.state.route, NavRoute::Work(WorkView::Today));
+        assert!(rt.find("nav-drafts-count").is_some());
         assert!(rt.accessibility_action("nav-inbox", Action::Click, None));
         settle(&mut rt);
         assert_eq!(rt.state.route, NavRoute::Mail(MailView::Inbox));

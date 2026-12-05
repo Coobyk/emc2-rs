@@ -176,9 +176,11 @@ pretending parity:
 
 - Sidebar provider marks, account rows and the account/sync/settings footer now
   mirror the Electron structure closely, including separate account-warning
-  controls, account-settings focus targets and hover/focus-revealed fold
-  chevrons; the exact sliding selection animation and sticky heading layering
-  are still not proven pixel- or timing-exact. Accounts settings now mirror the
+  controls, account-settings focus targets, hover/focus-revealed fold
+  chevrons, original group spacing, sticky opaque fold headings, asymmetric
+  selection washes and accent-soft count pills; the exact sliding selection
+  animation and sticky push-off timing are still not proven pixel- or
+  timing-exact. Accounts settings now mirror the
   connected/connect group structure, privacy-safe account rows and inline
   provider choices, but the browser-style disconnect confirmation and exact
   wrapping behavior are still not fully mirrored.
