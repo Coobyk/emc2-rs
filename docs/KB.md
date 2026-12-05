@@ -185,8 +185,10 @@ pretending parity:
   provider choices and a blocking modal disconnect confirmation with the
   original warning copy, but platform-native browser confirm chrome and exact
   wrapping behavior are still not fully mirrored. Sorting details and Google
-  setup/sorting keys now use native collapsible disclosures; their summary row
-  chrome and expansion animation are close but not pixel/timing identical.
+  setup/sorting keys and MCP connection controls now use native collapsible
+  disclosures; their summary row chrome and expansion animation are close but
+  not pixel/timing identical. About facts now use the original sync, closing,
+  notification, archive, snooze and disconnect explanations.
 - Rich compose formatting is implemented through the native rich text editor,
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.

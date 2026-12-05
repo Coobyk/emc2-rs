@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- About settings now use the original sync, closing, notification, archive, snooze and disconnect explanations, removing stale native-shell wording that incorrectly said notification scheduling was unavailable.
+- AI and agent settings now keep low-level MCP connection controls behind the original collapsed “Connection controls” disclosure instead of always showing endpoint and token management beside assistant setup.
 - Sorting and connection settings now mirror the Electron disclosure behavior more closely: sorting details are collapsed behind a summary, autopilot precedes sender rules, rule rows use the original destination/provenance/relevance wording, and Google setup plus sorting keys are hidden until their details row is opened.
 - Account disconnection now uses a blocking modal confirmation with the original privacy-safe warning copy instead of expanding an inline panel, while still avoiding optimistic removal before the backend accepts the command.
 - Sidebar navigation groups now mirror the Electron source-list structure more closely: compose and sections use the original spacing, sticky opaque fold headings use the final 12px semibold sentence-case style, selected rows use the asymmetric accent wash and inset border, and count pills use the accent-soft treatment including zero-count drafts.

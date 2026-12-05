@@ -66,6 +66,7 @@ struct SettingsUiState {
     privacy_feedback: Option<String>,
     sorting_details_open: bool,
     connection_details_open: bool,
+    mcp_details_open: bool,
 }
 
 #[derive(Default)]
@@ -299,6 +300,52 @@ fn segmented(
         .on_pick(move |s: &mut AppState, index, _| action(s, index))
         .build(kit)
         .key(key)
+}
+
+fn settings_details_summary(
+    key: &'static str,
+    title: &'static str,
+    open: bool,
+    theme: &Emc2Theme,
+    toggle: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .label(if open {
+            format!("Hide {title}")
+        } else {
+            format!("Show {title}")
+        })
+        .role("button")
+        .focusable(true)
+        .w_full()
+        .max_w(780.0)
+        .min_h(44.0)
+        .px(14.0)
+        .py(12.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .radius(10.0)
+        .fill(theme.surface)
+        .border(1.0, theme.line)
+        .on_press(toggle)
+        .child(
+            text(title)
+                .font(TextStyle::new(13.0, 500.0).lh(17.0))
+                .color(theme.text),
+        )
+        .child(
+            icon(
+                if open {
+                    &icons::CHEVRON_UP
+                } else {
+                    &icons::CHEVRON_DOWN
+                },
+                12.0,
+            )
+            .color(theme.text_muted),
+        )
 }
 
 fn integration_note(key: &'static str, theme: &Emc2Theme, text_value: &str) -> El {
@@ -590,12 +637,27 @@ fn settings_content(
         SettingsSection::Notifications => notifications_section(state, theme, kit),
         SettingsSection::Privacy => privacy_section(state, theme, kit),
         SettingsSection::Interaction => interaction_section(state, theme, kit),
-        SettingsSection::Mcp => col()
-            .key("settings-assistants-combined")
-            .w_full()
-            .gap(14.0)
-            .child(agents_section(state, theme, kit))
-            .child(mcp_section(state, theme, kit)),
+        SettingsSection::Mcp => {
+            let open = settings_ui(|ui| ui.mcp_details_open);
+            let mut section = col()
+                .key("settings-assistants-combined")
+                .w_full()
+                .gap(14.0)
+                .child(agents_section(state, theme, kit))
+                .child(settings_details_summary(
+                    "mcp-connection-controls-summary",
+                    "Connection controls",
+                    open,
+                    theme,
+                    |_: &mut AppState| {
+                        settings_ui_mut(|ui| ui.mcp_details_open = !ui.mcp_details_open);
+                    },
+                ));
+            if open {
+                section = section.child(mcp_section(state, theme, kit));
+            }
+            section
+        }
         SettingsSection::PhoneAccess => phone_access_section(state, theme, kit),
         SettingsSection::About => col()
             .key("settings-about-combined")
@@ -1208,6 +1270,12 @@ mod tests {
         ] {
             let mut rt = runtime_for(section);
             rt.frame(0.0);
+            if section == SettingsSection::Mcp {
+                assert_key(&mut rt, "mcp-connection-controls-summary");
+                settings_ui_mut(|ui| ui.mcp_details_open = true);
+                rt.update(|_, _| {});
+                rt.frame(0.0);
+            }
             for key in keys {
                 assert_key(&mut rt, key);
             }
