@@ -7,14 +7,18 @@ pub mod agent;
 pub mod agent_work;
 pub mod ai_sort;
 pub mod error;
+pub mod logos;
 pub mod mcp;
 pub mod mime;
 pub mod provider;
-pub mod remote_image;
+mod remote_image;
 pub mod unsubscribe;
 
 pub use actions::MailService;
 pub use error::{MailError, MailResult};
+pub use logos::{
+    LogoImage, LogoStatus, LogoSummary, logo_domain_for_address, resolve_logo, sync_logos,
+};
 pub use mcp::{McpServerHandle, start_mcp_server, start_mcp_server_shared};
 pub use mime::parse_raw_message;
 pub use provider::{

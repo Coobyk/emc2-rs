@@ -1,0 +1,688 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use base64::Engine as _;
+use emc2_core::is_personal_mail_domain;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{MailError, MailResult};
+
+const REGISTRY_URL: &str = "https://thesvg.org/api/registry.json";
+const ICON_URL: &str = "https://thesvg.org/icons";
+const FAVICON_URL: &str = "https://icons.duckduckgo.com/ip3";
+const REGISTRY_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const REGISTRY_RETRY: Duration = Duration::from_secs(5 * 60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_IMAGE_BYTES: usize = 512 * 1024;
+const MAX_REGISTRY_BYTES: usize = 8 * 1024 * 1024;
+const SYNC_LIMIT: usize = 300;
+const CONCURRENCY: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogoStatus {
+    Found,
+    Missing,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogoImage {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogoSummary {
+    pub total: usize,
+    pub found: usize,
+    pub missing: usize,
+    pub failed: usize,
+}
+
+#[derive(Clone, Debug)]
+struct LogoEntry {
+    slug: String,
+    title: String,
+    aliases: Vec<String>,
+    variants: Vec<String>,
+}
+
+#[derive(Default)]
+struct RegistryIndex {
+    hosts: HashMap<String, Vec<Arc<LogoEntry>>>,
+    registrable: HashMap<String, Vec<Arc<LogoEntry>>>,
+    names: HashMap<String, Arc<LogoEntry>>,
+}
+
+type RegistryMemory = Mutex<HashMap<PathBuf, (Instant, Option<Arc<RegistryIndex>>)>>;
+
+fn memory() -> &'static RegistryMemory {
+    static MEMORY: OnceLock<RegistryMemory> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn normalize_domain(value: &str) -> Option<String> {
+    let host = value
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.len() > 253 {
+        return None;
+    }
+    let valid = host.split('.').count() > 1
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|byte| byte.is_ascii_lowercase()));
+    if !valid {
+        return None;
+    }
+    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+}
+
+fn is_free_mail(domain: &str) -> bool {
+    is_personal_mail_domain(domain) || domain.starts_with("gmx.")
+}
+
+pub fn registrable_domain(host: &str) -> String {
+    const MULTI_PART_SUFFIXES: &[&str] = &[
+        "ac.uk", "co.id", "co.il", "co.in", "co.jp", "co.ke", "co.kr", "co.nz", "co.th", "co.uk",
+        "co.za", "com.ar", "com.au", "com.br", "com.cn", "com.hk", "com.mx", "com.my", "com.ng",
+        "com.ph", "com.pl", "com.sg", "com.tr", "com.tw", "com.ua", "com.vn", "gov.uk", "ne.jp",
+        "net.au", "org.au", "org.uk", "or.jp",
+    ];
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return host.into();
+    }
+    let suffix = labels[labels.len() - 2..].join(".");
+    let width = if MULTI_PART_SUFFIXES.contains(&suffix.as_str()) {
+        3
+    } else {
+        2
+    };
+    labels[labels.len() - width..].join(".")
+}
+
+fn name_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn brand_site(value: &str) -> Option<(String, bool)> {
+    let url = url::Url::parse(value).ok()?;
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return None;
+    }
+    let host = normalize_domain(url.host_str()?)?;
+    Some((host, url.path().is_empty() || url.path() == "/"))
+}
+
+fn score_entry(host: &str, entry: &LogoEntry, root: bool) -> usize {
+    let label = name_key(host.split('.').next().unwrap_or(host));
+    usize::from(root) * 4
+        + usize::from(
+            std::iter::once(&entry.slug)
+                .chain(std::iter::once(&entry.title))
+                .chain(entry.aliases.iter())
+                .any(|name| name_key(name) == label),
+        ) * 2
+        + usize::from(!entry.slug.ends_with("-badge"))
+}
+
+fn push_ranked(
+    buckets: &mut HashMap<String, Vec<(Arc<LogoEntry>, bool)>>,
+    host: &str,
+    entry: Arc<LogoEntry>,
+    root: bool,
+) {
+    buckets
+        .entry(host.to_string())
+        .or_default()
+        .push((entry, root));
+}
+
+fn build_index(icons: &[serde_json::Value]) -> RegistryIndex {
+    let mut host_buckets: HashMap<String, Vec<(Arc<LogoEntry>, bool)>> = HashMap::new();
+    let mut registrable_buckets: HashMap<String, Vec<(Arc<LogoEntry>, bool)>> = HashMap::new();
+    let mut entries = Vec::new();
+    for icon in icons.iter().take(20_000) {
+        let Some(object) = icon.as_object() else {
+            continue;
+        };
+        let Some(slug) = object.get("slug").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if slug.len() > 200
+            || !slug
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            continue;
+        }
+        let strings = |key: &str, cap: usize| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|value| value.len() <= cap)
+                        .take(64)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let entry = Arc::new(LogoEntry {
+            slug: slug.into(),
+            title: object
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(512)
+                .collect(),
+            aliases: strings("aliases", 512),
+            variants: strings("variants", 64),
+        });
+        entries.push(Arc::clone(&entry));
+        if let Some(site) = object
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .and_then(brand_site)
+        {
+            push_ranked(&mut host_buckets, &site.0, Arc::clone(&entry), site.1);
+            push_ranked(
+                &mut registrable_buckets,
+                &registrable_domain(&site.0),
+                entry,
+                site.1,
+            );
+        }
+    }
+    let rank = |buckets: HashMap<String, Vec<(Arc<LogoEntry>, bool)>>| {
+        buckets
+            .into_iter()
+            .map(|(host, mut hits)| {
+                hits.sort_by_key(|(entry, root)| {
+                    std::cmp::Reverse(score_entry(&host, entry, *root))
+                });
+                (host, hits.into_iter().map(|(entry, _)| entry).collect())
+            })
+            .collect()
+    };
+    let mut names = HashMap::new();
+    for entry in &entries {
+        names
+            .entry(name_key(&entry.slug))
+            .or_insert_with(|| Arc::clone(entry));
+    }
+    for entry in &entries {
+        for alias in &entry.aliases {
+            names
+                .entry(name_key(alias))
+                .or_insert_with(|| Arc::clone(entry));
+        }
+    }
+    for entry in &entries {
+        names
+            .entry(name_key(&entry.title))
+            .or_insert_with(|| Arc::clone(entry));
+    }
+    names.retain(|key, _| !key.is_empty());
+    RegistryIndex {
+        hosts: rank(host_buckets),
+        registrable: rank(registrable_buckets),
+        names,
+    }
+}
+
+fn match_domain(index: &RegistryIndex, value: &str) -> Option<Arc<LogoEntry>> {
+    let domain = normalize_domain(value)?;
+    if is_free_mail(&domain) {
+        return None;
+    }
+    if let Some(entries) = index.hosts.get(&domain) {
+        return entries.first().cloned();
+    }
+    let base = registrable_domain(&domain);
+    if let Some(entries) = index.registrable.get(&base) {
+        return entries.first().cloned();
+    }
+    index
+        .names
+        .get(&name_key(base.split('.').next().unwrap_or(&base)))
+        .cloned()
+}
+
+fn variant_of(entry: &LogoEntry) -> &str {
+    for variant in ["color", "default", "mono"] {
+        if entry.variants.iter().any(|value| value == variant) {
+            return variant;
+        }
+    }
+    entry.variants.first().map_or("default", String::as_str)
+}
+
+fn client(timeout: Duration) -> MailResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(MailError::transport)
+}
+
+async fn response_bytes(response: reqwest::Response, limit: usize) -> MailResult<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(MailError::InvalidInput(
+            "response byte limit exceeded".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(MailError::transport)?;
+        if bytes.len() + chunk.len() > limit {
+            return Err(MailError::InvalidInput(
+                "response byte limit exceeded".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn valid_svg(bytes: &[u8]) -> bool {
+    let prefix: Vec<u8> = bytes.iter().take(256).copied().collect();
+    let start = String::from_utf8_lossy(&prefix);
+    let start = start.trim_start();
+    start.starts_with("<?xml")
+        || start.starts_with("<svg")
+        || start.to_ascii_lowercase().starts_with("<!doctype svg")
+}
+
+fn read_file_capped(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > limit {
+        return None;
+    }
+    let fresh = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age < REGISTRY_MAX_AGE);
+    Some((bytes, fresh))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("tmp");
+    if std::fs::write(&temporary, bytes).is_ok() {
+        let _ = std::fs::rename(temporary, path);
+    }
+}
+
+fn trim_image_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|extension| extension == "json" || extension == "svg")
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        bytes += metadata.len() as usize;
+        kept.push((
+            path,
+            metadata.len() as usize,
+            metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        ));
+    }
+    kept.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
+    while kept.len() > 256 || bytes > 16 * 1024 * 1024 {
+        let Some((path, size, _)) = kept.pop() else {
+            break;
+        };
+        if std::fs::remove_file(path).is_ok() {
+            bytes = bytes.saturating_sub(size);
+        } else {
+            break;
+        }
+    }
+}
+
+async fn download_registry() -> Option<Vec<serde_json::Value>> {
+    let response = client(REQUEST_TIMEOUT * 2)
+        .ok()?
+        .get(REGISTRY_URL)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response_bytes(response, MAX_REGISTRY_BYTES).await.ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let icons = value.get("icons")?.as_array()?;
+    (icons.len() <= 20_000).then(|| icons.clone())
+}
+
+fn cached_registry(path: &Path) -> Option<Vec<serde_json::Value>> {
+    let (bytes, fresh) = read_file_capped(path, 9 * 1024 * 1024)?;
+    if !fresh {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let icons = value.get("icons")?.as_array()?;
+    (icons.len() <= 20_000).then(|| icons.clone())
+}
+
+async fn read_registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
+    let file = dir.join("logo-registry.json");
+    if let Some(icons) = cached_registry(&file) {
+        return Some(Arc::new(build_index(&icons)));
+    }
+    if let Some(icons) = download_registry().await {
+        if let Ok(bytes) = serde_json::to_vec(&serde_json::json!({
+            "fetchedAt": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |age| age.as_millis() as u64),
+            "icons": icons.clone(),
+        })) {
+            write_atomic(&file, &bytes);
+        }
+        return Some(Arc::new(build_index(&icons)));
+    }
+    let (bytes, _) = read_file_capped(&file, 9 * 1024 * 1024)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let icons = value.get("icons")?.as_array()?.clone();
+    Some(Arc::new(build_index(&icons)))
+}
+
+async fn registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
+    let key = dir.to_path_buf();
+    if let Ok(memory) = memory().lock()
+        && let Some((at, value)) = memory.get(&key)
+    {
+        let age = at.elapsed();
+        let valid = if value.is_some() {
+            age < REGISTRY_MAX_AGE
+        } else {
+            age < REGISTRY_RETRY
+        };
+        if valid {
+            return value.clone();
+        }
+    }
+    let value = read_registry(dir).await;
+    if let Ok(mut memory) = memory().lock() {
+        if memory.len() >= 8
+            && let Some(oldest) = memory.keys().next().cloned()
+        {
+            memory.remove(&oldest);
+        }
+        memory.insert(key, (Instant::now(), value.clone()));
+    }
+    value
+}
+
+async fn download_icon(entry: &LogoEntry) -> Option<Vec<u8>> {
+    let url = format!("{ICON_URL}/{}/{}.svg", entry.slug, variant_of(entry));
+    let response = client(REQUEST_TIMEOUT).ok()?.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response_bytes(response, MAX_IMAGE_BYTES).await.ok()?;
+    (!bytes.is_empty() && valid_svg(&bytes)).then_some(bytes)
+}
+
+fn read_svg_cache(file: &Path) -> Option<(Vec<u8>, bool)> {
+    let (bytes, fresh) = read_file_capped(file, MAX_IMAGE_BYTES)?;
+    valid_svg(&bytes).then_some((bytes, fresh))
+}
+
+fn read_fallback_cache(file: &Path) -> Option<(LogoImage, bool)> {
+    let (bytes, fresh) = read_file_capped(file, 700_000)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let content_type = value.get("type")?.as_str()?;
+    if !content_type.starts_with("image/") {
+        return None;
+    }
+    let encoded = value.get("body")?.as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    Some((
+        LogoImage {
+            content_type: content_type.into(),
+            bytes,
+        },
+        fresh,
+    ))
+}
+
+fn write_fallback_cache(file: &Path, image: &LogoImage) {
+    let value = serde_json::json!({
+        "type": image.content_type,
+        "body": base64::engine::general_purpose::STANDARD.encode(&image.bytes),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&value) {
+        write_atomic(file, &bytes);
+    }
+}
+
+async fn download_favicon(domain: &str) -> Option<LogoImage> {
+    let response = client(REQUEST_TIMEOUT)
+        .ok()?
+        .get(format!("{FAVICON_URL}/{domain}.ico"))
+        .send()
+        .await
+        .ok()?;
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .map(str::to_string)?;
+    if !response.status().is_success() || !content_type.starts_with("image/") {
+        return None;
+    }
+    let bytes = response_bytes(response, MAX_IMAGE_BYTES).await.ok()?;
+    (!bytes.is_empty()).then_some(LogoImage {
+        content_type,
+        bytes,
+    })
+}
+
+async fn resolve_with_registry(
+    dir: &Path,
+    domain: &str,
+    index: Option<Arc<RegistryIndex>>,
+    favicon_fallback: bool,
+) -> (LogoStatus, Option<LogoImage>) {
+    let cache_dir = dir.join("logos");
+    let svg_file = cache_dir.join(format!("{domain}.svg"));
+    if let Some((bytes, fresh)) = read_svg_cache(&svg_file)
+        && fresh
+    {
+        return (
+            LogoStatus::Found,
+            Some(LogoImage {
+                content_type: "image/svg+xml".into(),
+                bytes,
+            }),
+        );
+    }
+    let fallback_file = cache_dir.join(format!("{domain}.json"));
+    if let Some((image, fresh)) = read_fallback_cache(&fallback_file)
+        && fresh
+    {
+        return (LogoStatus::Found, Some(image));
+    }
+
+    let entry = index
+        .as_deref()
+        .and_then(|index| match_domain(index, domain));
+    if let Some(entry) = entry
+        && let Some(bytes) = download_icon(&entry).await
+    {
+        write_atomic(&svg_file, &bytes);
+        trim_image_cache(&cache_dir);
+        return (
+            LogoStatus::Found,
+            Some(LogoImage {
+                content_type: "image/svg+xml".into(),
+                bytes,
+            }),
+        );
+    }
+    if favicon_fallback && let Some(image) = download_favicon(domain).await {
+        write_fallback_cache(&fallback_file, &image);
+        trim_image_cache(&cache_dir);
+        return (LogoStatus::Found, Some(image));
+    }
+    if index.is_none() {
+        if let Some((bytes, _)) = read_svg_cache(&svg_file) {
+            return (
+                LogoStatus::Failed,
+                Some(LogoImage {
+                    content_type: "image/svg+xml".into(),
+                    bytes,
+                }),
+            );
+        }
+        if let Some((image, _)) = read_fallback_cache(&fallback_file) {
+            return (LogoStatus::Failed, Some(image));
+        }
+        return (LogoStatus::Failed, None);
+    }
+    (LogoStatus::Missing, None)
+}
+
+pub async fn resolve_logo(dir: &Path, value: &str) -> (LogoStatus, Option<LogoImage>) {
+    let Some(domain) = normalize_domain(value) else {
+        return (LogoStatus::Missing, None);
+    };
+    if is_free_mail(&domain) {
+        return (LogoStatus::Missing, None);
+    }
+    let index = registry(dir).await;
+    resolve_with_registry(dir, &domain, index, true).await
+}
+
+pub async fn sync_logos(dir: &Path, domains: &[String]) -> LogoSummary {
+    let mut domains: Vec<String> = domains
+        .iter()
+        .filter_map(|value| normalize_domain(value))
+        .filter(|domain| !is_free_mail(domain))
+        .collect();
+    domains.sort();
+    domains.dedup();
+    domains.truncate(SYNC_LIMIT);
+    let mut summary = LogoSummary {
+        total: domains.len(),
+        ..LogoSummary::default()
+    };
+    let index = registry(dir).await;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+    let mut tasks = Vec::new();
+    for domain in domains {
+        let dir = dir.to_path_buf();
+        let index = index.clone();
+        let semaphore = Arc::clone(&semaphore);
+        tasks.push(tokio::spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok()?;
+            Some(resolve_with_registry(&dir, &domain, index, false).await.0)
+        }));
+    }
+    for task in tasks {
+        match task.await.ok().flatten() {
+            Some(LogoStatus::Found) => summary.found += 1,
+            Some(LogoStatus::Missing) => summary.missing += 1,
+            Some(LogoStatus::Failed) | None => summary.failed += 1,
+        }
+    }
+    summary
+}
+
+pub fn logo_domain_for_address(address: &str) -> Option<String> {
+    let domain = normalize_domain(address)?;
+    (!is_free_mail(&domain)).then_some(domain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_normalization_and_registrable_rules_match_reference_contract() {
+        assert_eq!(
+            normalize_domain("person@www.Mail.Example.COM.").as_deref(),
+            Some("mail.example.com")
+        );
+        assert_eq!(normalize_domain("bad host"), None);
+        assert!(is_free_mail("gmx.de"));
+        assert_eq!(registrable_domain("mail.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(registrable_domain("mail.example.com"), "example.com");
+    }
+
+    #[test]
+    fn registry_matching_prefers_host_then_registrable_then_brand_name() {
+        let icons = vec![
+            serde_json::json!({"slug":"example","title":"Example","aliases":[],"variants":["color"],"url":"https://example.com/"}),
+            serde_json::json!({"slug":"other","title":"Other","aliases":[],"variants":["default"],"url":"https://other.com/"}),
+        ];
+        let index = build_index(&icons);
+        assert_eq!(
+            match_domain(&index, "mail.example.com")
+                .expect("match")
+                .slug,
+            "example"
+        );
+        assert!(match_domain(&index, "gmail.com").is_none());
+    }
+}

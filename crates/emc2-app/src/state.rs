@@ -50,6 +50,7 @@ pub enum SettingsSection {
     Accounts,
     Sorting,
     Compose,
+    Branding,
     Notifications,
     Privacy,
     Interaction,
@@ -1233,6 +1234,10 @@ pub enum BackendCommand {
         mail_id: String,
         src: String,
     },
+    LoadLogo {
+        domain: String,
+    },
+    SyncLogos,
     LoadEmbeddedImage {
         mail_id: String,
         attachment_id: String,
@@ -1354,6 +1359,8 @@ pub struct AppState {
     pub outbox_id_aliases: BTreeMap<String, String>,
     pub image_cache: Option<Arc<ImageCache>>,
     pub remote_images: BTreeMap<String, RemoteImageLoad>,
+    pub logo_images: BTreeMap<String, RemoteImageLoad>,
+    pub logo_scan_busy: bool,
 
     /// When set, `now_ms` is deterministic. Demo and headless states set this;
     /// runtime states leave it empty and use UTC time.
@@ -1527,6 +1534,8 @@ impl AppState {
             outbox_id_aliases: BTreeMap::new(),
             image_cache: None,
             remote_images: BTreeMap::new(),
+            logo_images: BTreeMap::new(),
+            logo_scan_busy: false,
             fixed_now_ms,
             search_seen_text: String::new(),
             search_edit_changed_ms: None,
@@ -2027,6 +2036,7 @@ impl AppState {
 
     pub fn poll_shell(&mut self, now_seconds: f32) -> bool {
         let now_ms = (now_seconds * 1000.0) as i64;
+        self.request_logo_images();
         let mut changed = false;
         let text = self.search_edit.text.clone();
         if text != self.search_seen_text {
@@ -2169,6 +2179,9 @@ impl AppState {
     pub fn toggle_privacy_mode(&mut self) {
         self.privacy_mode = !self.privacy_mode;
         self.privacy_session_show_images = false;
+        if !self.privacy_mode {
+            self.request_logo_images();
+        }
     }
 
     pub fn toggle_remote_images(&mut self) {
@@ -2271,6 +2284,47 @@ impl AppState {
             });
         }
         self.pending_commands.extend(requests);
+    }
+
+    pub fn receive_logo_image(&mut self, domain: &str, result: Result<Arc<[u8]>, String>) {
+        let ready = result.ok().and_then(|bytes| {
+            self.image_cache
+                .as_ref()
+                .map(|cache| cache.load_scaled(bytes, 36.0, 2.0))
+        });
+        self.logo_images.insert(
+            domain.to_string(),
+            ready.map_or(RemoteImageLoad::Failed, RemoteImageLoad::Ready),
+        );
+    }
+
+    pub fn logo_image(&self, domain: &str) -> Option<&Image> {
+        match self.logo_images.get(domain) {
+            Some(RemoteImageLoad::Ready(image)) => Some(image),
+            _ => None,
+        }
+    }
+
+    pub fn request_logo_images(&mut self) {
+        if self.privacy_mode {
+            return;
+        }
+        let mut seen = BTreeSet::new();
+        for mail in self.messages.iter().take(160) {
+            let Some(domain) = emc2_mail::logo_domain_for_address(&mail.address) else {
+                continue;
+            };
+            if !seen.insert(domain.clone()) || self.logo_images.contains_key(&domain) {
+                continue;
+            }
+            self.logo_images
+                .insert(domain.clone(), RemoteImageLoad::Loading);
+            self.pending_commands
+                .push(BackendCommand::LoadLogo { domain });
+            if seen.len() >= 64 {
+                break;
+            }
+        }
     }
 
     pub fn private_names_for(&self, mail: Option<&Mail>) -> Vec<String> {

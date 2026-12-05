@@ -1109,17 +1109,32 @@ fn reader_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
         .unwrap_or('•')
         .to_uppercase()
         .to_string();
+    let logo = (!state.privacy_mode)
+        .then(|| emc2_mail::logo_domain_for_address(&mail.address))
+        .flatten()
+        .and_then(|domain| state.logo_image(&domain));
+    let content = if let Some(logo) = logo {
+        el().pixels_fit(logo.pixels(), SurfaceFit::Fit)
+            .w_full()
+            .h_full()
+            .padding(3.0)
+            .a11y_hidden()
+    } else {
+        text(initial)
+            .font(TextStyle::new(16.0, 650.0))
+            .color(ink)
+            .a11y_hidden()
+    };
     el().size(36.0, 36.0)
         .radius(12.0)
-        .fill(fill)
+        .fill(if logo.is_some() {
+            Color::p3(0.93, 0.93, 0.93)
+        } else {
+            fill
+        })
         .center()
         .label(format!("Avatar for {sender}"))
-        .child(
-            text(initial)
-                .font(TextStyle::new(16.0, 650.0))
-                .color(ink)
-                .a11y_hidden(),
-        )
+        .child(content)
 }
 
 fn header_action(

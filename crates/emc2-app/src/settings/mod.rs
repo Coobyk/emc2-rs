@@ -3,6 +3,7 @@ mod accounts;
 mod agents;
 mod appearance;
 mod backup;
+mod branding;
 mod compose;
 mod interaction;
 mod mcp;
@@ -22,6 +23,7 @@ use self::accounts::accounts_section;
 use self::agents::agents_section;
 use self::appearance::appearance_section;
 use self::backup::backup_section;
+use self::branding::branding_section;
 use self::compose::compose_section;
 use self::interaction::interaction_section;
 use self::mcp::mcp_section;
@@ -331,6 +333,10 @@ fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
             "Compose",
             "Undo send, signatures and reusable plain-text templates.",
         ),
+        SettingsSection::Branding => (
+            "Sender logos",
+            "Fetch and cache company logos for sender avatars.",
+        ),
         SettingsSection::Notifications => (
             "Notifications",
             "In-app and desktop new-mail notification behavior.",
@@ -363,12 +369,13 @@ fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
 }
 
 #[cfg(test)]
-fn all_sections() -> [SettingsSection; 11] {
+fn all_sections() -> [SettingsSection; 12] {
     [
         SettingsSection::Appearance,
         SettingsSection::Accounts,
         SettingsSection::Sorting,
         SettingsSection::Compose,
+        SettingsSection::Branding,
         SettingsSection::Notifications,
         SettingsSection::Privacy,
         SettingsSection::Interaction,
@@ -463,7 +470,11 @@ fn section_rail(state: &AppState, theme: &Emc2Theme, kit: &Kit, selected: Settin
         rail_group(
             theme,
             "Mail",
-            &[SettingsSection::Sorting, SettingsSection::Compose],
+            &[
+                SettingsSection::Sorting,
+                SettingsSection::Compose,
+                SettingsSection::Branding,
+            ],
             selected,
             &query,
         ),
@@ -551,6 +562,7 @@ fn settings_content(
         SettingsSection::Accounts => accounts_section(state, theme, kit),
         SettingsSection::Sorting => sorting_section(state, theme, kit),
         SettingsSection::Compose => compose_section(state, theme, kit),
+        SettingsSection::Branding => branding_section(state, theme, kit),
         SettingsSection::Notifications => notifications_section(state, theme, kit),
         SettingsSection::Privacy => privacy_section(state, theme, kit),
         SettingsSection::Interaction => interaction_section(state, theme, kit),
@@ -766,6 +778,22 @@ mod tests {
     }
 
     #[test]
+    fn branding_scan_button_queues_one_backend_scan() {
+        let mut rt = runtime_for(SettingsSection::Branding);
+        rt.frame(0.0);
+        click_key(&mut rt, "fetch-company-logos-button");
+        assert!(rt.state.logo_scan_busy);
+        assert_eq!(
+            rt.state
+                .pending_commands
+                .iter()
+                .filter(|command| matches!(command, BackendCommand::SyncLogos))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn notification_preferences_gate_mail_toasts_and_capture_expiry() {
         let mut state = AppState::demo();
         let mail = state.messages[0].clone();
@@ -860,6 +888,15 @@ mod tests {
                     "notifications-custom-audio-gap",
                     "preview-notification-button",
                     "reset-notification-defaults-button",
+                ],
+            ),
+            (
+                SettingsSection::Branding,
+                vec![
+                    "settings-branding",
+                    "branding-logos-card",
+                    "branding-sync-row",
+                    "fetch-company-logos-button",
                 ],
             ),
             (
@@ -1047,13 +1084,14 @@ mod tests {
     }
 
     #[test]
-    fn all_eleven_settings_sections_render_without_panic() {
+    fn all_twelve_settings_sections_render_without_panic() {
         for (section, key) in all_sections().into_iter().map(|section| {
             let key = match section {
                 SettingsSection::Appearance => "settings-appearance",
                 SettingsSection::Accounts => "settings-accounts",
                 SettingsSection::Sorting => "settings-sorting",
                 SettingsSection::Compose => "settings-compose",
+                SettingsSection::Branding => "settings-branding",
                 SettingsSection::Notifications => "settings-notifications",
                 SettingsSection::Privacy => "settings-privacy",
                 SettingsSection::Interaction => "settings-interaction",

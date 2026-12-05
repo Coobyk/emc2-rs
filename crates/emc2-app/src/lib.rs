@@ -756,6 +756,30 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         BackendEvent::RemoteImageLoaded { src, result } => {
             state.receive_remote_image(&src, result);
         }
+        BackendEvent::LogoLoaded { domain, result } => {
+            state.receive_logo_image(&domain, result);
+        }
+        BackendEvent::LogoSyncFinished(summary) => {
+            state.logo_scan_busy = false;
+            let plural = if summary.total == 1 {
+                "domain"
+            } else {
+                "domains"
+            };
+            let failed = if summary.failed == 0 {
+                String::new()
+            } else {
+                format!(", {} failed", summary.failed)
+            };
+            push_backend_toast(
+                state,
+                ToastKind::Success,
+                format!(
+                    "Logos scanned: {} company {}, {} found, {} not in the library{}.",
+                    summary.total, plural, summary.found, summary.missing, failed
+                ),
+            );
+        }
         BackendEvent::AiSortStatusUpdated(status) => {
             state.ai_sort = status;
         }
@@ -868,6 +892,7 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
         ProfileOrigin::ExplicitPath => "Explicit encrypted profile".into(),
     };
     state.last_sync = snapshot.last_sync;
+    state.request_logo_images();
 }
 
 fn push_backend_toast(state: &mut AppState, kind: ToastKind, message: String) {

@@ -119,6 +119,11 @@ still require current test receipts before being claimed for a change:
   only lowest-relevance automated mail in explicitly enabled non-Primary
   categories, protects pinned/important/security/ruled/correspondent mail,
   and changes only reversible local handled state.
+- Sender logos are implemented in Rust. Avatars use cached company logos only
+  outside privacy mode and fall back to deterministic initials. Lookup uses
+  theSVG registry host/registrable-domain/name matching with a bounded local
+  cache and a favicon fallback for display; Settings → Sender logos scans up
+  to 300 cached sender domains with duplicate-scan protection.
 - Notification preferences are implemented in Rust. In-app new-mail notices
   and action confirmations can be disabled independently; notice position and
   duration are configurable, errors remain until dismissed, zero-duration
@@ -154,6 +159,10 @@ still require current test receipts before being claimed for a change:
 The Rust shell deliberately surfaces some incomplete integrations instead of
 pretending parity:
 
+- BIMI DNS logo lookup is not implemented yet, so sender-published BIMI
+  marks do not participate between the theSVG registry and favicon fallback.
+  Individual logo loading also lacks the original short-lived negative-cache
+  semantics beyond the current session.
 - Custom notification audio files and in-app sound playback are not
   implemented in the native shell. The original Custom audio choice is
   disabled; System default and Off are implemented. Desktop notification clicks

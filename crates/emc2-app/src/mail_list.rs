@@ -7,8 +7,8 @@ use emc2_core::{
     reply_preview,
 };
 use rune::{
-    Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, TextStyle, Tx, col, el, hairline, icon,
-    rich, row, text,
+    Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, SurfaceFit, TextStyle, Tx, col, el,
+    hairline, icon, rich, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 
@@ -1792,19 +1792,34 @@ fn sender_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail, size: f32) ->
         .unwrap_or('•')
         .to_uppercase()
         .to_string();
+    let logo = (!state.privacy_mode)
+        .then(|| emc2_mail::logo_domain_for_address(&mail.address))
+        .flatten()
+        .and_then(|domain| state.logo_image(&domain));
+    let content = if let Some(logo) = logo {
+        el().pixels_fit(logo.pixels(), SurfaceFit::Fit)
+            .w_full()
+            .h_full()
+            .padding(3.0)
+            .a11y_hidden()
+    } else {
+        text(initial)
+            .font(TextStyle::new(size * 0.48, 650.0))
+            .color(ink)
+            .a11y_hidden()
+    };
     let mut avatar = el()
         .key(format!("mail-avatar-{}", mail.id))
         .size(size, size)
         .radius(size * 0.34)
-        .fill(fill)
+        .fill(if logo.is_some() {
+            Color::p3(0.93, 0.93, 0.93)
+        } else {
+            fill
+        })
         .center()
         .label(format!("Avatar for {sender}"))
-        .child(
-            text(initial)
-                .font(TextStyle::new(size * 0.48, 650.0))
-                .color(ink)
-                .a11y_hidden(),
-        );
+        .child(content);
     if mail.unread {
         avatar = avatar.child(
             el().size(10.0, 10.0)

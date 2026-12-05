@@ -245,6 +245,11 @@ pub enum BackendEvent {
         error: Option<String>,
     },
     NewMailArrived(Vec<Mail>),
+    LogoLoaded {
+        domain: String,
+        result: Result<Arc<[u8]>, String>,
+    },
+    LogoSyncFinished(emc2_mail::LogoSummary),
     DraftSaveFinished {
         client_draft_id: String,
         result: Result<Draft, String>,
@@ -763,6 +768,7 @@ impl BackendBridge {
         let worker_store = Arc::clone(&store);
         let snapshots = Arc::new(Mutex::new(None));
         let worker_snapshots = Arc::clone(&snapshots);
+        let worker_profile_dir = profile_dir.clone();
         thread::Builder::new()
             .name("emc2-backend".into())
             .spawn(move || {
@@ -789,6 +795,8 @@ impl BackendBridge {
                         snapshots: worker_snapshots,
                         mcp: None,
                         remote_image_permits: Arc::new(Semaphore::new(6)),
+                        profile_dir: worker_profile_dir,
+                        logo_scan_active: Arc::new(AtomicBool::new(false)),
                         gmail_oauth,
                         gmail_oauth_flow: None,
                         legacy_draft_aliases: BTreeMap::new(),
@@ -1448,6 +1456,8 @@ struct BackendWorker {
     snapshots: Arc<Mutex<Option<StateSnapshot>>>,
     mcp: Option<emc2_mail::McpServerHandle>,
     remote_image_permits: Arc<Semaphore>,
+    profile_dir: PathBuf,
+    logo_scan_active: Arc<AtomicBool>,
     gmail_oauth: Arc<dyn GmailOAuthConnector>,
     gmail_oauth_flow: Option<GmailOAuthFlow>,
     legacy_draft_aliases: BTreeMap<(String, String), String>,
@@ -1681,6 +1691,14 @@ impl BackendWorker {
                 self.load_embedded_image(mail_id, attachment_id, key);
                 return;
             }
+            BackendCommand::LoadLogo { domain } => {
+                self.load_logo(domain);
+                return;
+            }
+            BackendCommand::SyncLogos => {
+                self.sync_logos();
+                return;
+            }
         };
         if let Err(error) = result {
             self.sink.error(error);
@@ -1861,6 +1879,53 @@ impl BackendWorker {
         })();
         self.sink
             .emit(BackendEvent::RemoteImageLoaded { src: key, result });
+    }
+
+    fn load_logo(&self, domain: String) {
+        if emc2_mail::logo_domain_for_address(&domain).as_deref() != Some(domain.as_str()) {
+            self.sink.emit(BackendEvent::LogoLoaded {
+                domain,
+                result: Err("This sender domain cannot have a company logo.".into()),
+            });
+            return;
+        }
+        let sink = self.sink.clone();
+        let permits = self.remote_image_permits.clone();
+        let profile_dir = self.profile_dir.clone();
+        tokio::spawn(async move {
+            let result = match permits.acquire_owned().await {
+                Ok(_permit) => match emc2_mail::resolve_logo(&profile_dir, &domain).await {
+                    (emc2_mail::LogoStatus::Found, Some(image)) => {
+                        Ok(Arc::<[u8]>::from(image.bytes))
+                    }
+                    (emc2_mail::LogoStatus::Missing, _) => {
+                        Err("No company logo is available.".into())
+                    }
+                    _ => Err("Company logo could not be loaded.".into()),
+                },
+                Err(_) => Err("Company logo loader stopped.".into()),
+            };
+            sink.emit(BackendEvent::LogoLoaded { domain, result });
+        });
+    }
+
+    fn sync_logos(&self) {
+        let domains = self.store.list_mails().map_or_else(
+            |_| Vec::new(),
+            |mails| mails.into_iter().map(|mail| mail.address).collect(),
+        );
+        let sink = self.sink.clone();
+        let profile_dir = self.profile_dir.clone();
+        if self.logo_scan_active.swap(true, Ordering::SeqCst) {
+            sink.notice(ToastKind::Warning, "A logo scan is already running.");
+            return;
+        }
+        let active = self.logo_scan_active.clone();
+        tokio::spawn(async move {
+            let summary = emc2_mail::sync_logos(&profile_dir, &domains).await;
+            active.store(false, Ordering::SeqCst);
+            sink.emit(BackendEvent::LogoSyncFinished(summary));
+        });
     }
 
     fn canonical_draft_id(&self, account_id: &str, id: &str) -> String {
@@ -3491,7 +3556,9 @@ mod tests {
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
                 | BackendEvent::UpdateCheckFinished(_)
-                | BackendEvent::NewMailArrived(_) => {}
+                | BackendEvent::NewMailArrived(_)
+                | BackendEvent::LogoLoaded { .. }
+                | BackendEvent::LogoSyncFinished(_) => {}
             }
         }
         assert!(saw_connect);
@@ -3615,7 +3682,9 @@ mod tests {
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
                 | BackendEvent::UpdateCheckFinished(_)
-                | BackendEvent::NewMailArrived(_) => {}
+                | BackendEvent::NewMailArrived(_)
+                | BackendEvent::LogoLoaded { .. }
+                | BackendEvent::LogoSyncFinished(_) => {}
             }
         }
 
@@ -3875,7 +3944,9 @@ mod tests {
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
                 | BackendEvent::UpdateCheckFinished(_)
-                | BackendEvent::NewMailArrived(_) => {}
+                | BackendEvent::NewMailArrived(_)
+                | BackendEvent::LogoLoaded { .. }
+                | BackendEvent::LogoSyncFinished(_) => {}
             }
         }
 
@@ -3947,7 +4018,9 @@ mod tests {
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
                 | BackendEvent::UpdateCheckFinished(_)
-                | BackendEvent::NewMailArrived(_) => {}
+                | BackendEvent::NewMailArrived(_)
+                | BackendEvent::LogoLoaded { .. }
+                | BackendEvent::LogoSyncFinished(_) => {}
             }
         }
 
@@ -4194,7 +4267,9 @@ mod tests {
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
                 | BackendEvent::UpdateCheckFinished(_)
-                | BackendEvent::NewMailArrived(_) => {}
+                | BackendEvent::NewMailArrived(_)
+                | BackendEvent::LogoLoaded { .. }
+                | BackendEvent::LogoSyncFinished(_) => {}
             }
         }
 
