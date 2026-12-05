@@ -739,7 +739,9 @@ mod tests {
         for key in [
             "settings-appearance",
             "appearance-mode",
-            "appearance-preset",
+            "theme-choices",
+            "theme-choice-0",
+            "theme-choice-3",
             "accent-swatch-Energy",
             "accent-swatch-Blue",
             "accent-swatch-Graphite",

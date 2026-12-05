@@ -1,4 +1,4 @@
-use rune::{El, col, el, row};
+use rune::{Color, El, Key, TextStyle, col, el, row, text};
 use rune_kit::{Kit, Slider};
 
 use super::theme_editor::custom_theme_card;
@@ -8,6 +8,213 @@ use crate::theme::{
     AccentChoice, AppearanceMode, BackdropMode, Density, Emc2Theme, TEXT_SCALE_MAX, TEXT_SCALE_MIN,
     TEXT_SCALE_STEP, ThemePreset,
 };
+
+fn preview_color(value: &str) -> Color {
+    rune::color::hex(value).unwrap_or(Color::TRANSPARENT)
+}
+
+fn select_theme_choice(state: &mut AppState, index: usize) {
+    if let Some(preset) = ThemePreset::ALL.get(index).copied() {
+        state.theme.preset = preset;
+        state.theme.selected_custom_theme = None;
+        state.theme.preview_palette = None;
+    } else if let Some(custom) = state
+        .theme
+        .custom_themes
+        .get(index.saturating_sub(ThemePreset::ALL.len()))
+    {
+        state.theme.selected_custom_theme = Some(custom.id.clone());
+        state.theme.preview_palette = None;
+    }
+}
+
+fn theme_choice_key(index: usize) -> String {
+    format!("theme-choice-{index}")
+}
+
+fn theme_choice_count(state: &AppState) -> usize {
+    ThemePreset::ALL.len() + state.theme.custom_themes.len()
+}
+
+fn theme_choice_key_handler(
+    index: usize,
+) -> impl Fn(&mut AppState, &rune::KeyEvent, &mut rune::Tx) -> bool {
+    move |state, event, tx| {
+        if event.mods.ctrl || event.mods.logo || event.mods.alt {
+            return false;
+        }
+        let count = theme_choice_count(state);
+        if count == 0 {
+            return false;
+        }
+        let next = match event.key {
+            Key::Home => Some(0),
+            Key::End => Some(count - 1),
+            Key::Left | Key::Up => Some((index + count - 1) % count),
+            Key::Right | Key::Down => Some((index + 1) % count),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        tx.focus(theme_choice_key(next), false);
+        select_theme_choice(state, next);
+        true
+    }
+}
+
+fn theme_preview(
+    canvas: Color,
+    raised: Color,
+    surface: Color,
+    accent: Option<Color>,
+    theme: &Emc2Theme,
+    selected: bool,
+) -> El {
+    el().key("theme-preview")
+        .w_full()
+        .h(56.0)
+        .radius(10.0)
+        .fill(canvas)
+        .border(
+            1.0,
+            if selected {
+                Color::TRANSPARENT
+            } else {
+                theme.line_2
+            },
+        )
+        .child(
+            el().key("theme-preview-sidebar")
+                .absolute(8.0, 8.0)
+                .size(24.0, 40.0)
+                .radius(5.0)
+                .fill(raised)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("theme-preview-content")
+                .absolute(38.0, 8.0)
+                .size(66.0, 40.0)
+                .radius(5.0)
+                .fill(surface)
+                .a11y_hidden(),
+        )
+        .child(if let Some(accent) = accent {
+            el().key("theme-preview-accent")
+                .absolute(38.0, 8.0)
+                .size(2.0, 40.0)
+                .fill(accent)
+                .a11y_hidden()
+        } else {
+            el().key("theme-preview-accent-absent").a11y_hidden()
+        })
+}
+
+struct ThemePreviewColors {
+    canvas: Color,
+    raised: Color,
+    surface: Color,
+    accent: Option<Color>,
+}
+
+fn theme_choice(
+    theme: &Emc2Theme,
+    index: usize,
+    label: &str,
+    preview: ThemePreviewColors,
+    selected: bool,
+) -> El {
+    col()
+        .key(theme_choice_key(index))
+        .w(112.0)
+        .items_center()
+        .gap(8.0)
+        .padding(2.0)
+        .radius(10.0)
+        .focusable(true)
+        .focus_selected(selected)
+        .role("radio")
+        .checked(selected)
+        .label(format!("Use {label} theme"))
+        .on_key(theme_choice_key_handler(index))
+        .on_press(move |s: &mut AppState| select_theme_choice(s, index))
+        .child(theme_preview(
+            preview.canvas,
+            preview.raised,
+            preview.surface,
+            preview.accent,
+            theme,
+            selected,
+        ))
+        .child(
+            text(label.to_string())
+                .key("theme-choice-name")
+                .font(TextStyle::new(12.0, 400.0).lh(15.0))
+                .align(rune::Align::Center)
+                .color(if selected {
+                    theme.text
+                } else {
+                    theme.text_secondary
+                })
+                .wrap(),
+        )
+}
+
+fn theme_chooser(state: &AppState, theme: &Emc2Theme) -> El {
+    let dark = theme.is_dark;
+    let mixed_raised = theme.text.alpha(0.09);
+    let mixed_surface = theme.text.alpha(0.05);
+    let mut choices = row()
+        .key("theme-choices")
+        .w_full()
+        .flex_wrap()
+        .gap(12.0)
+        .role("radiogroup")
+        .label("Theme")
+        .focus_group();
+    for (index, preset) in ThemePreset::ALL.into_iter().enumerate() {
+        let selected = state.theme.selected_custom_theme.is_none() && state.theme.preset == preset;
+        choices = choices.child(theme_choice(
+            theme,
+            index,
+            preset.label(dark),
+            ThemePreviewColors {
+                canvas: preview_color(preset.seed_color(dark)),
+                raised: mixed_raised,
+                surface: mixed_surface,
+                accent: None,
+            },
+            selected,
+        ));
+    }
+    for (custom_index, custom) in state.theme.custom_themes.iter().enumerate() {
+        let index = ThemePreset::ALL.len() + custom_index;
+        let palette = if dark {
+            &custom.palettes.dark
+        } else {
+            &custom.palettes.light
+        };
+        choices = choices.child(theme_choice(
+            theme,
+            index,
+            &custom.name,
+            ThemePreviewColors {
+                canvas: preview_color(&palette.canvas),
+                raised: preview_color(&palette.raised),
+                surface: preview_color(&palette.surface),
+                accent: Some(preview_color(&palette.accent)),
+            },
+            state.theme.selected_custom_theme.as_ref() == Some(&custom.id),
+        ));
+    }
+    col()
+        .key("appearance-theme-row")
+        .w_full()
+        .gap(8.0)
+        .child(super::label_text("Theme", theme))
+        .child(choices)
+}
 
 const ACCENT_ORDER: [AccentChoice; 6] = [
     AccentChoice::Blue,
@@ -23,12 +230,6 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         AppearanceMode::System => 0,
         AppearanceMode::Light => 1,
         AppearanceMode::Dark => 2,
-    };
-    let preset_index = match state.theme.preset {
-        ThemePreset::Mass => 0,
-        ThemePreset::Graphite => 1,
-        ThemePreset::Midnight => 2,
-        ThemePreset::Forest => 3,
     };
     let density_index = match state.theme.density {
         Density::Comfortable => 0,
@@ -96,30 +297,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                 },
             ),
         ),
-        setting_row(
-            "appearance-preset-row",
-            theme,
-            "Theme preset",
-            "Neutral color families tuned for mail reading.",
-            segmented(
-                kit,
-                "appearance-preset",
-                "Theme preset",
-                &["Mass / Lumen", "Graphite", "Midnight", "Forest"],
-                preset_index,
-                |s, index| {
-                    s.theme.preset = match index {
-                        1 => ThemePreset::Graphite,
-                        2 => ThemePreset::Midnight,
-                        3 => ThemePreset::Forest,
-                        _ => ThemePreset::Mass,
-                    };
-                    s.theme.selected_custom_theme = None;
-                    s.theme.preview_palette = None;
-                },
-            ),
-        )
-        .gap(28.0),
+        theme_chooser(state, theme),
     ];
     if state.theme.selected_custom_theme.is_none() {
         theme_rows.push(setting_row(
@@ -344,7 +522,7 @@ mod tests {
         AppState, CustomThemeEditorState, CustomThemeImportState, ShellPreferenceStore,
     };
     use crate::theme::Emc2Theme;
-    use rune::{Cx, El};
+    use rune::{Cx, El, Key, KeyEvent};
 
     fn appearance_test_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         let theme = Emc2Theme::resolve(&state.theme, true);
@@ -397,7 +575,11 @@ mod tests {
             "settings-appearance",
             "appearance-theme-card",
             "appearance-mode",
-            "appearance-preset",
+            "theme-choices",
+            "theme-choice-0",
+            "theme-choice-1",
+            "theme-choice-2",
+            "theme-choice-3",
             "accent-swatch-Blue",
             "accent-swatch-Purple",
             "accent-swatch-Orange",
@@ -447,6 +629,53 @@ mod tests {
         assert!(texts.iter().any(|text| {
             text.contains("hides Emc² in the system tray when the OS tray host supports it")
         }));
+    }
+
+    #[test]
+    fn theme_choice_grid_selects_presets_and_custom_themes_with_keyboard_wrapping() {
+        let mut state = AppState::demo();
+        let custom = emc2_core::CustomTheme {
+            id: format!("custom:{}", uuid::Uuid::new_v4()),
+            name: "Keyboard theme".into(),
+            palettes: emc2_core::ThemePalettes {
+                dark: emc2_core::generate_palette(
+                    "#101014",
+                    "#286cf2",
+                    emc2_core::ThemeScheme::Dark,
+                ),
+                light: emc2_core::generate_palette(
+                    "#ffffff",
+                    "#286cf2",
+                    emc2_core::ThemeScheme::Light,
+                ),
+            },
+        };
+        let custom_id = custom.id.clone();
+        state.theme.custom_themes = vec![custom];
+        let mut rt = runtime_with_state_height(state, 2400.0);
+        rt.frame(0.0);
+        click_key(&mut rt, "theme-choice-1");
+        assert_eq!(rt.state.theme.preset, crate::theme::ThemePreset::Graphite);
+        assert!(rt.state.theme.selected_custom_theme.is_none());
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.theme.preset, crate::theme::ThemePreset::Midnight);
+        rt.key(KeyEvent::from(Key::End));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.theme.selected_custom_theme.as_deref(),
+            Some(custom_id.as_str())
+        );
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        assert!(rt.state.theme.selected_custom_theme.is_none());
+        assert_eq!(rt.state.theme.preset, crate::theme::ThemePreset::Mass);
+        rt.key(KeyEvent::from(Key::Left));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.theme.selected_custom_theme.as_deref(),
+            Some(custom_id.as_str())
+        );
     }
 
     #[test]

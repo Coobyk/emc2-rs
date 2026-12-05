@@ -117,6 +117,8 @@ still require current test receipts before being claimed for a change:
   a review editor; deleting the active theme restores the Graphite fallback.
   Appearance control ordering and labels mirror the Electron Mode, Transparency,
   Viewport edges, Reading pane and Reader toolbar choices.
+  Built-in and custom themes are presented in a preview radio grid with wrapping
+  arrow/Home/End keyboard selection.
 - Inbox autopilot is implemented in Rust. It is off by default, runs only
   after classification for mail first seen after the initial import, handles
   only lowest-relevance automated mail in explicitly enabled non-Primary
