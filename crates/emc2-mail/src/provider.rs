@@ -596,6 +596,17 @@ pub trait MailTransport: Send + Sync {
         mail: &'a Mail,
         unread: bool,
     ) -> BoxFuture<'a, MailResult<()>>;
+    fn restore_remote<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _mail: &'a Mail,
+    ) -> BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            Err(MailError::Unavailable(
+                "This provider cannot restore mail to the inbox.".into(),
+            ))
+        })
+    }
     fn trash_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1318,6 +1329,30 @@ impl MailTransport for ImapSmtpTransport {
             .map_err(|_| MailError::Join)?
         })
     }
+    fn restore_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+    ) -> BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            let (account, mail) = (account.clone(), mail.clone());
+            tokio::task::spawn_blocking(move || {
+                let Some(binding) = mail.mailbox.as_ref() else {
+                    return Err(MailError::Conflict(
+                        "archive mailbox identity unavailable; sync before restoring".into(),
+                    ));
+                };
+                let mut session = imap_session(&account)?;
+                let selected = select_mailbox(&mut session, &binding.path)?;
+                let uid = validate_uid(&selected, &mail)?;
+                imap_move(&mut session, uid, "INBOX")?;
+                let _ = session.logout();
+                Ok(())
+            })
+            .await
+            .map_err(|_| MailError::Join)?
+        })
+    }
     fn trash_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1640,6 +1675,13 @@ impl MailTransport for GmailTransport {
             }
         })
     }
+    fn restore_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+    ) -> BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move { self.modify(account, mail, &["INBOX"], &[]).await })
+    }
     fn trash_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1815,6 +1857,19 @@ impl MailTransport for LiveTransport {
             }
         })
     }
+    fn restore_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+    ) -> BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => inner.restore_remote(account, mail).await,
+                Self::Imap(inner) => inner.restore_remote(account, mail).await,
+            }
+        })
+    }
+
     fn trash_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1987,6 +2042,13 @@ impl MailTransport for MockTransport {
             });
             Ok(())
         })
+    }
+    fn restore_remote<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _mail: &'a Mail,
+    ) -> BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move { Ok(()) })
     }
     fn trash_remote<'a>(
         &'a self,

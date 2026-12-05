@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Archived Gmail and IMAP mail can now be restored to the inbox through provider-backed moves/label restoration instead of refusing the action; local restoration is committed only after the provider succeeds and cached mailbox identity is cleared like Electron.
 - Gmail custom labels now synchronize into encrypted local state, use their account-specific display names in the reader, and can be edited from a Gmail-label dialog. Label writes validate Gmail account ownership and cached custom-label membership, remove stale custom labels through the provider with the original 100-removal bound, and locally apply only the provider-confirmed label set. The mail-list Gmail label filter dropdown is still unavailable.
 - Local calendar events can now be created on Google with attendee notification and Meet conference creation. The port persists a deterministic operation before the external insert, blocks changed or repeated inputs, requires explicit reconciliation after uncertain outcomes, validates Google’s returned event, and updates only cached encrypted calendar windows.
 - Cached Google events now expose direct Accept/Maybe/Decline actions whenever calendar access is connected. These writes use caller-generated request identities, reject repeated identities with different details, persist uncertain outcomes before external submission, require explicit reconciliation, and update cached Google events only after validated responses. Google meeting creation remains unavailable.

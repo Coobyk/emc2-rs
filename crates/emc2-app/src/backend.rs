@@ -612,6 +612,17 @@ impl MailTransport for SerializingTransport {
         })
     }
 
+    fn restore_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<()>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.restore_remote(account, mail).await
+        })
+    }
+
     fn trash_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1985,11 +1996,6 @@ impl BackendWorker {
         let unread_changed = before.unread != requested.unread;
         let archive_changed = before.archived != requested.archived;
         let restore_inbox = before.archived && !requested.archived;
-        if restore_inbox {
-            return Err(BackendError(
-                "Inbox restoration requires a provider restore-inbox transport adapter; no local state was changed.".into(),
-            ));
-        }
         let labels_changed = before.label_ids != requested.label_ids;
         if labels_changed && (unread_changed || archive_changed) {
             return Err(BackendError(
@@ -2067,10 +2073,17 @@ impl BackendWorker {
                 .await?;
         }
         if archive_changed {
-            self.service
-                .transport()
-                .archive_remote(&account, &before)
-                .await?;
+            if restore_inbox {
+                self.service
+                    .transport()
+                    .restore_remote(&account, &before)
+                    .await?;
+            } else {
+                self.service
+                    .transport()
+                    .archive_remote(&account, &before)
+                    .await?;
+            }
         }
 
         // Provider work is complete. Re-read before writing so a concurrent
@@ -2091,9 +2104,17 @@ impl BackendWorker {
             updated.label_ids = Some(labels);
         }
         if archive_changed {
-            updated.archived = true;
+            updated.archived = !restore_inbox;
             updated.snoozed_until = None;
-            if let Some(labels) = updated.label_ids.as_mut() {
+            if restore_inbox {
+                updated.mailbox = None;
+                let mut labels = updated.label_ids.unwrap_or_default();
+                if !labels.iter().any(|label| label == "INBOX") {
+                    labels.push("INBOX".into());
+                    labels.sort();
+                }
+                updated.label_ids = Some(labels);
+            } else if let Some(labels) = updated.label_ids.as_mut() {
                 labels.retain(|label| label != "INBOX");
             }
         }
@@ -7006,6 +7027,44 @@ mod tests {
                     })
             },
             "label update did not commit",
+        );
+    }
+
+    #[test]
+    fn provider_restore_inbox_commits_local_state() {
+        let (store, dir) = synthetic_store("restore-inbox");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| mail.archived)
+            .expect("archived mail");
+        mail.archived = false;
+        bridge
+            .send(BackendCommand::SaveMail(mail.clone()))
+            .expect("save command accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mail.id)
+                    .expect("read mail")
+                    .expect("mail exists")
+                    .archived
+            },
+            "inbox restoration did not commit",
+        );
+        let current = store.get_mail(&mail.id).unwrap().unwrap();
+        assert!(current.mailbox.is_none());
+        assert!(
+            current
+                .label_ids
+                .as_deref()
+                .is_none_or(|labels| labels.contains(&"INBOX".to_string()))
         );
     }
 
