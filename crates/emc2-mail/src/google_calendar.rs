@@ -2,8 +2,8 @@
 
 use chrono::DateTime;
 use emc2_core::{
-    CalendarEvent, CalendarEventSource, CalendarPerson, CalendarResponse, GoogleCalendarConnection,
-    GoogleCalendarError, GoogleCalendarInfo, sha256_hex,
+    BusyPeriod, CalendarEvent, CalendarEventSource, CalendarPerson, CalendarResponse,
+    GoogleCalendarConnection, GoogleCalendarError, GoogleCalendarInfo, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +96,157 @@ impl GoogleCalendarClient {
             return Err(calendar_error(status, "calendar read", &body));
         }
         response.json().await.map_err(MailError::transport)
+    }
+
+    pub async fn free_busy(
+        &self,
+        account: &StoredAccount,
+        connection: &GoogleCalendarConnection,
+        calendar_ids: &[String],
+        from: &str,
+        to: &str,
+        buffer_minutes: u32,
+    ) -> MailResult<Vec<BusyPeriod>> {
+        if calendar_ids.is_empty() || calendar_ids.len() > SELECTED_MAX {
+            return Err(MailError::rejected(
+                "An included Google busy read failed. No free times were confirmed.",
+            ));
+        }
+        if !connection.free_busy_access
+            || calendar_ids.iter().any(|id| {
+                !connection
+                    .calendars
+                    .iter()
+                    .any(|calendar| &calendar.id == id)
+            })
+        {
+            return Err(MailError::rejected(
+                "An included Google calendar needs consent or is unavailable. No free times were confirmed. Reconnect explicitly in Calendar, or choose local-only mode.",
+            ));
+        }
+        let token = self.access_token(account).await?;
+        #[derive(Deserialize)]
+        struct Profile {
+            #[serde(rename = "emailAddress")]
+            email_address: Option<String>,
+        }
+        let profile: Profile = self
+            .get_json(
+                &token,
+                "https://gmail.googleapis.com/gmail/v1/users/me/profile?fields=emailAddress",
+            )
+            .await?;
+        if !profile
+            .email_address
+            .is_some_and(|email| email.eq_ignore_ascii_case(&account.account.email))
+        {
+            return Err(MailError::rejected(
+                "Google account identity changed. No free times were confirmed.",
+            ));
+        }
+        let from_ms = DateTime::parse_from_rfc3339(from)
+            .map_err(|_| MailError::rejected("Google busy data did not confirm the requested window. No free times were confirmed."))?
+            .timestamp_millis();
+        let to_ms = DateTime::parse_from_rfc3339(to)
+            .map_err(|_| MailError::rejected("Google busy data did not confirm the requested window. No free times were confirmed."))?
+            .timestamp_millis();
+        let buffer_ms = i64::from(buffer_minutes) * 60_000;
+        let time_min = DateTime::from_timestamp_millis(from_ms - buffer_ms)
+            .ok_or_else(|| MailError::rejected("Google busy data did not confirm the requested window. No free times were confirmed."))?
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let time_max = DateTime::from_timestamp_millis(to_ms + buffer_ms)
+            .ok_or_else(|| MailError::rejected("Google busy data did not confirm the requested window. No free times were confirmed."))?
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let body = serde_json::json!({
+            "timeMin": time_min,
+            "timeMax": time_max,
+            "calendarExpansionMax": 50,
+            "groupExpansionMax": 1,
+            "items": calendar_ids.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+        });
+        let response = self
+            .client
+            .post("https://www.googleapis.com/calendar/v3/freeBusy")
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(calendar_error(status, "free/busy read", &body));
+        }
+        let value: serde_json::Value = response.json().await.map_err(MailError::transport)?;
+        let response_min = value.get("timeMin").and_then(serde_json::Value::as_str);
+        let response_max = value.get("timeMax").and_then(serde_json::Value::as_str);
+        let same_window = response_min
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .is_some_and(|value| value.timestamp_millis() == from_ms - buffer_ms)
+            && response_max
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .is_some_and(|value| value.timestamp_millis() == to_ms + buffer_ms);
+        if !same_window
+            || value
+                .get("groups")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|groups| !groups.is_empty())
+        {
+            return Err(MailError::rejected(
+                "Google busy data did not confirm the requested window. No free times were confirmed.",
+            ));
+        }
+        let calendars = value
+            .get("calendars")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                MailError::rejected(
+                    "An included Google busy read failed. No free times were confirmed.",
+                )
+            })?;
+        let mut periods = Vec::new();
+        for id in calendar_ids {
+            let calendar = calendars.get(id).ok_or_else(|| {
+                MailError::rejected(
+                    "An included Google busy read failed. No free times were confirmed.",
+                )
+            })?;
+            if calendar
+                .get("errors")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|errors| !errors.is_empty())
+            {
+                return Err(MailError::rejected(
+                    "An included Google busy read failed. No free times were confirmed.",
+                ));
+            }
+            let busy = calendar
+                .get("busy")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    MailError::rejected(
+                        "An included Google busy read failed. No free times were confirmed.",
+                    )
+                })?;
+            for period in busy {
+                let start = period.get("start").and_then(serde_json::Value::as_str);
+                let end = period.get("end").and_then(serde_json::Value::as_str);
+                let valid = start
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .zip(end.and_then(|value| DateTime::parse_from_rfc3339(value).ok()))
+                    .is_some_and(|(start, end)| end.timestamp_millis() > start.timestamp_millis());
+                if !valid || periods.len() >= 10_000 {
+                    return Err(MailError::rejected(
+                        "Google busy data is incomplete or exceeds the safe limit. No free times were confirmed.",
+                    ));
+                }
+                periods.push(BusyPeriod {
+                    start: start.expect("validated start").into(),
+                    end: end.expect("validated end").into(),
+                });
+            }
+        }
+        Ok(periods)
     }
 
     pub async fn writer(&self, account: &StoredAccount) -> MailResult<GoogleCalendarWriter> {

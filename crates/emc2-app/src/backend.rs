@@ -1980,11 +1980,34 @@ impl BackendWorker {
                 Ok(())
             }
             BackendCommand::CheckOfferTimes(input) => {
-                let result = self
+                let existing = self
                     .store
-                    .check_calendar_offer(&input)
-                    .map(OfferTimesOutcome::Check)
-                    .map_err(|error| error.to_string());
+                    .list_calendar_offers()
+                    .ok()
+                    .is_some_and(|offers| offers.iter().any(|offer| offer.id == input.id));
+                let result = if existing {
+                    self.store
+                        .check_calendar_offer_with_google_busy(&input, &[])
+                        .map(OfferTimesOutcome::Check)
+                        .map_err(|error| error.to_string())
+                } else {
+                    match self.offer_check_window(&input) {
+                        Ok((from, to, buffer)) => {
+                            match self
+                                .offer_google_busy(&input.google, &from, &to, buffer)
+                                .await
+                            {
+                                Ok(busy) => self
+                                    .store
+                                    .check_calendar_offer_with_google_busy(&input, &busy)
+                                    .map(OfferTimesOutcome::Check)
+                                    .map_err(|error| error.to_string()),
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
                 self.sink.emit(BackendEvent::OfferTimesFinished {
                     action: OfferTimesAction::Check,
                     result,
@@ -2014,11 +2037,36 @@ impl BackendWorker {
                 fingerprint,
                 slot,
             } => {
-                let result = self
+                let offer: Option<emc2_core::CalendarOffer> = self
                     .store
-                    .book_calendar_offer(&offer_id, &source_mail_id, &fingerprint, slot)
-                    .map(OfferTimesOutcome::Booking)
-                    .map_err(|error| error.to_string());
+                    .list_calendar_offers()
+                    .ok()
+                    .and_then(|offers| offers.into_iter().find(|offer| offer.id == offer_id));
+                let result = match offer {
+                    Some(offer) => match self
+                        .offer_google_busy(
+                            &offer.google,
+                            &offer.from,
+                            &offer.to,
+                            offer.settings.buffer_minutes,
+                        )
+                        .await
+                    {
+                        Ok(busy) => self
+                            .store
+                            .book_calendar_offer_with_google_busy(
+                                &offer_id,
+                                &source_mail_id,
+                                &fingerprint,
+                                slot,
+                                &busy,
+                            )
+                            .map(OfferTimesOutcome::Booking)
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error),
+                    },
+                    None => Err("Saved offer unavailable.".into()),
+                };
                 self.sink.emit(BackendEvent::OfferTimesFinished {
                     action: OfferTimesAction::Book,
                     result,
@@ -2316,6 +2364,158 @@ impl BackendWorker {
         // Canonical snapshots are the correction mechanism for optimistic UI
         // state, including after a provider action is refused or fails.
         self.publish_snapshot();
+    }
+
+    fn offer_check_window(
+        &self,
+        input: &emc2_core::OfferCheckInput,
+    ) -> Result<(String, String, u32), String> {
+        let settings = self
+            .store
+            .availability_settings()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Save your availability settings first.".to_string())?;
+        let first = chrono::NaiveDate::parse_from_str(&input.first_day, "%Y-%m-%d")
+            .map_err(|_| "Choose valid calendar dates.".to_string())?;
+        let last = chrono::NaiveDate::parse_from_str(&input.last_day, "%Y-%m-%d")
+            .map_err(|_| "Choose valid calendar dates.".to_string())?;
+        let end_day = last
+            .checked_add_signed(chrono::Duration::days(1))
+            .ok_or_else(|| "Choose valid calendar dates.".to_string())?
+            .format("%Y-%m-%d")
+            .to_string();
+        let format = |ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .ok_or_else(|| "Choose valid calendar dates.".to_string())
+                .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        };
+        let days = (last - first).num_days() + 1;
+        if !(1..=31).contains(&days) {
+            return Err("Choose at most 31 local dates.".into());
+        }
+        emc2_core::validate_availability_settings(&settings)?;
+        Ok((
+            format(emc2_core::zoned_day_start_ms(
+                &input.first_day,
+                &settings.time_zone,
+            )?)?,
+            format(emc2_core::zoned_day_start_ms(
+                &end_day,
+                &settings.time_zone,
+            )?)?,
+            settings.buffer_minutes,
+        ))
+    }
+
+    async fn offer_google_busy(
+        &self,
+        selections: &[emc2_core::BusySelection],
+        from: &str,
+        to: &str,
+        buffer_minutes: u32,
+    ) -> Result<Vec<emc2_core::BusyPeriod>, String> {
+        if selections.is_empty() {
+            return Ok(vec![]);
+        }
+        let total = selections
+            .iter()
+            .map(|item| item.calendar_ids.len())
+            .sum::<usize>();
+        if selections.len() > 10
+            || total > 50
+            || selections.iter().any(|item| {
+                item.calendar_ids.is_empty()
+                    || item.calendar_ids.len() > 20
+                    || item
+                        .calendar_ids
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        != item.calendar_ids.len()
+            })
+            || selections
+                .iter()
+                .map(|item| &item.account_id)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != selections.len()
+        {
+            return Err(
+                "Invalid availability request. Check settings, dates and busy-data limits.".into(),
+            );
+        }
+        let config = self.store.get_config().map_err(|error| error.to_string())?;
+        let oauth = GoogleOAuthConfig::from_config(&config)
+            .or_else(GoogleOAuthConfig::from_env)
+            .ok_or_else(|| "Google connection is not configured.".to_string())?;
+        let client = emc2_mail::google_calendar::GoogleCalendarClient::new(oauth);
+        let accounts = self
+            .store
+            .list_accounts()
+            .map_err(|error| error.to_string())?;
+        let connections: Vec<emc2_core::GoogleCalendarConnection> = self
+            .store
+            .list_records("googleCalendar")
+            .map_err(|error| error.to_string())?;
+        let mut periods = Vec::new();
+        for selection in selections {
+            let account = accounts
+                .iter()
+                .find(|account| account.account.id == selection.account_id)
+                .cloned()
+                .ok_or_else(|| {
+                    "An included Google calendar needs consent or is unavailable. No free times were confirmed. Reconnect explicitly in Calendar, or choose local-only mode.".to_string()
+                })?;
+            if account.account.provider != emc2_core::Provider::Gmail {
+                return Err("An included Google calendar needs consent or is unavailable. No free times were confirmed. Reconnect explicitly in Calendar, or choose local-only mode.".into());
+            }
+            let connection = connections
+                .iter()
+                .find(|connection| connection.account_id == selection.account_id)
+                .cloned()
+                .ok_or_else(|| {
+                    "An included Google calendar needs consent or is unavailable. No free times were confirmed. Reconnect explicitly in Calendar, or choose local-only mode.".to_string()
+                })?;
+            let before = (
+                account.credentials.refresh_token.clone(),
+                connection.generation.clone(),
+            );
+            let mut values = client
+                .free_busy(
+                    &account,
+                    &connection,
+                    &selection.calendar_ids,
+                    from,
+                    to,
+                    buffer_minutes,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            let after_account = self
+                .store
+                .get_account(&selection.account_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    "Google account identity changed. No free times were confirmed.".to_string()
+                })?;
+            let after_connections: Vec<emc2_core::GoogleCalendarConnection> = self
+                .store
+                .list_records("googleCalendar")
+                .map_err(|error| error.to_string())?;
+            let unchanged = after_account.account.email == account.account.email
+                && after_account.credentials.refresh_token == before.0
+                && after_connections
+                    .iter()
+                    .find(|item| item.account_id == selection.account_id)
+                    .is_some_and(|item| item.generation == before.1);
+            if !unchanged {
+                return Err(
+                    "Google account identity changed. No free times were confirmed.".into(),
+                );
+            }
+            periods.append(&mut values);
+        }
+        Ok(periods)
     }
 
     fn start_provider_search(

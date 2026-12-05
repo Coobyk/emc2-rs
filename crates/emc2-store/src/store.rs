@@ -2132,6 +2132,19 @@ impl MailStore {
         &self,
         input: &OfferCheckInput,
     ) -> Result<CalendarOffer, StoreError> {
+        if !input.google.is_empty() {
+            return Err(StoreError::conflict(
+                "Google free/busy checks are not available in the native offer-times port yet. Use local-only mode.",
+            ));
+        }
+        self.check_calendar_offer_with_google_busy(input, &[])
+    }
+
+    pub fn check_calendar_offer_with_google_busy(
+        &self,
+        input: &OfferCheckInput,
+        google_busy: &[BusyPeriod],
+    ) -> Result<CalendarOffer, StoreError> {
         if input.id.trim().is_empty()
             || input.id.chars().count() > 100
             || input.source_mail_id.trim().is_empty()
@@ -2143,9 +2156,35 @@ impl MailStore {
                 "Invalid availability request. Check settings, dates and busy-data limits.",
             ));
         }
-        if !input.google.is_empty() {
-            return Err(StoreError::conflict(
-                "Google free/busy checks are not available in the native offer-times port yet. Use local-only mode.",
+        let total = input
+            .google
+            .iter()
+            .map(|item| item.calendar_ids.len())
+            .sum::<usize>();
+        if input.google.len() > 10
+            || total > 50
+            || input.google.iter().any(|item| {
+                item.account_id.trim().is_empty()
+                    || item.account_id.chars().count() > 200
+                    || item.calendar_ids.is_empty()
+                    || item.calendar_ids.len() > 20
+                    || item
+                        .calendar_ids
+                        .iter()
+                        .any(|id| id.trim().is_empty() || id.chars().count() > 1024)
+                    || item.calendar_ids.iter().collect::<HashSet<_>>().len()
+                        != item.calendar_ids.len()
+            })
+            || input
+                .google
+                .iter()
+                .map(|item| &item.account_id)
+                .collect::<HashSet<_>>()
+                .len()
+                != input.google.len()
+        {
+            return Err(StoreError::invalid(
+                "Invalid availability request. Check settings, dates and busy-data limits.",
             ));
         }
         self.with_transaction(|session| {
@@ -2203,7 +2242,8 @@ impl MailStore {
             }
             let source = offer_source_tx(session, &input.source_mail_id, Some(&input.fingerprint))?;
             let events = list_records_tx::<CalendarEvent>(session.tx, session.key, KIND_CALENDAR_EVENT)?;
-            let busy = local_busy_periods(&events, &settings.time_zone)?;
+            let mut busy = local_busy_periods(&events, &settings.time_zone)?;
+            busy.extend(google_busy.iter().cloned());
             let slots = available_slots(&settings, from_ms, to_ms, &busy)
                 .map_err(StoreError::conflict)?
                 .into_iter()
@@ -2347,6 +2387,23 @@ impl MailStore {
         fingerprint: &str,
         slot_index: usize,
     ) -> Result<CalendarEvent, StoreError> {
+        self.book_calendar_offer_with_google_busy(
+            offer_id,
+            source_mail_id,
+            fingerprint,
+            slot_index,
+            &[],
+        )
+    }
+
+    pub fn book_calendar_offer_with_google_busy(
+        &self,
+        offer_id: &str,
+        source_mail_id: &str,
+        fingerprint: &str,
+        slot_index: usize,
+        google_busy: &[BusyPeriod],
+    ) -> Result<CalendarEvent, StoreError> {
         self.with_transaction(|session| {
             let (offer, original) = checked_offer_tx(
                 session,
@@ -2388,7 +2445,8 @@ impl MailStore {
                 StoreError::conflict("Choose a slot from the saved reviewed offer.")
             })?;
             let events = list_records_tx::<CalendarEvent>(session.tx, session.key, KIND_CALENDAR_EVENT)?;
-            let busy = local_busy_periods(&events, &offer.settings.time_zone)?;
+            let mut busy = local_busy_periods(&events, &offer.settings.time_zone)?;
+            busy.extend(google_busy.iter().cloned());
             let from_ms = chrono::DateTime::parse_from_rfc3339(&offer.from)
                 .map_err(|_| StoreError::conflict("Saved offer unavailable."))?
                 .timestamp_millis();

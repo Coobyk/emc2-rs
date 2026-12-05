@@ -1027,6 +1027,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                                 .time_zone
                                 .replace_text(offer.settings.time_zone.clone());
                             s.offer_times.local_only = offer.google.is_empty();
+                            s.offer_times.included = offer.google.clone();
                             let _ = fp;
                         }
                     },
@@ -1315,6 +1316,9 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                 .label("Local-only mode: Google calendars are not checked")
                 .on_toggle(|s: &mut AppState| {
                     s.offer_times.local_only = !s.offer_times.local_only;
+                    if s.offer_times.local_only {
+                        s.offer_times.included.clear();
+                    }
                     s.offer_times.preview_offer_id = None;
                     s.offer_times.selected.clear();
                 })
@@ -1332,6 +1336,58 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
             .color(theme.text_secondary)
             .wrap(),
         )
+        .child({
+            let mut catalogs = col().key("offer-google-catalogs").w_full().gap(6.0);
+            for account in state.accounts.iter().filter(|account| account.provider == Provider::Gmail) {
+                let connection = state
+                    .google_calendars
+                    .iter()
+                    .find(|connection| connection.account_id == account.id);
+                let mut account_block = col()
+                    .key(format!("offer-google-account-{}", account.id))
+                    .w_full()
+                    .gap(3.0)
+                    .child(text(state.display_text(&account.email, Some(mail))).font(TextStyle::new(12.0, 600.0)).color(theme.text));
+                if !connection.is_some_and(|connection| connection.free_busy_access) {
+                    account_block = account_block.child(text("Needs free/busy consent. Reconnect explicitly in Calendar.").font(TextStyle::new(11.5, 400.0)).color(theme.text_secondary));
+                } else if connection.is_some_and(|connection| connection.calendars.is_empty()) {
+                    account_block = account_block.child(text("No calendar catalog. Connect and Sync explicitly in Calendar first.").font(TextStyle::new(11.5, 400.0)).color(theme.text_secondary));
+                } else if let Some(connection) = connection {
+                    for calendar in &connection.calendars {
+                        let account_id = account.id.clone();
+                        let calendar_id = calendar.id.clone();
+                        let checked = state.offer_times.included.iter().any(|item| {
+                            item.account_id == account.id && item.calendar_ids.contains(&calendar.id)
+                        });
+                        account_block = account_block.child(
+                            Checkbox::new(checked)
+                                .label(state.display_text(&calendar.name, Some(mail)))
+                                .on_toggle(move |s: &mut AppState| {
+                                    s.offer_times.local_only = false;
+                                    s.offer_times.preview_offer_id = None;
+                                    s.offer_times.selected.clear();
+                                    let mut items = s.offer_times.included.clone();
+                                    let mut ids = items.iter().find(|item| item.account_id == account_id).map(|item| item.calendar_ids.clone()).unwrap_or_default();
+                                    if ids.contains(&calendar_id) {
+                                        ids.retain(|id| id != &calendar_id);
+                                    } else {
+                                        ids.push(calendar_id.clone());
+                                    }
+                                    items.retain(|item| item.account_id != account_id);
+                                    if !ids.is_empty() {
+                                        items.push(emc2_core::BusySelection { account_id: account_id.clone(), calendar_ids: ids });
+                                    }
+                                    s.offer_times.included = items;
+                                })
+                                .build(kit)
+                                .key(format!("offer-google-calendar-{}-{}", account.id, calendar.id)),
+                        );
+                    }
+                }
+                catalogs = catalogs.child(account_block);
+            }
+            catalogs
+        })
         .child(offer_input(
             &state.offer_times.recipient_zone,
             "Recipient IANA time zone (display only, optional)",
@@ -1369,9 +1425,9 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
             if s.offer_times.pending.is_some() {
                 return;
             }
-            if !s.offer_times.local_only {
+            if !s.offer_times.local_only && s.offer_times.included.is_empty() {
                 s.offer_times.error = Some(
-                    "Google free/busy checks are not available in the native offer-times port yet. Use local-only mode.".into(),
+                    "Choose local-only mode or select Google calendars before checking.".into(),
                 );
                 return;
             }
@@ -1380,19 +1436,22 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                 .as_ref()
                 .is_some_and(|saved| s.availability_from_offer_form().ok().as_ref() == Some(saved));
             if !ready {
-                s.offer_times.error = Some("Save unchanged availability settings before checking.".into());
+                s.offer_times.error =
+                    Some("Save unchanged availability settings before checking.".into());
                 return;
             }
             s.offer_times.pending = Some("check");
             s.offer_times.error = None;
-            s.pending_commands.push(BackendCommand::CheckOfferTimes(emc2_core::OfferCheckInput {
-                id: uuid::Uuid::new_v4().to_string(),
-                source_mail_id: source_id.clone(),
-                fingerprint: fp.clone(),
-                first_day: s.offer_times.first_day.text.trim().to_string(),
-                last_day: s.offer_times.last_day.text.trim().to_string(),
-                google: vec![],
-            }));
+            s.pending_commands.push(BackendCommand::CheckOfferTimes(
+                emc2_core::OfferCheckInput {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    source_mail_id: source_id.clone(),
+                    fingerprint: fp.clone(),
+                    first_day: s.offer_times.first_day.text.trim().to_string(),
+                    last_day: s.offer_times.last_day.text.trim().to_string(),
+                    google: s.offer_times.included.clone(),
+                },
+            ));
         },
     ));
 
