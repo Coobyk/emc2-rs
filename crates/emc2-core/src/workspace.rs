@@ -2603,9 +2603,10 @@ pub fn available_slots(
     busy: &[BusyPeriod],
 ) -> Result<Vec<BusyPeriod>, String> {
     validate_availability_settings(settings)?;
-    if settings.time_zone != "UTC" && settings.time_zone != "Etc/UTC" {
-        return Err("IANA time zone resolution is not available in the core crate yet.".into());
-    }
+    let zone: chrono_tz::Tz = settings
+        .time_zone
+        .parse()
+        .map_err(|_| "Enter a valid IANA time zone.".to_string())?;
     if to_ms <= from_ms || to_ms - from_ms > 32 * 86_400_000 {
         return Err("Choose a range of at most 31 local dates.".into());
     }
@@ -2617,56 +2618,92 @@ pub fn available_slots(
     for period in busy {
         let start = chrono::DateTime::parse_from_rfc3339(&period.start)
             .map_err(|_| "A busy period must use a valid instant.".to_string())?
-            .timestamp_millis()
-            - buffer;
+            .timestamp_millis();
         let end = chrono::DateTime::parse_from_rfc3339(&period.end)
             .map_err(|_| "A busy period must use a valid instant.".to_string())?
-            .timestamp_millis()
-            + buffer;
+            .timestamp_millis();
         if end <= start {
             return Err("A busy period must end after it starts.".into());
         }
-        busy_ms.push((start, end));
+        busy_ms.push((start - buffer, end + buffer));
     }
+    let local_date = |at: i64| {
+        chrono::DateTime::from_timestamp_millis(at)
+            .unwrap_or_default()
+            .with_timezone(&zone)
+            .date_naive()
+    };
+    let first_day = local_date(from_ms);
+    let last_day = local_date(to_ms - 1);
+    if (last_day - first_day).num_days() > 30 {
+        return Err("Choose a range of at most 31 local dates.".into());
+    }
+    let resolve = |date: chrono::NaiveDate, minutes: i64| {
+        let naive = date.and_hms_opt(0, 0, 0)? + chrono::Duration::milliseconds(minutes * 60_000);
+        match zone.from_local_datetime(&naive) {
+            chrono::LocalResult::Single(at) => Some((naive, at.timestamp_millis())),
+            _ => None,
+        }
+    };
     let parse_minutes = |value: &str| -> i64 {
         value[..2].parse::<i64>().unwrap_or(0) * 60 + value[3..5].parse::<i64>().unwrap_or(0)
     };
     let duration = i64::from(settings.duration_minutes) * 60_000;
-    let start_minutes = parse_minutes(&settings.start);
-    let end_minutes = parse_minutes(&settings.end);
+    let open_minutes = parse_minutes(&settings.start);
+    let close_minutes = parse_minutes(&settings.end);
+    let iso = |at: i64| {
+        chrono::DateTime::from_timestamp_millis(at)
+            .unwrap_or_default()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string()
+    };
     let mut slots = Vec::new();
-    let first_day = from_ms.div_euclid(86_400_000) * 86_400_000;
-    for day_offset in 0..32_i64 {
-        let day_start = first_day + day_offset * 86_400_000;
-        if day_start >= to_ms || slots.len() == 200 {
-            break;
-        }
-        let weekday = chrono::DateTime::from_timestamp_millis(day_start)
-            .map(|date| date.weekday().num_days_from_sunday() as u8)
-            .unwrap_or(0);
-        if !settings.days.contains(&weekday) {
+    for offset in 0..=(last_day - first_day).num_days() {
+        let date = first_day + chrono::Duration::days(offset);
+        if !settings
+            .days
+            .contains(&(date.weekday().num_days_from_sunday() as u8))
+        {
             continue;
         }
-        let mut at = day_start + start_minutes * 60_000;
-        let close = day_start + end_minutes * 60_000;
-        while at + duration <= close && slots.len() < 200 {
-            let end = at + duration;
-            if end > from_ms
-                && at < to_ms
+        let Some((_, open)) = resolve(date, open_minutes) else {
+            continue;
+        };
+        let Some((close_naive, close)) = resolve(date, close_minutes) else {
+            continue;
+        };
+        if close <= from_ms || open >= to_ms {
+            continue;
+        }
+        let mut wall =
+            date.and_hms_opt(0, 0, 0).unwrap_or_default() + chrono::Duration::minutes(open_minutes);
+        while wall + chrono::Duration::milliseconds(duration) <= close_naive && slots.len() < 200 {
+            let end_wall = wall + chrono::Duration::milliseconds(duration);
+            let start_at = match zone.from_local_datetime(&wall) {
+                chrono::LocalResult::Single(at) => Some(at.timestamp_millis()),
+                _ => None,
+            };
+            let end_at = match zone.from_local_datetime(&end_wall) {
+                chrono::LocalResult::Single(at) => Some(at.timestamp_millis()),
+                _ => None,
+            };
+            if let (Some(start), Some(end)) = (start_at, end_at)
+                && end - start == duration
+                && start >= from_ms
+                && end <= to_ms
                 && !busy_ms
                     .iter()
-                    .any(|(busy_start, busy_end)| at < *busy_end && end > *busy_start)
+                    .any(|(busy_start, busy_end)| start < *busy_end && end > *busy_start)
             {
                 slots.push(BusyPeriod {
-                    start: chrono::DateTime::from_timestamp_millis(at)
-                        .unwrap_or_default()
-                        .to_rfc3339(),
-                    end: chrono::DateTime::from_timestamp_millis(end)
-                        .unwrap_or_default()
-                        .to_rfc3339(),
+                    start: iso(start),
+                    end: iso(end),
                 });
             }
-            at += duration;
+            wall = end_wall;
+        }
+        if slots.len() == 200 {
+            break;
         }
     }
     Ok(slots)
@@ -3319,6 +3356,35 @@ Bad\u{ad} Name,bad@example.com
         assert_eq!(slots.len(), 14);
         assert!(slots[0].start.starts_with("2026-03-09T10:00:00"));
         assert!(available_slots(&offer.settings, 1, 0, &[]).is_err());
+        let berlin = AvailabilitySettings {
+            time_zone: "Europe/Berlin".into(),
+            ..offer.settings.clone()
+        };
+        let berlin_slots = available_slots(
+            &berlin,
+            parse("2026-03-29T00:00:00Z"),
+            parse("2026-03-31T00:00:00Z"),
+            &[],
+        )
+        .unwrap();
+        assert!(!berlin_slots.is_empty());
+        assert!(berlin_slots.iter().all(|slot| {
+            let start = parse(&slot.start);
+            let end = parse(&slot.end);
+            end - start == 30 * 60_000
+        }));
+        assert!(
+            available_slots(
+                &AvailabilitySettings {
+                    time_zone: "Invalid/Zone".into(),
+                    ..offer.settings.clone()
+                },
+                parse("2026-03-09T00:00:00Z"),
+                parse("2026-03-10T00:00:00Z"),
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]
