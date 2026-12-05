@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Match the Electron mail filter popover more closely with dropdown controls for read status, relevance and sort, exact option labels/order, and popovers that stay open after a choice.
 - Add guarded one-click OpenCode setup that edits only the user-level `mcp.emc2` entry, preserves JSONC comments/settings, asks before replacement and keeps a private backup.
 - Guard the native window close path when an event form has unapplied edits or a compose draft/send is unresolved, and offer an explicit close-anyway confirmation.
 - Agent grants now expose Advanced manual OpenCode setup with the original scoped `mcp.emc2` config shape; the backend copies the credential-bearing config through the secure clipboard path without rendering the secret.

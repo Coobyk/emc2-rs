@@ -1571,6 +1571,9 @@ pub struct AppState {
     pub account_filter: Option<String>,
     pub label_filter: Option<String>,
     pub label_filter_open: bool,
+    pub read_filter_open: bool,
+    pub relevance_filter_open: bool,
+    pub sort_filter_open: bool,
     pub read_filter: ReadFilter,
     pub relevance_filter: RelevanceFilter,
     pub mail_sort: MailSort,
@@ -1775,6 +1778,9 @@ impl AppState {
             account_filter: None,
             label_filter: None,
             label_filter_open: false,
+            read_filter_open: false,
+            relevance_filter_open: false,
+            sort_filter_open: false,
             read_filter: ReadFilter::All,
             relevance_filter: RelevanceFilter::All,
             mail_sort: MailSort::Newest,
@@ -2309,6 +2315,14 @@ impl AppState {
         }
     }
 
+    pub fn close_search_options(&mut self) {
+        self.search_options_open = false;
+        self.label_filter_open = false;
+        self.read_filter_open = false;
+        self.relevance_filter_open = false;
+        self.sort_filter_open = false;
+    }
+
     pub fn set_search_text_programmatic(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.search_edit.replace_text(text.clone());
@@ -2317,7 +2331,7 @@ impl AppState {
 
     pub fn clear_search(&mut self) {
         self.set_search_text_programmatic("");
-        self.search_options_open = false;
+        self.close_search_options();
         self.search_invalid = None;
         self.search_typos = false;
         self.record_navigation_visit(true);

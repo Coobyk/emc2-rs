@@ -506,7 +506,13 @@ pub fn view_toolbar(
                     } else {
                         theme.text_secondary
                     }))
-                    .on_press(|s: &mut AppState| s.search_options_open = !s.search_options_open),
+                    .on_press(|s: &mut AppState| {
+                        if s.search_options_open {
+                            s.close_search_options();
+                        } else {
+                            s.search_options_open = true;
+                        }
+                    }),
             )
             .child(
                 el().key("toolbar-save-view")
@@ -700,6 +706,46 @@ fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut 
         .child(select.grow(1.0).min_w(0.0))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn filter_select_row(
+    row_label: &'static str,
+    select_label: &'static str,
+    key: &'static str,
+    options: &[&'static str],
+    current: &'static str,
+    open: bool,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    toggle: impl Fn(&mut AppState) + 'static,
+    close: impl Fn(&mut AppState) + 'static,
+    choose: impl Fn(&mut AppState, &str) + Clone + 'static,
+) -> El {
+    row()
+        .key(format!("{key}-row"))
+        .gap(5.0)
+        .center_y()
+        .child(
+            text(row_label)
+                .font(type_style(kit, 11.0, 650.0, theme))
+                .color(theme.text_faint)
+                .w(64.0),
+        )
+        .child(
+            Select::new(key, options)
+                .label(select_label)
+                .current(Some(current))
+                .open(open)
+                .on_toggle(toggle)
+                .on_close(close)
+                .on_choose(move |state: &mut AppState, value: &str, _tx: &mut Tx| {
+                    choose(state, value);
+                })
+                .build(kit, layer)
+                .w_full(),
+        )
+}
+
 pub(crate) fn search_options_popover(
     state: &AppState,
     theme: &Emc2Theme,
@@ -755,10 +801,34 @@ pub(crate) fn search_options_popover(
             .on_press(action)
     }
 
+    let read_options = ["All mail", "Unread"];
+    let read_current = match state.read_filter {
+        crate::state::ReadFilter::All => "All mail",
+        crate::state::ReadFilter::Unread => "Unread",
+    };
+    let relevance_options = [
+        "All relevance",
+        "High relevance",
+        "Medium relevance",
+        "Low relevance",
+    ];
+    let relevance_current = match state.relevance_filter {
+        crate::state::RelevanceFilter::All => "All relevance",
+        crate::state::RelevanceFilter::High => "High relevance",
+        crate::state::RelevanceFilter::Medium => "Medium relevance",
+        crate::state::RelevanceFilter::Low => "Low relevance",
+    };
+    let sort_options = ["Newest", "Oldest", "Relevance"];
+    let sort_current = match state.mail_sort {
+        crate::state::MailSort::Newest => "Newest",
+        crate::state::MailSort::Oldest => "Oldest",
+        crate::state::MailSort::Relevance => "Relevance",
+    };
+
     let mut popover = col()
         .key("toolbar-search-options")
         .role("dialog")
-        .label("Search filters")
+        .label("Mail filters and sort")
         .absolute(210.0, 46.0)
         .w(280.0)
         .padding(10.0)
@@ -767,135 +837,73 @@ pub(crate) fn search_options_popover(
         .fill(theme.surface)
         .border(1.0, theme.control_border)
         .shadow(10.0, 28.0, Color::BLACK.alpha(0.24))
-        .child(
-            row()
-                .gap(5.0)
-                .child(
-                    text("Show")
-                        .font(type_style(kit, 11.0, 650.0, theme))
-                        .color(theme.text_faint)
-                        .w(64.0),
-                )
-                .child(option_button(
-                    "filter-read-all",
-                    "All mail",
-                    state.read_filter == crate::state::ReadFilter::All,
-                    theme,
-                    kit,
-                    |s| {
-                        s.read_filter = crate::state::ReadFilter::All;
-                        s.record_navigation_visit(false);
-                    },
-                ))
-                .child(option_button(
-                    "filter-read-unread",
-                    "Unread",
-                    state.read_filter == crate::state::ReadFilter::Unread,
-                    theme,
-                    kit,
-                    |s| {
-                        s.read_filter = crate::state::ReadFilter::Unread;
-                        s.record_navigation_visit(false);
-                    },
-                )),
-        )
-        .child(
-            row()
-                .gap(5.0)
-                .child(
-                    text("Relevance")
-                        .font(type_style(kit, 11.0, 650.0, theme))
-                        .color(theme.text_faint)
-                        .w(64.0),
-                )
-                .child(option_button(
-                    "filter-relevance-all",
-                    "All",
-                    state.relevance_filter == crate::state::RelevanceFilter::All,
-                    theme,
-                    kit,
-                    |s| {
-                        s.relevance_filter = crate::state::RelevanceFilter::All;
-                        s.record_navigation_visit(false);
-                    },
-                ))
-                .child(option_button(
-                    "filter-relevance-low",
-                    "Low",
-                    state.relevance_filter == crate::state::RelevanceFilter::Low,
-                    theme,
-                    kit,
-                    |s| {
-                        s.relevance_filter = crate::state::RelevanceFilter::Low;
-                        s.record_navigation_visit(false);
-                    },
-                ))
-                .child(option_button(
-                    "filter-relevance-medium",
-                    "Med",
-                    state.relevance_filter == crate::state::RelevanceFilter::Medium,
-                    theme,
-                    kit,
-                    |s| {
-                        s.relevance_filter = crate::state::RelevanceFilter::Medium;
-                        s.record_navigation_visit(false);
-                    },
-                ))
-                .child(option_button(
-                    "filter-relevance-high",
-                    "High",
-                    state.relevance_filter == crate::state::RelevanceFilter::High,
-                    theme,
-                    kit,
-                    |s| {
-                        s.relevance_filter = crate::state::RelevanceFilter::High;
-                        s.record_navigation_visit(false);
-                    },
-                )),
-        )
-        .child(
-            row()
-                .gap(5.0)
-                .child(
-                    text("Sort by")
-                        .font(type_style(kit, 11.0, 650.0, theme))
-                        .color(theme.text_faint)
-                        .w(64.0),
-                )
-                .child(option_button(
-                    "filter-sort-newest",
-                    "Newest",
-                    state.mail_sort == crate::state::MailSort::Newest,
-                    theme,
-                    kit,
-                    |s| {
-                        s.mail_sort = crate::state::MailSort::Newest;
-                        s.record_navigation_visit(false);
-                    },
-                ))
-                .child(option_button(
-                    "filter-sort-oldest",
-                    "Oldest",
-                    state.mail_sort == crate::state::MailSort::Oldest,
-                    theme,
-                    kit,
-                    |s| {
-                        s.mail_sort = crate::state::MailSort::Oldest;
-                        s.record_navigation_visit(false);
-                    },
-                ))
-                .child(option_button(
-                    "filter-sort-relevance",
-                    "Relevance",
-                    state.mail_sort == crate::state::MailSort::Relevance,
-                    theme,
-                    kit,
-                    |s| {
-                        s.mail_sort = crate::state::MailSort::Relevance;
-                        s.record_navigation_visit(false);
-                    },
-                )),
-        )
+        .child(filter_select_row(
+            "Show",
+            "Read status",
+            "filter-read",
+            &read_options,
+            read_current,
+            state.read_filter_open,
+            theme,
+            kit,
+            layer,
+            |s| s.read_filter_open = !s.read_filter_open,
+            |s| s.read_filter_open = false,
+            |s, value| {
+                s.read_filter = if value == "Unread" {
+                    crate::state::ReadFilter::Unread
+                } else {
+                    crate::state::ReadFilter::All
+                };
+                s.read_filter_open = false;
+                s.record_navigation_visit(false);
+            },
+        ))
+        .child(filter_select_row(
+            "Relevance",
+            "Relevance filter",
+            "filter-relevance",
+            &relevance_options,
+            relevance_current,
+            state.relevance_filter_open,
+            theme,
+            kit,
+            layer,
+            |s| s.relevance_filter_open = !s.relevance_filter_open,
+            |s| s.relevance_filter_open = false,
+            |s, value| {
+                s.relevance_filter = match value {
+                    "High relevance" => crate::state::RelevanceFilter::High,
+                    "Medium relevance" => crate::state::RelevanceFilter::Medium,
+                    "Low relevance" => crate::state::RelevanceFilter::Low,
+                    _ => crate::state::RelevanceFilter::All,
+                };
+                s.relevance_filter_open = false;
+                s.record_navigation_visit(false);
+            },
+        ))
+        .child(filter_select_row(
+            "Sort by",
+            "Sort mail",
+            "filter-sort",
+            &sort_options,
+            sort_current,
+            state.sort_filter_open,
+            theme,
+            kit,
+            layer,
+            |s| s.sort_filter_open = !s.sort_filter_open,
+            |s| s.sort_filter_open = false,
+            |s, value| {
+                s.mail_sort = match value {
+                    "Oldest" => crate::state::MailSort::Oldest,
+                    "Relevance" => crate::state::MailSort::Relevance,
+                    _ => crate::state::MailSort::Newest,
+                };
+                s.sort_filter_open = false;
+                s.record_navigation_visit(false);
+            },
+        ))
         .child(label_filter_row(state, theme, kit, layer))
         .child(
             row()
@@ -924,7 +932,7 @@ pub(crate) fn search_options_popover(
                         s.label_filter = label_filter;
                         s.read_filter = read_filter;
                         s.relevance_filter = relevance_filter;
-                        s.search_options_open = false;
+                        s.close_search_options();
                         s.record_navigation_visit(true);
                     },
                 ))
@@ -945,7 +953,7 @@ pub(crate) fn search_options_popover(
                         s.label_filter = label_filter;
                         s.read_filter = read_filter;
                         s.relevance_filter = relevance_filter;
-                        s.search_options_open = false;
+                        s.close_search_options();
                         s.record_navigation_visit(true);
                     },
                 )),
@@ -972,7 +980,7 @@ pub(crate) fn search_options_popover(
     }
 
     popover.modal(true, |s: &mut AppState| {
-        s.search_options_open = false;
+        s.close_search_options();
     })
 }
 
@@ -2144,6 +2152,34 @@ mod tests {
         assert_eq!(rt.state.search_applied, "is:pinned");
         assert_eq!(rt.state.route, NavRoute::Mail(MailView::AllCached));
         assert!(!rt.state.search_options_open);
+    }
+
+    #[test]
+    fn filter_popover_uses_dropdowns_and_stays_open_after_choice() {
+        fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            crate::view(state, cx)
+        }
+
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.search_options_open = true;
+        let mut rt = mount_with_state(state, app_view, (1100.0, 720.0));
+        assert_node(&rt.accessibility_json(), "filter-read-trigger");
+        assert!(rt.accessibility_action("filter-read-trigger", Action::Click, None));
+        settle(&mut rt);
+        assert!(rt.state.read_filter_open);
+        assert!(rt.accessibility_action("option1", Action::Click, None));
+        settle(&mut rt);
+        assert_eq!(rt.state.read_filter, crate::state::ReadFilter::Unread);
+        assert!(!rt.state.read_filter_open);
+        assert!(rt.state.search_options_open);
+
+        assert!(rt.accessibility_action("filter-sort-trigger", Action::Click, None));
+        settle(&mut rt);
+        assert!(rt.accessibility_action("option2", Action::Click, None));
+        settle(&mut rt);
+        assert_eq!(rt.state.mail_sort, crate::state::MailSort::Relevance);
+        assert!(rt.state.search_options_open);
     }
 
     #[test]
