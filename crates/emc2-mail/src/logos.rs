@@ -584,14 +584,24 @@ async fn download_registry() -> Option<Vec<serde_json::Value>> {
     (icons.len() <= 20_000).then(|| icons.clone())
 }
 
-fn cached_registry(path: &Path) -> Option<Vec<serde_json::Value>> {
-    let (bytes, fresh) = read_file_capped(path, 9 * 1024 * 1024)?;
-    if !fresh {
+fn parse_cached_registry(path: &Path) -> Option<(Vec<serde_json::Value>, bool)> {
+    let (bytes, _) = read_file_capped(path, 9 * 1024 * 1024)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let fetched_at = value.get("fetchedAt")?.as_f64()?;
+    if !fetched_at.is_finite() {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0.0, |age| age.as_millis() as f64);
+    let fresh = now - fetched_at < REGISTRY_MAX_AGE.as_millis() as f64;
     let icons = value.get("icons")?.as_array()?;
-    (icons.len() <= 20_000).then(|| icons.clone())
+    (icons.len() <= 20_000).then(|| (icons.clone(), fresh))
+}
+
+fn cached_registry(path: &Path) -> Option<Vec<serde_json::Value>> {
+    let (icons, fresh) = parse_cached_registry(path)?;
+    fresh.then_some(icons)
 }
 
 async fn read_registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
@@ -608,9 +618,7 @@ async fn read_registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
         }
         return Some(Arc::new(build_index(&icons)));
     }
-    let (bytes, _) = read_file_capped(&file, 9 * 1024 * 1024)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let icons = value.get("icons")?.as_array()?.clone();
+    let (icons, _) = parse_cached_registry(&file)?;
     Some(Arc::new(build_index(&icons)))
 }
 
@@ -655,7 +663,7 @@ async fn registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
             pending.remove(&key);
         }
         if let Ok(mut memory) = memory().lock() {
-            if memory.len() >= 8
+            if memory.len() >= 4
                 && let Some(oldest) = memory.keys().next().cloned()
             {
                 memory.remove(&oldest);
@@ -1034,6 +1042,28 @@ pub fn logo_domain_for_address(address: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_cache_freshness_uses_stored_fetch_time_not_file_mtime() {
+        let root = std::env::temp_dir().join(format!(
+            "emc2-logo-registry-test-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create test dir");
+        let file = root.join("logo-registry.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({"fetchedAt": 0, "icons": []}).to_string(),
+        )
+        .expect("write registry");
+        assert!(cached_registry(&file).is_none());
+        let (_, fresh) = parse_cached_registry(&file).expect("stale registry remains readable");
+        assert!(!fresh);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn byte_cache_refreshes_expires_and_evicts_by_bytes() {

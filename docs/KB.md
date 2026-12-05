@@ -171,7 +171,7 @@ pretending parity:
   behavior are not yet pixel- or interaction-exact with Electron.
 - BIMI DNS logo lookup, registry+BIMI unknown-domain negative caching and the
   Electron favicon memory/coalescing/concurrency contracts and bounded
-  per-domain registry/BIMI resolution are implemented, including shared in-flight registry downloads.
+  per-domain registry/BIMI resolution are implemented, including shared in-flight registry downloads, stored-fetch-time freshness and stale offline fallback.
   Exact renderer cache timing and any remaining multi-request scheduling
   interactions are still not proven pixel- or timing-exact.
 - Custom notification audio import, private storage, playback and reset are
