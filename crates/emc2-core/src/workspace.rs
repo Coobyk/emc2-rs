@@ -1978,6 +1978,48 @@ pub fn step_date_input_value(value: &str, caret: usize, delta: i32) -> Option<St
     Some(format_day(next))
 }
 
+/// Steps one browser-style date segment while respecting inclusive ISO date bounds.
+///
+/// Like browser date controls, stepping beyond a declared bound leaves the value unchanged.
+pub fn step_date_input_value_bounded(
+    value: &str,
+    caret: usize,
+    delta: i32,
+    min: &str,
+    max: &str,
+) -> Option<String> {
+    let next = step_date_input_value(value, caret, delta)?;
+    if next.as_str() < min || next.as_str() > max {
+        return Some(value.to_string());
+    }
+    Some(next)
+}
+
+/// Steps one browser-style local datetime segment (`YYYY-MM-DDTHH:MM`) by caret position.
+///
+/// `min` is an inclusive lower bound in the same format; stepping below it leaves the value unchanged.
+pub fn step_datetime_input_value(
+    value: &str,
+    caret: usize,
+    delta: i32,
+    min: &str,
+) -> Option<String> {
+    let (date, time) = value.split_once('T')?;
+    let (date, time) = if caret <= 10 {
+        (step_date_input_value(date, caret, delta)?, time.to_string())
+    } else {
+        (
+            date.to_string(),
+            step_time_input_value(time, caret.saturating_sub(11), delta)?,
+        )
+    };
+    let next = format!("{date}T{time}");
+    if next.as_str() < min {
+        return Some(value.to_string());
+    }
+    Some(next)
+}
+
 /// Steps one browser-style time segment (`HH:MM`) by caret position.
 pub fn step_time_input_value(value: &str, caret: usize, delta: i32) -> Option<String> {
     let time = chrono::NaiveTime::parse_from_str(value, "%H:%M").ok()?;
@@ -2181,7 +2223,7 @@ pub struct WorkSessionInput {
     pub time_zone: String,
 }
 
-fn add_days_to_date(day: &str, days: i64) -> Option<String> {
+pub fn add_days_to_date(day: &str, days: i64) -> Option<String> {
     NaiveDate::parse_from_str(day, "%Y-%m-%d")
         .ok()?
         .checked_add_signed(Duration::days(days))
@@ -3384,6 +3426,18 @@ Bad\u{ad} Name,bad@example.com
             Some("00:30")
         );
         assert!(step_date_input_value("1969-12-31", 1, 1).is_none());
+        assert_eq!(
+            step_datetime_input_value("2026-03-10T09:30", 9, 1, "2026-03-01T00:00").as_deref(),
+            Some("2026-03-11T09:30")
+        );
+        assert_eq!(
+            step_datetime_input_value("2026-03-10T09:59", 15, 1, "2026-03-01T00:00").as_deref(),
+            Some("2026-03-10T09:00")
+        );
+        assert_eq!(
+            step_datetime_input_value("2026-03-10T09:00", 9, -1, "2026-03-10T09:00").as_deref(),
+            Some("2026-03-10T09:00")
+        );
     }
 
     #[test]

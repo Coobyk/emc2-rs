@@ -1005,6 +1005,55 @@ fn apply_snooze_time(s: &mut AppState, mail_id: &str, until_ms: i64) {
     close_dialog(s);
 }
 
+fn step_snooze_datetime(s: &mut AppState, delta: i32) -> bool {
+    let caret = s.command_palette_edit.focus;
+    let min = format_local_datetime_input(s.now_ms());
+    let Some(next) =
+        emc2_core::step_datetime_input_value(&s.command_palette_edit.text, caret, delta, &min)
+    else {
+        return false;
+    };
+    s.command_palette_edit.replace_text(next);
+    s.command_palette_edit
+        .set_caret(caret.min(s.command_palette_edit.text.len()));
+    true
+}
+
+fn move_snooze_datetime_segment(s: &mut AppState, direction: i32) -> bool {
+    let edit = &mut s.command_palette_edit;
+    let caret = edit.focus;
+    let boundaries = [5usize, 8, 11, 14];
+    let next = if direction > 0 {
+        boundaries
+            .iter()
+            .copied()
+            .find(|boundary| *boundary > caret)
+            .unwrap_or(edit.text.len())
+    } else {
+        boundaries
+            .iter()
+            .copied()
+            .rev()
+            .find(|boundary| *boundary < caret)
+            .unwrap_or(0)
+    };
+    edit.set_caret(next);
+    true
+}
+
+fn snooze_datetime_key(s: &mut AppState, event: &rune::KeyEvent) -> bool {
+    if event.mods.shift || event.mods.cmd || event.mods.alt || event.mods.ctrl || event.mods.logo {
+        return false;
+    }
+    match event.key {
+        Key::Up => step_snooze_datetime(s, 1),
+        Key::Down => step_snooze_datetime(s, -1),
+        Key::Left => move_snooze_datetime_segment(s, -1),
+        Key::Right => move_snooze_datetime_segment(s, 1),
+        _ => false,
+    }
+}
+
 fn save_custom_snooze(s: &mut AppState, mail_id: &str) {
     let value = s.command_palette_edit.text.trim().to_string();
     let now = s.now_ms();
@@ -1123,6 +1172,7 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
                         .label("Custom snooze date and time")
                         .placeholder("2026-10-26T08:00")
                         .on_edit(|s: &mut AppState| &mut s.command_palette_edit)
+                        .on_key(|s: &mut AppState, event, _| snooze_datetime_key(s, event))
                         .on_submit({
                             let id = mail_id.to_string();
                             move |s: &mut AppState, _| save_custom_snooze(s, &id)
@@ -4482,6 +4532,28 @@ mod tests {
     }
 
     #[test]
+    fn custom_snooze_datetime_uses_browser_style_segment_keys() {
+        let mut state = AppState::demo();
+        let initial = format_local_datetime_input(state.now_ms() + 26 * 60 * 60 * 1000);
+        state.command_palette_edit.replace_text(initial.clone());
+        state.command_palette_edit.set_caret(9);
+        assert!(step_snooze_datetime(&mut state, 1));
+        assert_ne!(state.command_palette_edit.text, initial);
+        assert_eq!(state.command_palette_edit.focus, 9);
+        state.command_palette_edit.set_caret(1);
+        assert!(move_snooze_datetime_segment(&mut state, 1));
+        assert_eq!(state.command_palette_edit.focus, 5);
+        assert!(move_snooze_datetime_segment(&mut state, 1));
+        assert_eq!(state.command_palette_edit.focus, 8);
+        assert!(move_snooze_datetime_segment(&mut state, 1));
+        assert_eq!(state.command_palette_edit.focus, 11);
+        assert!(move_snooze_datetime_segment(&mut state, 1));
+        assert_eq!(state.command_palette_edit.focus, 14);
+        assert!(move_snooze_datetime_segment(&mut state, -1));
+        assert_eq!(state.command_palette_edit.focus, 11);
+    }
+
+    #[test]
     fn command_palette_arrow_selects_enabled_command_and_disabled_enter_is_noop() {
         let mut state = AppState::demo();
         state.dialog = Some(DialogKind::CommandPalette);
@@ -4720,6 +4792,32 @@ mod tests {
             form.end_time.set_caret(4);
         }
         assert!(state.step_calendar_event_field(crate::state::CalendarEventStepTarget::EndTime, 1));
+        if let Some(form) = state.calendar_event_form.as_mut() {
+            form.end_date.replace_text("2026-03-25");
+            form.end_date.set_caret(9);
+        }
+        assert!(state.step_calendar_event_field(crate::state::CalendarEventStepTarget::EndDate, 1));
+        assert_eq!(
+            state
+                .calendar_event_form
+                .as_ref()
+                .expect("form")
+                .end_date
+                .text,
+            "2026-03-25"
+        );
+        assert!(
+            state.step_calendar_event_field(crate::state::CalendarEventStepTarget::EndDate, -1)
+        );
+        assert_eq!(
+            state
+                .calendar_event_form
+                .as_ref()
+                .expect("form")
+                .end_date
+                .text,
+            "2026-03-24"
+        );
         let form = state.calendar_event_form.expect("form");
         assert_eq!(form.end_time.text, "10:31");
         assert_eq!(form.end_time.focus, 4);

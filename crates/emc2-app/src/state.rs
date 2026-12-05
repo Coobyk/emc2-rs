@@ -4439,6 +4439,7 @@ impl AppState {
     ) -> bool {
         let mut move_start = false;
         if let Some(form) = self.calendar_event_form.as_mut() {
+            let current_start_date = form.start_date.text.clone();
             let (edit, date, time) = match target {
                 CalendarEventStepTarget::StartDate => (&mut form.start_date, true, false),
                 CalendarEventStepTarget::StartTime => (&mut form.start_time, false, true),
@@ -4447,7 +4448,21 @@ impl AppState {
             };
             let caret = edit.focus;
             let next = if date {
-                emc2_core::step_date_input_value(&edit.text, caret, delta)
+                let start_date = current_start_date.clone();
+                let (min, max) = if matches!(target, CalendarEventStepTarget::EndDate) {
+                    let min = if chrono::NaiveDate::parse_from_str(&start_date, "%Y-%m-%d").is_ok()
+                    {
+                        start_date.clone()
+                    } else {
+                        "1970-01-01".to_string()
+                    };
+                    let max = emc2_core::add_days_to_date(&min, 14)
+                        .unwrap_or_else(|| "9999-12-31".to_string());
+                    (min, max)
+                } else {
+                    ("1970-01-01".to_string(), "9999-12-31".to_string())
+                };
+                emc2_core::step_date_input_value_bounded(&edit.text, caret, delta, &min, &max)
             } else if time {
                 emc2_core::step_time_input_value(&edit.text, caret, delta)
             } else {
