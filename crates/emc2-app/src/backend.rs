@@ -2028,6 +2028,32 @@ impl BackendWorker {
             } => self.update_agent_grant(&id, name, account_ids, tools),
             BackendCommand::DeleteAgentGrant { id } => self.delete_agent_grant(&id),
             BackendCommand::RotateAgentGrantToken { id } => self.rotate_agent_grant_token(&id),
+            BackendCommand::CreateSavedView { name, definition } => self
+                .store
+                .create_view(name, definition)
+                .map(|_| ())
+                .map_err(BackendError::from),
+            BackendCommand::RenameSavedView { id, name, revision } => {
+                match self.store.list_views().map_err(BackendError::from) {
+                    Err(error) => Err(error),
+                    Ok(views) => match views.into_iter().find(|view| view.id == id) {
+                        Some(mut view) => {
+                            view.name = name;
+                            self.store
+                                .save_view(&view, revision)
+                                .map(|_| ())
+                                .map_err(BackendError::from)
+                        }
+                        None => Err(BackendError(
+                            "This saved view no longer exists. Reopen Commands to refresh.".into(),
+                        )),
+                    },
+                }
+            }
+            BackendCommand::DeleteSavedView { id, revision } => self
+                .store
+                .delete_view(&id, revision)
+                .map_err(BackendError::from),
             BackendCommand::CheckForUpdates => {
                 self.sink.emit(BackendEvent::UpdateCheckFinished(
                     emc2_core::updates::UpdateCheckStatus::Checking,

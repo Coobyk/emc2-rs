@@ -17,7 +17,7 @@ use crate::compose;
 use crate::icons;
 use crate::state::{
     AppState, BackendCommand, ComposeMode, ComposeState, DialogKind, MailView, NavRoute,
-    SettingsSection, ToastKind, WorkView,
+    SavedViewEditKind, SettingsSection, ToastKind, WorkView,
 };
 use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE};
 
@@ -57,6 +57,10 @@ thread_local! {
 }
 
 fn close_dialog(s: &mut AppState) {
+    if matches!(s.dialog, Some(DialogKind::SavedViewEditor)) {
+        s.saved_view_edit = None;
+        s.saved_view_name_edit.replace_text("");
+    }
     if matches!(s.dialog, Some(DialogKind::CalendarEventEditor)) {
         s.calendar_event_form = None;
     }
@@ -292,7 +296,10 @@ enum PaletteAction {
     SyncAll,
     ConnectAccount,
     Shortcuts,
+    SaveView,
     SavedView(String),
+    RenameSavedView(String),
+    DeleteSavedView(String),
     Mail(MailActionKind, String),
 }
 
@@ -631,14 +638,60 @@ fn palette_commands(state: &AppState) -> Vec<PaletteCommand> {
         }
         commands.push(command);
     }
-    commands.extend(state.saved_views.iter().map(|view| {
-        PaletteCommand::new(
-            &format!("saved-view-{}", view.id),
-            &format!("Saved view: {}", view.name),
+    let mut save_command = PaletteCommand::new(
+        "save-view",
+        "Save current view",
+        "Navigation",
+        PaletteAction::SaveView,
+    );
+    if !state.can_save_current_view() {
+        save_command.disabled_reason = Some("Search or apply a mail filter first".into());
+    }
+    commands.push(save_command);
+    for (index, view) in state.saved_views.iter().enumerate() {
+        let label = if state.privacy_mode {
+            format!("Saved view {}", index + 1)
+        } else {
+            view.name.clone()
+        };
+        let account_filter = view.definition.account_filter.trim();
+        let any_account = account_filter.is_empty() || account_filter == "all";
+        let account_available = any_account
+            || state
+                .accounts
+                .iter()
+                .any(|account| account.id == account_filter || account.email == account_filter);
+        let label_filter = view.definition.label_filter.trim();
+        let any_label = label_filter.is_empty() || label_filter == "all";
+        let label_available = any_label
+            || state.labels.iter().any(|label| {
+                format!("{}:{}", label.account_id, label.id) == label_filter
+                    && (any_account || account_filter == label.account_id)
+            });
+        let available = account_available && label_available;
+        let mut open = PaletteCommand::new(
+            &format!("saved-open-{}", view.id),
+            &format!("Open {label}"),
             "Navigation",
             PaletteAction::SavedView(view.id.clone()),
-        )
-    }));
+        );
+        if !available {
+            open.disabled_reason = Some("The saved account or label is no longer available".into());
+        }
+        commands.push(open);
+        commands.push(PaletteCommand::new(
+            &format!("saved-rename-{}", view.id),
+            &format!("Rename {label}"),
+            "Navigation",
+            PaletteAction::RenameSavedView(view.id.clone()),
+        ));
+        commands.push(PaletteCommand::new(
+            &format!("saved-delete-{}", view.id),
+            &format!("Delete {label}"),
+            "Navigation",
+            PaletteAction::DeleteSavedView(view.id.clone()),
+        ));
+    }
     commands.extend(mail_palette_entries(state).into_iter().map(
         |(kind, title, shortcut, packed)| {
             let mut parts = packed.split('\u{1f}');
@@ -686,7 +739,19 @@ fn execute_palette_action(s: &mut AppState, action: PaletteAction) {
         }
         PaletteAction::ConnectAccount => next_dialog = Some(DialogKind::ConnectAccount),
         PaletteAction::Shortcuts => next_dialog = Some(DialogKind::Shortcuts),
+        PaletteAction::SaveView => {
+            s.open_saved_view_create();
+            next_dialog = s.dialog.clone();
+        }
         PaletteAction::SavedView(id) => s.apply_saved_view(&id),
+        PaletteAction::RenameSavedView(id) => {
+            s.open_saved_view_rename(&id);
+            next_dialog = s.dialog.clone();
+        }
+        PaletteAction::DeleteSavedView(id) => {
+            s.open_saved_view_delete(&id);
+            next_dialog = s.dialog.clone();
+        }
         PaletteAction::Mail(kind, mail_id) => execute_mail_action(s, kind, &mail_id),
     }
     if s.compose.is_some() {
@@ -3383,6 +3448,114 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
     )
 }
 
+fn submit_saved_view_edit(s: &mut AppState) {
+    let Some(edit) = s.saved_view_edit.clone() else {
+        return;
+    };
+    match edit.kind {
+        SavedViewEditKind::Create => {
+            let name = s.saved_view_name_edit.text.trim().to_string();
+            if !emc2_core::valid_saved_view_name(&name) {
+                return;
+            }
+            if let Some(definition) = edit.definition {
+                s.pending_commands
+                    .push(BackendCommand::CreateSavedView { name, definition });
+                close_dialog(s);
+            }
+        }
+        SavedViewEditKind::Rename => {
+            let name = s.saved_view_name_edit.text.trim().to_string();
+            if !emc2_core::valid_saved_view_name(&name) {
+                return;
+            }
+            if let Some(id) = edit.view_id {
+                s.pending_commands.push(BackendCommand::RenameSavedView {
+                    id,
+                    name,
+                    revision: edit.revision,
+                });
+                close_dialog(s);
+            }
+        }
+        SavedViewEditKind::Delete => {
+            if let Some(id) = edit.view_id {
+                s.pending_commands.push(BackendCommand::DeleteSavedView {
+                    id,
+                    revision: edit.revision,
+                });
+                close_dialog(s);
+            }
+        }
+    }
+}
+
+fn saved_view_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let Some(edit) = &state.saved_view_edit else {
+        return el().key("saved-view-editor-missing").h(0.0).a11y_hidden();
+    };
+    let (title, submit_label) = match edit.kind {
+        SavedViewEditKind::Create => ("Save view", "Save"),
+        SavedViewEditKind::Rename => ("Rename saved view", "Save"),
+        SavedViewEditKind::Delete => ("Delete saved view", "Delete view"),
+    };
+    let deleting = edit.kind == SavedViewEditKind::Delete;
+    let valid = deleting || emc2_core::valid_saved_view_name(&state.saved_view_name_edit.text);
+    let mut input = TextInput::new(&state.saved_view_name_edit)
+        .width(None)
+        .label("View name")
+        .placeholder("View name")
+        .on_edit(|s: &mut AppState| &mut s.saved_view_name_edit)
+        .on_submit(|s: &mut AppState, _| submit_saved_view_edit(s));
+    if state.privacy_mode {
+        input = input.secure().revealed(false);
+    }
+    let mut body = col()
+        .key("saved-view-editor-body")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0);
+    if deleting {
+        body = body.child(
+            text("Delete this saved view? Cached mail and drafts stay on this device.")
+                .font(kit.ty.ui)
+                .color(theme.text_secondary)
+                .wrap(),
+        );
+    } else {
+        body = body.child(input.build(kit).key("saved-view-name-input"));
+    }
+    body = body.child(
+        row()
+            .key("saved-view-actions")
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(close_dialog)
+                    .build(kit)
+                    .key("saved-view-cancel"),
+            )
+            .child(
+                Button::new(submit_label)
+                    .variant(if deleting {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .control_size(ControlSize::Regular)
+                    .disabled(!valid)
+                    .on_press(submit_saved_view_edit)
+                    .build(kit)
+                    .key("saved-view-submit"),
+            ),
+    );
+    dialog_frame("saved-view-dialog", title, 430.0, theme, kit, body)
+}
+
 fn close_close_confirmation(s: &mut AppState) {
     s.close_confirmation_open = false;
 }
@@ -3460,6 +3633,7 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
             }
             DialogKind::ReaderMoreMenu(mail_id) => reader_more_menu(mail_id, state, theme, kit),
             DialogKind::GmailLabels(mail_id) => gmail_labels_dialog(mail_id, state, theme, kit),
+            DialogKind::SavedViewEditor => saved_view_dialog(state, theme, kit),
         };
         overlays.push(element);
         overlays.extend(dialog_layer);
@@ -3519,6 +3693,86 @@ mod tests {
                 if mail.id == "work-002"
                     && mail.label_ids.as_deref() == Some(&["label-clients".to_string()])
         )));
+    }
+
+    #[test]
+    fn saved_view_create_dialog_queues_exact_definition() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.search_applied = "is:unread".into();
+        state.search_edit.replace_text("is:unread");
+        state.account_filter = Some("acct-work".into());
+        state.read_filter = emc2_core::ReadFilter::Unread;
+        state.relevance_filter = crate::state::RelevanceFilter::High;
+        state.mail_sort = crate::state::MailSort::Oldest;
+        state.open_saved_view_create();
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "saved-view-dialog"));
+        assert!(has_key(&rt, "saved-view-name-input"));
+
+        rt.update(|state, _| {
+            state.saved_view_name_edit.replace_text("Client unread");
+        });
+        rt.frame(0.0);
+        click(&mut rt, "saved-view-submit");
+        assert!(rt.state.dialog.is_none());
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::CreateSavedView { name, definition }
+                if name == "Client unread"
+                    && definition.query == "is:unread"
+                    && definition.account_filter == "acct-work"
+                    && definition.label_filter == "all"
+                    && definition.read_filter == emc2_core::ReadFilter::Unread
+                    && definition.relevance_filter == emc2_core::RelevanceFilter::Three
+                    && definition.sort == emc2_core::SavedViewSort::Oldest
+        )));
+    }
+
+    #[test]
+    fn saved_view_rename_and_delete_queue_revisioned_commands() {
+        let mut state = AppState::demo();
+        let view_id = state.saved_views[0].id.clone();
+        let revision = state.saved_views[0].revision;
+        state.open_saved_view_rename(&view_id);
+        let mut rt = runtime(state);
+        rt.update(|state, _| {
+            state.saved_view_name_edit.replace_text("Renamed view");
+        });
+        rt.frame(0.0);
+        click(&mut rt, "saved-view-submit");
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::RenameSavedView { id, name, revision: expected }
+                if id == &view_id && name == "Renamed view" && *expected == revision
+        )));
+
+        rt.update(|state, _| {
+            state.pending_commands.clear();
+            state.open_saved_view_delete(&view_id);
+        });
+        rt.frame(0.0);
+        assert!(has_key(&rt, "saved-view-dialog"));
+        click(&mut rt, "saved-view-submit");
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::DeleteSavedView { id, revision: expected }
+                if id == &view_id && *expected == revision
+        )));
+    }
+
+    #[test]
+    fn command_palette_offers_saved_view_crud_without_private_names() {
+        let mut state = AppState::demo();
+        state.privacy_mode = true;
+        state.dialog = Some(DialogKind::CommandPalette);
+        let rt = runtime(state);
+        assert!(has_key(&rt, "command-save-view"));
+        for view in &rt.state.saved_views {
+            assert!(has_key(&rt, &format!("command-saved-open-{}", view.id)));
+            assert!(has_key(&rt, &format!("command-saved-rename-{}", view.id)));
+            assert!(has_key(&rt, &format!("command-saved-delete-{}", view.id)));
+        }
     }
 
     #[test]

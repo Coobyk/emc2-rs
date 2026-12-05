@@ -15,7 +15,7 @@ use emc2_core::{
     ProjectDecision, RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView,
     SavedViewDefinition, SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace,
     compile_mail_search, contact_revision, mail_summary, parse_contact_import, rules_digest,
-    sha256_hex,
+    sha256_hex, valid_saved_view_definition, valid_saved_view_name,
 };
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
@@ -1665,6 +1665,13 @@ impl MailStore {
         name: impl Into<String>,
         definition: SavedViewDefinition,
     ) -> Result<SavedView, StoreError> {
+        let name = name.into();
+        if !valid_saved_view_name(&name) {
+            return Err(StoreError::invalid("Saved view name is invalid."));
+        }
+        if !valid_saved_view_definition(&definition) {
+            return Err(StoreError::invalid("Saved view definition is invalid."));
+        }
         if self.list_views()?.len() >= MAX_SAVED_VIEWS {
             return Err(StoreError::conflict(
                 "Saved view limit reached. Delete a view before adding another.",
@@ -1672,7 +1679,7 @@ impl MailStore {
         }
         let view = SavedView {
             id: Uuid::new_v4().to_string(),
-            name: name.into(),
+            name: name.trim().to_string(),
             definition,
             revision: 1,
         };
@@ -1685,6 +1692,17 @@ impl MailStore {
         view: &SavedView,
         expected_revision: u32,
     ) -> Result<SavedView, StoreError> {
+        let mut view = view.clone();
+        if view.definition.account_filter.is_empty() {
+            view.definition.account_filter = "all".into();
+        }
+        if view.definition.label_filter.is_empty() {
+            view.definition.label_filter = "all".into();
+        }
+        if !valid_saved_view_name(&view.name) || !valid_saved_view_definition(&view.definition) {
+            return Err(StoreError::invalid("Saved view is invalid."));
+        }
+        view.name = view.name.trim().to_string();
         self.with_transaction(|session| {
             let current: SavedView =
                 get_record_tx(session.tx, session.key, KIND_SAVED_VIEW, &view.id)?.ok_or_else(

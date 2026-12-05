@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Saved views now support the full Electron command flow: save the current search/filter/sort state from the toolbar or Commands, open, rename and delete saved views with exact name/definition validation, revision-checked encrypted persistence, privacy-masked command names and unavailable account/label handling.
 - Saved views now restore Gmail label and relevance filters as well as sort, and unavailable saved account/label references fail without changing the current location.
 - Match the Electron mail filter popover more closely with dropdown controls for read status, relevance and sort, exact option labels/order, and popovers that stay open after a choice.
 - Add guarded one-click OpenCode setup that edits only the user-level `mcp.emc2` entry, preserves JSONC comments/settings, asks before replacement and keeps a private backup.

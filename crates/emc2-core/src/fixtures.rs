@@ -1117,8 +1117,8 @@ fn saved_view(
             view,
             tab,
             query: query.into(),
-            account_filter: String::new(),
-            label_filter: String::new(),
+            account_filter: "all".into(),
+            label_filter: "all".into(),
             read_filter: if query.contains("unread") {
                 ReadFilter::Unread
             } else {

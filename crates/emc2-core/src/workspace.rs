@@ -1104,6 +1104,22 @@ pub struct SavedViewDefinition {
     pub sort: SavedViewSort,
 }
 
+pub fn valid_saved_view_name(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static INVALID: OnceLock<regex::Regex> = OnceLock::new();
+    let invalid = INVALID.get_or_init(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("saved-view regex")
+    });
+    let trimmed = name.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= 80 && !invalid.is_match(trimmed)
+}
+
+pub fn valid_saved_view_definition(definition: &SavedViewDefinition) -> bool {
+    definition.query.chars().count() <= 4000
+        && (1..=200).contains(&definition.account_filter.chars().count())
+        && (1..=500).contains(&definition.label_filter.chars().count())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedView {

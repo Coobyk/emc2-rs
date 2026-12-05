@@ -466,8 +466,7 @@ pub fn view_toolbar(
         || state.relevance_filter != crate::state::RelevanceFilter::All
         || state.label_filter.is_some()
         || state.mail_sort != crate::state::MailSort::Newest;
-    let save_view_enabled =
-        !state.search_edit.text.trim().is_empty() && state.search_edit.text == state.search_applied;
+    let save_view_enabled = state.can_save_current_view();
     let images_on = state.effective_show_images();
 
     let mail_route = matches!(state.route, NavRoute::Mail(_));
@@ -531,9 +530,7 @@ pub fn view_toolbar(
                     }))
                     .on_press(move |s: &mut AppState| {
                         if save_view_enabled {
-                            s.status_note = Some(
-                                "Saving searches needs the saved-view backend command.".into(),
-                            );
+                            s.open_saved_view_create();
                         }
                     }),
             )

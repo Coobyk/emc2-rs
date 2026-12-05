@@ -9,10 +9,11 @@ use emc2_core::{
     InboxTab, Mail, MailContentNode, MailDirection, MailHandled, MailHandledBy, MailMailbox,
     MailPrivacyInput, McpSettings, OutboxState, OutboxStatus, PrivacyAccount, PrivacyWords,
     Project, ProjectDecision, Provider, RecentRecipient, Rule, SavedContact, SavedView,
-    SavedViewKind, SavedViewSort, SyntheticDataset, apply_privacy_words, blank_event_fields,
-    collect_mail_private_names, compile_mail_search, compose_markup, embedded_attachment,
-    event_fields, event_input, image_source, inbox_tab, learned_owner_names, meeting_fields,
-    move_event_start, parse_mail_content, redact_private_text, scoped_message_names,
+    SavedViewDefinition, SavedViewKind, SavedViewSort, SyntheticDataset, apply_privacy_words,
+    blank_event_fields, collect_mail_private_names, compile_mail_search, compose_markup,
+    embedded_attachment, event_fields, event_input, image_source, inbox_tab, learned_owner_names,
+    meeting_fields, move_event_start, parse_mail_content, redact_private_text,
+    scoped_message_names,
 };
 use rune::{Image, ImageCache, Key, Mods, TextEdit};
 
@@ -1067,6 +1068,21 @@ impl CalendarEventForm {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedViewEditKind {
+    Create,
+    Rename,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedViewEditState {
+    pub kind: SavedViewEditKind,
+    pub view_id: Option<String>,
+    pub revision: u32,
+    pub definition: Option<SavedViewDefinition>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogKind {
     CommandPalette,
@@ -1079,6 +1095,7 @@ pub enum DialogKind {
     UnsubscribeReview(String),
     ReaderMoreMenu(String),
     GmailLabels(String),
+    SavedViewEditor,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1426,6 +1443,19 @@ pub enum BackendCommand {
     RotateAgentGrantToken {
         id: String,
     },
+    CreateSavedView {
+        name: String,
+        definition: SavedViewDefinition,
+    },
+    RenameSavedView {
+        id: String,
+        name: String,
+        revision: u32,
+    },
+    DeleteSavedView {
+        id: String,
+        revision: u32,
+    },
     CheckForUpdates,
     RetrieveAttachment {
         mail_id: String,
@@ -1507,6 +1537,7 @@ pub struct AppState {
     pub connection_client_id: TextEdit,
     pub connection_client_secret: TextEdit,
     pub agent_grant_name: TextEdit,
+    pub saved_view_name_edit: TextEdit,
 
     pub accounts: Vec<Account>,
     pub messages: Vec<Mail>,
@@ -1525,6 +1556,7 @@ pub struct AppState {
     pub recent_recipients: Vec<RecentRecipient>,
     pub proposals: Vec<AgentProposal>,
     pub saved_views: Vec<SavedView>,
+    pub saved_view_edit: Option<SavedViewEditState>,
     pub mcp: McpSettings,
     pub compose_prefs: ComposePreferences,
     pub inbox_autopilot: emc2_core::InboxAutopilotSettings,
@@ -1711,6 +1743,7 @@ impl AppState {
             connection_client_id: TextEdit::new(""),
             connection_client_secret: TextEdit::new(""),
             agent_grant_name: TextEdit::new(""),
+            saved_view_name_edit: TextEdit::new(""),
             accounts: Vec::new(),
             messages: Vec::new(),
             labels: Vec::new(),
@@ -1728,6 +1761,7 @@ impl AppState {
             recent_recipients: Vec::new(),
             proposals: Vec::new(),
             saved_views: Vec::new(),
+            saved_view_edit: None,
             mcp: McpSettings {
                 enabled: false,
                 allow_sending: false,
@@ -4274,6 +4308,109 @@ impl AppState {
             self.pending_commands
                 .push(BackendCommand::RejectProposal(id.to_string()));
         }
+    }
+
+    pub fn current_saved_view_definition(&self) -> Option<SavedViewDefinition> {
+        let NavRoute::Mail(view) = self.route else {
+            return None;
+        };
+        let view = match view {
+            MailView::Inbox => SavedViewKind::Inbox,
+            MailView::Snoozed => SavedViewKind::Snoozed,
+            MailView::Handled => SavedViewKind::Handled,
+            MailView::Archive => SavedViewKind::Archive,
+            MailView::Sent => SavedViewKind::Sent,
+            MailView::AllCached => SavedViewKind::All,
+            MailView::Drafts => SavedViewKind::Drafts,
+            MailView::Scheduled | MailView::Trash => return None,
+        };
+        Some(SavedViewDefinition {
+            view,
+            tab: self.inbox_tab,
+            query: self.search_applied.clone(),
+            account_filter: self.account_filter.clone().unwrap_or_else(|| "all".into()),
+            label_filter: self.label_filter.clone().unwrap_or_else(|| "all".into()),
+            read_filter: self.read_filter,
+            relevance_filter: match self.relevance_filter {
+                RelevanceFilter::All => emc2_core::RelevanceFilter::All,
+                RelevanceFilter::Low => emc2_core::RelevanceFilter::One,
+                RelevanceFilter::Medium => emc2_core::RelevanceFilter::Two,
+                RelevanceFilter::High => emc2_core::RelevanceFilter::Three,
+            },
+            sort: match self.mail_sort {
+                MailSort::Newest => SavedViewSort::Newest,
+                MailSort::Oldest => SavedViewSort::Oldest,
+                MailSort::Relevance => SavedViewSort::Relevance,
+            },
+        })
+    }
+
+    pub fn can_save_current_view(&self) -> bool {
+        self.current_saved_view_definition()
+            .is_some_and(|definition| {
+                emc2_core::valid_saved_view_definition(&definition)
+                    && (!definition.query.trim().is_empty()
+                        || definition.account_filter != "all"
+                        || definition.label_filter != "all"
+                        || definition.read_filter != ReadFilter::All
+                        || definition.relevance_filter != emc2_core::RelevanceFilter::All
+                        || definition.sort != SavedViewSort::Newest)
+            })
+    }
+
+    pub fn open_saved_view_create(&mut self) {
+        let Some(definition) = self.current_saved_view_definition() else {
+            return;
+        };
+        if !self.can_save_current_view() {
+            return;
+        }
+        self.saved_view_edit = Some(SavedViewEditState {
+            kind: SavedViewEditKind::Create,
+            view_id: None,
+            revision: 0,
+            definition: Some(definition),
+        });
+        self.saved_view_name_edit.replace_text("");
+        self.dialog = Some(DialogKind::SavedViewEditor);
+    }
+
+    pub fn open_saved_view_rename(&mut self, view_id: &str) {
+        let Some(view) = self
+            .saved_views
+            .iter()
+            .find(|view| view.id == view_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.saved_view_edit = Some(SavedViewEditState {
+            kind: SavedViewEditKind::Rename,
+            view_id: Some(view.id),
+            revision: view.revision,
+            definition: None,
+        });
+        self.saved_view_name_edit.replace_text(view.name);
+        self.dialog = Some(DialogKind::SavedViewEditor);
+    }
+
+    pub fn open_saved_view_delete(&mut self, view_id: &str) {
+        let Some(view) = self
+            .saved_views
+            .iter()
+            .find(|view| view.id == view_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.saved_view_edit = Some(SavedViewEditState {
+            kind: SavedViewEditKind::Delete,
+            view_id: Some(view.id),
+            revision: view.revision,
+            definition: None,
+        });
+        self.saved_view_name_edit.replace_text(view.name);
+        self.dialog = Some(DialogKind::SavedViewEditor);
     }
 
     pub fn apply_saved_view(&mut self, view_id: &str) {
