@@ -55,6 +55,27 @@ fn remove_notification_audio(state: &mut AppState) {
     state.status_note = Some("Removing custom notification audio…".into());
 }
 
+fn preview_fact(key: &'static str, label: &'static str, value: String, theme: &Emc2Theme) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, 500.0).lh(15.0))
+                .color(theme.text_secondary),
+        )
+        .child(
+            text(value)
+                .font(TextStyle::new(12.0, 400.0).lh(15.0))
+                .color(theme.text)
+                .align(rune::Align::End)
+                .wrap(),
+        )
+}
+
 pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let prefs = &state.notifications;
     let position_index = match prefs.position {
@@ -340,7 +361,10 @@ pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &K
                             Button::new("Preview notification")
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press(|s: &mut AppState| crate::notifications::preview_notification(s))
+                                .on_press(|s: &mut AppState| {
+                                    settings_ui_mut(|ui| ui.notification_preview_open = true);
+                                    crate::notifications::preview_notification(s);
+                                })
                                 .build(kit)
                                 .key("preview-notification-button"),
                         )
@@ -362,38 +386,119 @@ pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &K
                                 .key("reset-notification-defaults-button"),
                         ),
                 ),
-                row().key("notification-preview-summary").w_full().child(
-                    text(if prefs.new_mail || prefs.desktop {
-                        format!(
-                            "In-app {} · Desktop {} · Sound {} · Details {}",
-                            if prefs.new_mail { "on" } else { "off" },
-                            if prefs.desktop { "on" } else { "off" },
-                            match prefs.sound {
-                                emc2_core::NotificationSound::System => "system default",
-                                emc2_core::NotificationSound::Off => "off",
-                                emc2_core::NotificationSound::Custom => "custom audio",
-                            },
-                            if state.privacy_mode {
-                                "hidden by privacy mode".to_string()
+                col()
+                    .key("notification-preview-summary")
+                    .w_full()
+                    .gap(6.0)
+                    .child(if settings_ui(|ui| ui.notification_preview_open) {
+                        let sample = emc2_core::Mail::new(
+                            "sample",
+                            "",
+                            "sample",
+                            "Sample sender",
+                            "sample@example.com",
+                            "you@example.com",
+                            "Sample subject",
+                            "A short sample email preview.",
+                            "",
+                            0,
+                        );
+                        let details = if state.privacy_mode {
+                            "Hidden by privacy mode".into()
+                        } else {
+                            [
+                                prefs.sender.then_some("Sender"),
+                                prefs.subject.then_some("Subject"),
+                                prefs.preview.then_some("Preview"),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                        };
+                        col()
+                            .key("notification-preview-settings")
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                text(if prefs.new_mail || prefs.desktop {
+                                    "New-mail preview"
+                                } else {
+                                    "New-mail notifications are off"
+                                })
+                                .font(TextStyle::new(12.5, 650.0).lh(16.0))
+                                .color(theme.text),
+                            )
+                            .child(if prefs.new_mail || prefs.desktop {
+                                description_text(
+                                    emc2_core::mail_notice((&sample).into(), prefs, state.privacy_mode),
+                                    theme,
+                                )
+                                .key("notification-preview-sample")
                             } else {
-                                [
-                                    prefs.sender.then_some("sender"),
-                                    prefs.subject.then_some("subject"),
-                                    prefs.preview.then_some("preview"),
-                                ]
-                                .into_iter()
-                                .flatten()
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                            }
-                        )
+                                col().key("notification-preview-sample-absent")
+                            })
+                            .child(preview_fact(
+                                "notification-preview-in-app",
+                                "In-app",
+                                if prefs.new_mail {
+                                    format!(
+                                        "{} · {}",
+                                        match prefs.position {
+                                            emc2_core::NotificationPosition::BottomRight => "bottom right",
+                                            emc2_core::NotificationPosition::BottomCenter => "bottom center",
+                                            emc2_core::NotificationPosition::TopRight => "top right",
+                                        },
+                                        if prefs.duration_ms == 0 {
+                                            "until dismissed".into()
+                                        } else {
+                                            format!("{} seconds", prefs.duration_ms / 1000)
+                                        }
+                                    )
+                                } else {
+                                    "Off".into()
+                                },
+                                theme,
+                            ))
+                            .child(preview_fact(
+                                "notification-preview-desktop",
+                                "Desktop",
+                                if prefs.desktop { "On".into() } else { "Off".into() },
+                                theme,
+                            ))
+                            .child(preview_fact(
+                                "notification-preview-sound",
+                                "Sound",
+                                if !prefs.new_mail && !prefs.desktop || prefs.sound == emc2_core::NotificationSound::Off {
+                                    "Off".into()
+                                } else if prefs.sound == emc2_core::NotificationSound::Custom {
+                                    "Custom audio".into()
+                                } else {
+                                    "System default".into()
+                                },
+                                theme,
+                            ))
+                            .child(preview_fact(
+                                "notification-preview-details",
+                                "Details",
+                                if details.is_empty() { "Hidden".into() } else { details },
+                                theme,
+                            ))
+                            .child(preview_fact(
+                                "notification-preview-open-email",
+                                "Open email",
+                                if prefs.open_mail { "On".into() } else { "Off".into() },
+                                theme,
+                            ))
+                            .child(preview_fact(
+                                "notification-preview-confirmations",
+                                "Confirmations",
+                                if prefs.confirmations { "On".into() } else { "Off".into() },
+                                theme,
+                            ))
                     } else {
-                        "New-mail notifications are off".to_string()
-                    })
-                    .font(TextStyle::new(11.5, 450.0).lh(15.0))
-                    .color(theme.text_secondary)
-                    .wrap(),
-                ),
+                        col().key("notification-preview-settings-absent")
+                    }),
             ],
         ))
 }

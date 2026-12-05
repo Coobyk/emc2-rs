@@ -58,6 +58,7 @@ struct SettingsUiState {
     rename_revealed: bool,
     phone_help_open: bool,
     notification_audio_help_open: bool,
+    notification_preview_open: bool,
     notification_audio_error: Option<String>,
     selected_template: Option<String>,
     selected_signature_account: Option<String>,
@@ -100,6 +101,10 @@ fn settings_ui<R>(f: impl FnOnce(&SettingsUiState) -> R) -> R {
 
 fn settings_ui_mut<R>(f: impl FnOnce(&mut SettingsUiState) -> R) -> R {
     SETTINGS_UI.with(|ui| f(&mut ui.borrow_mut()))
+}
+
+pub(crate) fn reset_settings_ui() {
+    settings_ui_mut(|ui| *ui = SettingsUiState::default());
 }
 
 pub(crate) fn set_notification_audio_error(error: Option<String>) {
@@ -894,6 +899,27 @@ mod tests {
                 .iter()
                 .any(|command| matches!(command, BackendCommand::RemoveNotificationSound))
         );
+    }
+
+    #[test]
+    fn notification_preview_details_appear_only_after_preview() {
+        let mut rt = runtime_for(SettingsSection::Notifications);
+        rt.frame(0.0);
+        assert!(rt.find("notification-preview-settings-absent").is_some());
+        assert!(rt.find("notification-preview-sample").is_none());
+        click_key(&mut rt, "preview-notification-button");
+        for key in [
+            "notification-preview-settings",
+            "notification-preview-sample",
+            "notification-preview-in-app",
+            "notification-preview-desktop",
+            "notification-preview-sound",
+            "notification-preview-details",
+            "notification-preview-open-email",
+            "notification-preview-confirmations",
+        ] {
+            assert_key(&mut rt, key);
+        }
     }
 
     #[test]

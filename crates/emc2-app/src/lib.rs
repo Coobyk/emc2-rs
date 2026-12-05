@@ -213,6 +213,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn close_settings_action(state: &mut AppState) {
+    settings::reset_settings_ui();
     state.close_settings();
 }
 
