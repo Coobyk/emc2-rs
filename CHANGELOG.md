@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- In-app-only system notification sound now produces a short native fallback tone when desktop notifications are disabled, instead of being silent; desktop notifications still use the operating-system notification sound.
 - About settings now use the original sync, closing, notification, archive, snooze and disconnect explanations, removing stale native-shell wording that incorrectly said notification scheduling was unavailable.
 - AI and agent settings now keep low-level MCP connection controls behind the original collapsed “Connection controls” disclosure instead of always showing endpoint and token management beside assistant setup.
 - Sorting and connection settings now mirror the Electron disclosure behavior more closely: sorting details are collapsed behind a summary, autopilot precedes sender rules, rule rows use the original destination/provenance/relevance wording, and Google setup plus sorting keys are hidden until their details row is opened.

@@ -199,8 +199,10 @@ pretending parity:
   interactions are still not proven pixel- or timing-exact.
 - Custom notification audio import, private storage, playback and reset are
   implemented. Desktop notification clicks show/focus the native window through
-  activation tokens or notification links and can open locally cached mail;
-  platform-specific visual presentation is still not proven pixel-exact.
+  activation tokens or notification links and can open locally cached mail.
+  In-app-only system sound uses a synthesized fallback tone when desktop
+  notifications are disabled; the operating-system bell timbre and visual
+  presentation are still not proven pixel- or sound-exact.
 - Workspace backup export and import are manual in the original app too;
   the wired UI flow is covered by synthetic tests rather than an installed
   or real-account verification.

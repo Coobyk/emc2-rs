@@ -132,6 +132,60 @@ pub fn remove_notification_sound(profile_dir: &Path) -> Result<(), String> {
     }
 }
 
+fn system_beep_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 44_100;
+    const SAMPLES: usize = 5_292;
+    const DATA_BYTES: u32 = (SAMPLES * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + DATA_BYTES as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + DATA_BYTES).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    bytes.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    bytes.extend_from_slice(&2_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&DATA_BYTES.to_le_bytes());
+    for index in 0..SAMPLES {
+        let progress = index as f32 / (SAMPLES - 1) as f32;
+        let attack = (progress / 0.08).min(1.0);
+        let release = ((1.0 - progress) / 0.28).min(1.0);
+        let envelope = attack.min(release);
+        let phase = index as f32 * 880.0 * std::f32::consts::TAU / SAMPLE_RATE as f32;
+        let sample = (phase.sin() * envelope * 0.24 * i16::MAX as f32) as i16;
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+fn system_beep_path() -> Option<PathBuf> {
+    let path = std::env::temp_dir().join("emc2-system-notification.wav");
+    let expected_len = 44 + 5_292 * 2;
+    if std::fs::metadata(&path)
+        .map(|metadata| metadata.len() as usize == expected_len)
+        .unwrap_or(false)
+    {
+        return Some(path);
+    }
+    std::fs::write(&path, system_beep_wav()).ok().map(|_| path)
+}
+
+fn play_system_notification_sound(state: &mut AppState) {
+    let Some(path) = system_beep_path() else {
+        return;
+    };
+    if let Some(player) = state.notification_sound_player.take() {
+        player.pause();
+    }
+    let player = rune::Player::audio(path);
+    player.play();
+    state.notification_sound_player = Some(player);
+    state.notification_sound_started_at = Some(Instant::now());
+}
+
 fn play_custom_notification_sound(state: &mut AppState) {
     if state.notifications.sound != NotificationSound::Custom || !state.custom_notification_sound {
         return;
@@ -157,6 +211,11 @@ fn play_notification_sound(state: &mut AppState) {
         && (state.notifications.new_mail || state.notifications.desktop)
     {
         play_custom_notification_sound(state);
+    } else if state.notifications.sound == NotificationSound::System
+        && state.notifications.new_mail
+        && !state.notifications.desktop
+    {
+        play_system_notification_sound(state);
     }
 }
 
@@ -368,6 +427,18 @@ mod tests {
     };
     use emc2_core::{OutboxState, OutboxStatus};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn system_beep_fallback_is_a_valid_small_wav() {
+        let wav = super::system_beep_wav();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize + 8,
+            wav.len()
+        );
+        assert!(wav.len() < 16_000);
+    }
 
     fn entry(id: &str, scheduled_for: i64, review: bool) -> OutboxStatus {
         OutboxStatus {
