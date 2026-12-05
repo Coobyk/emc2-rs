@@ -658,6 +658,88 @@ pub fn provider_search_plan(query: &str) -> Result<ProviderSearchPlan, String> {
     Ok(ProviderSearchPlan { terms, device_only })
 }
 
+pub const PROVIDER_SEARCH_LIMIT: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSearchMailbox {
+    Archive,
+    All,
+    Sent,
+}
+
+impl ProviderSearchMailbox {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Archive => "Archive",
+            Self::All => "All Mail",
+            Self::Sent => "Sent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSearchSource {
+    Gmail,
+    Imap,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderSearchResult {
+    pub account_id: String,
+    pub source: ProviderSearchSource,
+    pub limit: usize,
+    pub examined: usize,
+    pub imported: usize,
+    pub complete: bool,
+    pub mailboxes: Vec<ProviderSearchMailbox>,
+    pub narrowed: Vec<&'static str>,
+}
+
+pub fn provider_search_coverage(result: &ProviderSearchResult) -> String {
+    let label = if result.source == ProviderSearchSource::Gmail {
+        "Gmail search".to_string()
+    } else if result.mailboxes.is_empty() {
+        "IMAP search".to_string()
+    } else {
+        format!(
+            "IMAP search of {}",
+            result
+                .mailboxes
+                .iter()
+                .map(|mailbox| mailbox.label())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )
+    };
+    let coverage = if result.examined == 0 && result.complete {
+        format!("{label}: no matches.")
+    } else if result.complete {
+        format!(
+            "{label}: all {} {}, {} new.",
+            result.examined,
+            if result.examined == 1 {
+                "match"
+            } else {
+                "matches"
+            },
+            result.imported
+        )
+    } else {
+        format!(
+            "{label}, first {} matches, {} new. More remain on the server.",
+            result.examined, result.imported
+        )
+    };
+    if result.narrowed.is_empty() {
+        coverage
+    } else {
+        format!(
+            "{coverage} Applied after import: {}.",
+            result.narrowed.join(", ")
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MailSearchMatchKind {
@@ -872,6 +954,39 @@ mod tests {
                 .any(|term| matches!(term, ProviderSearchTerm::Read { read: false }))
         );
         assert!(provider_search_plan("account:owner@example.com").is_err());
+    }
+
+    #[test]
+    fn provider_search_coverage_names_scope_imports_and_narrowing() {
+        let mut result = ProviderSearchResult {
+            account_id: "a".into(),
+            source: ProviderSearchSource::Imap,
+            limit: PROVIDER_SEARCH_LIMIT,
+            examined: 2,
+            imported: 1,
+            complete: true,
+            mailboxes: vec![ProviderSearchMailbox::Archive, ProviderSearchMailbox::Sent],
+            narrowed: vec!["is:pinned"],
+        };
+        assert_eq!(
+            provider_search_coverage(&result),
+            "IMAP search of Archive and Sent: all 2 matches, 1 new. Applied after import: is:pinned."
+        );
+        result.examined = 0;
+        result.imported = 0;
+        result.narrowed.clear();
+        assert_eq!(
+            provider_search_coverage(&result),
+            "IMAP search of Archive and Sent: no matches."
+        );
+        result.source = ProviderSearchSource::Gmail;
+        result.mailboxes.clear();
+        result.examined = 100;
+        result.complete = false;
+        assert_eq!(
+            provider_search_coverage(&result),
+            "Gmail search, first 100 matches, 0 new. More remain on the server."
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Mail search now supports the Electron provider-history action inside the filter popover when exactly one account is selected: explicit Gmail/IMAP older-mail search, up to 100 matches, encrypted import of uncached results, exact coverage/operator-narrowing copy, cancellation and query/account-change invalidation.
 - Contacts now support adding, editing, confirmed deletion and recent-recipient removal in the native workspace, using encrypted account-scoped contact writes and the original single-line/name/address validation.
 - Contacts now support the Electron CSV/vCard import flow: provider export guidance, privacy-safe destination selection, strict UTF-8 file preview, changed-name review/update choice, revision-checked encrypted application, conflict repreview and exact completion counts.
 - Saved views now support the full Electron command flow: save the current search/filter/sort state from the toolbar or Commands, open, rename and delete saved views with exact name/definition validation, revision-checked encrypted persistence, privacy-masked command names and unavailable account/label handling.

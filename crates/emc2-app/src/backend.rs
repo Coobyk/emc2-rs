@@ -11,10 +11,11 @@ use emc2_core::{
     AgentProposalStatus, CalendarEvent, CalendarEventSource, Commitment, ComposePreferences, Draft,
     DraftAttachment, DraftContent, Mail, MailContentNode, MailDirection, MailHandled,
     MailHandledBy, McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project,
-    ProjectDecision, RecentRecipient, Rule, SavedContact, SavedView, SendPayload, StoredAccount,
-    SyncFailure, SyncFailureKind, SyncFailurePhase, SyncStatus, apply_sort_decision,
-    correspondents, embedded_attachment, image_source, inbox_autopilot_action,
-    jev_provider_metadata, jev_provider_of, parse_mail_content, sort_mail_local,
+    ProjectDecision, ProviderSearchResult, ProviderSearchSource, RecentRecipient, Rule,
+    SavedContact, SavedView, SendPayload, StoredAccount, SyncFailure, SyncFailureKind,
+    SyncFailurePhase, SyncStatus, apply_sort_decision, correspondents, embedded_attachment,
+    image_source, inbox_autopilot_action, jev_provider_metadata, jev_provider_of,
+    parse_mail_content, sort_mail_local,
 };
 use emc2_mail::agent::approve_agent_proposal;
 use emc2_mail::ai_sort::JevSortClient;
@@ -295,6 +296,11 @@ pub enum BackendEvent {
         result: emc2_core::OpenCodeSetupResult,
     },
     UpdateCheckFinished(emc2_core::updates::UpdateCheckStatus),
+    ProviderSearchFinished {
+        key: String,
+        cancelled: bool,
+        result: Result<ProviderSearchResult, String>,
+    },
     Notice {
         kind: ToastKind,
         message: String,
@@ -492,6 +498,23 @@ impl MailTransport for ProviderDispatch {
         })
     }
 
+    fn search_provider<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        plan: emc2_core::ProviderSearchPlan,
+        limit: usize,
+        known: emc2_mail::provider::ProviderSearchKnown,
+        cancel: Arc<AtomicBool>,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::provider::ProviderSearchFetch>>
+    {
+        Box::pin(async move {
+            let transport = self.for_account(account);
+            transport
+                .search_provider(account, plan, limit, known, cancel)
+                .await
+        })
+    }
+
     fn send_message<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -661,6 +684,23 @@ impl MailTransport for SerializingTransport {
         Box::pin(async move {
             let _permit = self.gate.lock().await;
             self.inner.retrieve_attachment(account, mail, file).await
+        })
+    }
+
+    fn search_provider<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        plan: emc2_core::ProviderSearchPlan,
+        limit: usize,
+        known: emc2_mail::provider::ProviderSearchKnown,
+        cancel: Arc<AtomicBool>,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::provider::ProviderSearchFetch>>
+    {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner
+                .search_provider(account, plan, limit, known, cancel)
+                .await
         })
     }
 
@@ -889,6 +929,7 @@ impl BackendBridge {
                         key_source,
                         commands: worker_commands,
                         attachment_downloads: BTreeMap::new(),
+                        provider_search_cancel: None,
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -1651,6 +1692,7 @@ struct BackendWorker {
     key_source: Option<KeySource>,
     commands: tokio_mpsc::UnboundedSender<BackendCommand>,
     attachment_downloads: BTreeMap<String, watch::Sender<bool>>,
+    provider_search_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl BackendWorker {
@@ -1695,6 +1737,19 @@ impl BackendWorker {
                     let _ = cancel.send(true);
                 }
                 Ok(())
+            }
+            BackendCommand::SearchProvider { account_id, query } => {
+                self.start_provider_search(account_id, query)
+            }
+            BackendCommand::CancelProviderSearch => {
+                if let Some(cancel) = &self.provider_search_cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            BackendCommand::ProviderSearchTaskSettled => {
+                self.provider_search_cancel = None;
+                return;
             }
             BackendCommand::AttachmentDownloadTaskSettled { key } => {
                 self.attachment_downloads.remove(&key);
@@ -2166,6 +2221,143 @@ impl BackendWorker {
         // Canonical snapshots are the correction mechanism for optimistic UI
         // state, including after a provider action is refused or fails.
         self.publish_snapshot();
+    }
+
+    fn start_provider_search(
+        &mut self,
+        account_id: String,
+        query: String,
+    ) -> Result<(), BackendError> {
+        let plan = emc2_core::provider_search_plan(&query).map_err(BackendError::new)?;
+        let account = self
+            .store
+            .list_accounts()
+            .map_err(BackendError::from)?
+            .into_iter()
+            .find(|account| account.account.id == account_id)
+            .ok_or_else(|| BackendError::new("Choose an account to search older mail."))?;
+        if let Some(cancel) = self.provider_search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.provider_search_cancel = Some(Arc::clone(&cancel));
+        let key = format!(
+            "{account_id}
+{query}"
+        );
+        let store = Arc::clone(&self.store);
+        let service = Arc::clone(&self.service);
+        let snapshots = Arc::clone(&self.snapshots);
+        let sink = self.sink.clone();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let key_for_task = key.clone();
+            let cancel_for_task = Arc::clone(&cancel);
+            let result = BackendWorker::run_provider_search(
+                store.clone(),
+                service,
+                account,
+                plan,
+                cancel_for_task,
+            )
+            .await;
+            let cancelled = cancel.load(Ordering::Relaxed)
+                || result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.to_string() == "cancelled");
+            publish_state_snapshot(&store, &snapshots);
+            let _ = commands.send(BackendCommand::ProviderSearchTaskSettled);
+            sink.emit(BackendEvent::ProviderSearchFinished {
+                key: key_for_task,
+                cancelled,
+                result: result.map_err(|error| error.to_string()),
+            });
+        });
+        Ok(())
+    }
+
+    async fn run_provider_search(
+        store: Arc<MailStore>,
+        service: Arc<MailService>,
+        account: StoredAccount,
+        plan: emc2_core::ProviderSearchPlan,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<ProviderSearchResult, BackendError> {
+        let cached = store.list_mails().map_err(BackendError::from)?;
+        let ids: HashSet<String> = cached
+            .iter()
+            .filter(|mail| mail.account_id == account.account.id)
+            .map(|mail| mail.id.clone())
+            .collect();
+        let message_ids: HashSet<String> = cached
+            .iter()
+            .filter(|mail| mail.account_id == account.account.id)
+            .filter_map(|mail| mail.message_id.clone())
+            .collect();
+        let known: emc2_mail::provider::ProviderSearchKnown = Arc::new(move |id, message_id| {
+            ids.contains(id) || message_id.is_some_and(|value| message_ids.contains(value))
+        });
+        let fetched = service
+            .transport()
+            .search_provider(
+                &account,
+                plan,
+                emc2_core::PROVIDER_SEARCH_LIMIT,
+                known,
+                Arc::clone(&cancel),
+            )
+            .await
+            .map_err(BackendError::new)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(BackendError::new("cancelled"));
+        }
+        let unchanged = store
+            .list_accounts()
+            .map_err(BackendError::from)?
+            .into_iter()
+            .any(|current| current == account);
+        if !unchanged {
+            return Err(BackendError::new(
+                "Account changed during search. Nothing was imported.",
+            ));
+        }
+        let rules = store.list_rules().map_err(BackendError::from)?;
+        let mut imported = 0usize;
+        for mut mail in fetched.messages {
+            if store
+                .get_mail(&mail.id)
+                .map_err(BackendError::from)?
+                .is_some()
+            {
+                continue;
+            }
+            mail.archived = !mail
+                .label_ids
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|label| label == "INBOX");
+            mail.snoozed_until = None;
+            let decision = sort_mail_local(&mail, &rules);
+            apply_sort_decision(&mut mail, &decision);
+            store.upsert_synced_mail(&mail).map_err(BackendError::new)?;
+            imported += 1;
+        }
+        Ok(ProviderSearchResult {
+            account_id: account.account.id.clone(),
+            source: if account.account.provider == emc2_core::Provider::Gmail {
+                ProviderSearchSource::Gmail
+            } else {
+                ProviderSearchSource::Imap
+            },
+            limit: emc2_core::PROVIDER_SEARCH_LIMIT,
+            examined: fetched.examined,
+            imported,
+            complete: fetched.complete,
+            mailboxes: fetched.mailboxes,
+            narrowed: fetched.narrowed,
+        })
     }
 
     fn start_attachment_download(
@@ -5589,7 +5781,8 @@ mod tests {
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
-                | BackendEvent::EventInvitationFinished(_) => {}
+                | BackendEvent::EventInvitationFinished(_)
+                | BackendEvent::ProviderSearchFinished { .. } => {}
             }
         }
         assert!(saw_connect);
@@ -5722,7 +5915,8 @@ mod tests {
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
-                | BackendEvent::EventInvitationFinished(_) => {}
+                | BackendEvent::EventInvitationFinished(_)
+                | BackendEvent::ProviderSearchFinished { .. } => {}
             }
         }
 
@@ -6003,7 +6197,8 @@ mod tests {
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
-                | BackendEvent::EventInvitationFinished(_) => {}
+                | BackendEvent::EventInvitationFinished(_)
+                | BackendEvent::ProviderSearchFinished { .. } => {}
             }
         }
 
@@ -6084,7 +6279,8 @@ mod tests {
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
-                | BackendEvent::EventInvitationFinished(_) => {}
+                | BackendEvent::EventInvitationFinished(_)
+                | BackendEvent::ProviderSearchFinished { .. } => {}
             }
         }
 
@@ -6504,7 +6700,8 @@ mod tests {
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
                 | BackendEvent::ContactImportFinished { .. }
-                | BackendEvent::EventInvitationFinished(_) => {}
+                | BackendEvent::EventInvitationFinished(_)
+                | BackendEvent::ProviderSearchFinished { .. } => {}
             }
         }
 

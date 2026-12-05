@@ -1,14 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use emc2_core::{
-    DraftAttachment, DraftContent, GmailLabel, GmailLabelType, Mail, MailAttachment, Provider,
+    DraftAttachment, DraftContent, GmailLabel, GmailLabelType, Mail, MailAttachment, MailDirection,
+    Provider, ProviderSearchMailbox, ProviderSearchPlan, ProviderSearchTerm, ProviderTextField,
     StoredAccount,
 };
 use futures_util::StreamExt;
@@ -574,6 +576,89 @@ pub struct RemoteMoveIdentity {
     pub mailbox: Option<emc2_core::MailMailbox>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderSearchFetch {
+    pub messages: Vec<Mail>,
+    pub examined: usize,
+    pub complete: bool,
+    pub narrowed: Vec<&'static str>,
+    pub mailboxes: Vec<ProviderSearchMailbox>,
+}
+
+pub type ProviderSearchKnown = Arc<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
+
+fn provider_search_cancelled(cancel: &AtomicBool) -> MailResult<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(MailError::InvalidInput("cancelled".into()))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn gmail_search_query(plan: &ProviderSearchPlan) -> (String, Vec<&'static str>) {
+    let mut narrowed: Vec<&'static str> = plan
+        .device_only
+        .iter()
+        .map(|term| match term {
+            emc2_core::DeviceOnlySearchTerm::Account => "account:",
+            emc2_core::DeviceOnlySearchTerm::Pinned => "is:pinned",
+        })
+        .collect();
+    let mut parts = Vec::new();
+    for term in &plan.terms {
+        match term {
+            ProviderSearchTerm::Read { read } => {
+                parts.push(if *read {
+                    "is:read".into()
+                } else {
+                    "is:unread".into()
+                });
+            }
+            ProviderSearchTerm::Date { edge, at } => {
+                let seconds = at / 1000;
+                parts.push(match edge {
+                    emc2_core::ProviderDateEdge::After => format!("after:{}", seconds - 1),
+                    emc2_core::ProviderDateEdge::Before => format!("before:{seconds}"),
+                });
+            }
+            ProviderSearchTerm::Text {
+                field,
+                value,
+                exclude,
+            } => {
+                let value = format!("\"{value}\"");
+                if *field == ProviderTextField::Body {
+                    if !narrowed.contains(&"body:") {
+                        narrowed.push("body:");
+                    }
+                    if !exclude {
+                        parts.push(value);
+                    }
+                } else if *field == ProviderTextField::To {
+                    if *exclude {
+                        parts.push(format!("-to:{value}"));
+                        parts.push(format!("-cc:{value}"));
+                    } else {
+                        parts.push(format!("{{to:{value} cc:{value}}}"));
+                    }
+                } else {
+                    let prefix = match field {
+                        ProviderTextField::Any => "",
+                        ProviderTextField::From => "from:",
+                        ProviderTextField::Subject => "subject:",
+                        ProviderTextField::To | ProviderTextField::Body => unreachable!(),
+                    };
+                    parts.push(format!(
+                        "{}{prefix}{value}",
+                        if *exclude { "-" } else { "" }
+                    ));
+                }
+            }
+        }
+    }
+    (parts.join(" "), narrowed)
+}
+
 /// Shared contract used by live providers and completely synthetic tests.
 pub trait MailTransport: Send + Sync {
     fn sync_inbox<'a>(
@@ -645,6 +730,20 @@ pub trait MailTransport: Send + Sync {
         Box::pin(async move {
             Err(MailError::Unavailable(
                 "This provider cannot retrieve message attachments.".into(),
+            ))
+        })
+    }
+    fn search_provider<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _plan: ProviderSearchPlan,
+        _limit: usize,
+        _known: ProviderSearchKnown,
+        _cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<ProviderSearchFetch>> {
+        Box::pin(async move {
+            Err(MailError::Unavailable(
+                "This provider cannot search older mail.".into(),
             ))
         })
     }
@@ -1310,6 +1409,72 @@ fn confirm_imap_message_in_mailbox(
     })
 }
 
+fn imap_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn imap_date(at: i64, offset_days: i64) -> MailResult<String> {
+    let date = chrono::DateTime::from_timestamp_millis(at)
+        .ok_or_else(|| MailError::InvalidInput("search date is unavailable".into()))?
+        .date_naive()
+        + chrono::Duration::days(offset_days);
+    Ok(date.format("%d-%b-%Y").to_string())
+}
+
+pub fn imap_search_query(plan: &ProviderSearchPlan) -> MailResult<(String, Vec<&'static str>)> {
+    let narrowed: Vec<&'static str> = plan
+        .device_only
+        .iter()
+        .map(|term| match term {
+            emc2_core::DeviceOnlySearchTerm::Account => "account:",
+            emc2_core::DeviceOnlySearchTerm::Pinned => "is:pinned",
+        })
+        .collect();
+    let mut parts = Vec::new();
+    for term in &plan.terms {
+        match term {
+            ProviderSearchTerm::Read { read } => {
+                parts.push(if *read {
+                    "SEEN".into()
+                } else {
+                    "UNSEEN".into()
+                });
+            }
+            ProviderSearchTerm::Date { edge, at } => {
+                parts.push(match edge {
+                    emc2_core::ProviderDateEdge::After => format!("SINCE {}", imap_date(*at, -1)?),
+                    emc2_core::ProviderDateEdge::Before => format!("BEFORE {}", imap_date(*at, 1)?),
+                });
+            }
+            ProviderSearchTerm::Text {
+                field,
+                value,
+                exclude,
+            } => {
+                let value = imap_quote(value);
+                let matched = match field {
+                    ProviderTextField::Any => format!("TEXT {value}"),
+                    ProviderTextField::From => format!("FROM {value}"),
+                    ProviderTextField::Subject => format!("SUBJECT {value}"),
+                    ProviderTextField::Body => format!("BODY {value}"),
+                    ProviderTextField::To => format!("OR TO {value} CC {value}"),
+                };
+                parts.push(if *exclude {
+                    format!("NOT {matched}")
+                } else {
+                    matched
+                });
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(MailError::InvalidInput(
+            "Add a search term the provider can match.".into(),
+        ));
+    }
+    Ok((parts.join(" "), narrowed))
+}
+
 pub struct ImapSmtpTransport;
 impl ImapSmtpTransport {
     pub fn new() -> Self {
@@ -1448,6 +1613,191 @@ impl MailTransport for ImapSmtpTransport {
             .map_err(|_| MailError::Join)?
         })
     }
+    fn search_provider<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        plan: ProviderSearchPlan,
+        limit: usize,
+        known: ProviderSearchKnown,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<ProviderSearchFetch>> {
+        Box::pin(async move {
+            let account = account.clone();
+            tokio::task::spawn_blocking(move || {
+                let (query, narrowed) = imap_search_query(&plan)?;
+                provider_search_cancelled(&cancel)?;
+                let mut session = imap_session(&account)?;
+                let result = (|| {
+                    let folders = mailbox_infos(&mut session)?;
+                    let declared = |attribute: &str| {
+                        let matches: Vec<&MailboxInfo> = folders
+                            .iter()
+                            .filter(|folder| {
+                                folder.selectable()
+                                    && folder.has_attribute(attribute)
+                                    && !folder.name.eq_ignore_ascii_case("INBOX")
+                            })
+                            .collect();
+                        (matches.len() == 1).then(|| matches[0].name.clone())
+                    };
+                    let roles: Vec<(ProviderSearchMailbox, &str)> =
+                        if account.account.provider == Provider::GmailImap {
+                            vec![(ProviderSearchMailbox::All, "\\all")]
+                        } else {
+                            vec![
+                                (ProviderSearchMailbox::Archive, "\\archive"),
+                                (ProviderSearchMailbox::Sent, "\\sent"),
+                            ]
+                        };
+                    let boxes: Vec<(ProviderSearchMailbox, String)> = roles
+                        .into_iter()
+                        .filter_map(|(role, attribute)| {
+                            declared(attribute).map(|path| (role, path))
+                        })
+                        .collect();
+                    if boxes.is_empty() {
+                        return Err(MailError::Unavailable(
+                            "This account declares no archive or Sent folder to search.".into(),
+                        ));
+                    }
+                    let mut messages = Vec::new();
+                    let mut examined = 0usize;
+                    let mut complete = true;
+                    let mut searched = Vec::new();
+                    let mut seen_message_ids = HashSet::new();
+                    for (role, path) in boxes {
+                        if examined >= limit {
+                            complete = false;
+                            break;
+                        }
+                        provider_search_cancelled(&cancel)?;
+                        let mailbox = select_mailbox(&mut session, &path)?;
+                        let validity = mailbox
+                            .uid_validity
+                            .ok_or_else(|| {
+                                MailError::Unavailable("IMAP UIDVALIDITY unavailable".into())
+                            })?
+                            .to_string();
+                        searched.push(role);
+                        let found = session.uid_search(&query).map_err(MailError::transport)?;
+                        let mut newest: Vec<u32> =
+                            found.into_iter().filter(|uid| *uid > 0).collect();
+                        newest.sort_unstable_by(|a, b| b.cmp(a));
+                        let remaining = limit - examined;
+                        let chosen: Vec<u32> = newest.iter().copied().take(remaining).collect();
+                        if chosen.len() < newest.len() {
+                            complete = false;
+                        }
+                        examined += chosen.len();
+                        let prefix = if role == ProviderSearchMailbox::Sent {
+                            "sent"
+                        } else {
+                            "mailbox"
+                        };
+                        let encoded_path = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .encode(path.as_bytes());
+                        let remote_id =
+                            |uid: u32| format!("{prefix}:{encoded_path}:{validity}:{uid}");
+                        let mut wanted = Vec::new();
+                        for chunk in chosen.chunks(50) {
+                            provider_search_cancelled(&cancel)?;
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            let set = chunk
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let fetched = session
+                                .uid_fetch(set, "(UID ENVELOPE)")
+                                .map_err(MailError::transport)?;
+                            for fetch in fetched.iter() {
+                                let Some(uid) = fetch.uid else { continue };
+                                if !chunk.contains(&uid) {
+                                    continue;
+                                }
+                                let message_id = fetch
+                                    .envelope()
+                                    .and_then(|envelope| envelope.message_id)
+                                    .map(|value| {
+                                        String::from_utf8_lossy(value)
+                                            .trim()
+                                            .trim_matches(['<', '>'])
+                                            .to_string()
+                                    })
+                                    .filter(|value| !value.is_empty());
+                                let id = format!("{}:{}", account.account.id, remote_id(uid));
+                                if known(&id, message_id.as_deref())
+                                    || message_id
+                                        .as_ref()
+                                        .is_some_and(|value| seen_message_ids.contains(value))
+                                {
+                                    continue;
+                                }
+                                if let Some(value) = &message_id {
+                                    seen_message_ids.insert(value.clone());
+                                }
+                                wanted.push(uid);
+                            }
+                        }
+                        for chunk in wanted.chunks(10) {
+                            provider_search_cancelled(&cancel)?;
+                            let set = chunk
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let fetched = session
+                                .uid_fetch(set, "(UID FLAGS BODY.PEEK[])")
+                                .map_err(MailError::transport)?;
+                            for fetch in fetched.iter() {
+                                let Some(uid) = fetch.uid else { continue };
+                                if !chunk.contains(&uid) {
+                                    continue;
+                                }
+                                let Some(raw) = fetch.body() else {
+                                    return Err(MailError::Transport(
+                                        "Email source or identity is unavailable.".into(),
+                                    ));
+                                };
+                                let direction =
+                                    (role == ProviderSearchMailbox::Sent).then_some("sent");
+                                let mut mail = parse_raw_message(
+                                    raw,
+                                    &account.account.id,
+                                    &remote_id(uid),
+                                    direction,
+                                )?;
+                                mail.unread = !fetch
+                                    .flags()
+                                    .iter()
+                                    .any(|flag| matches!(flag, imap::types::Flag::Seen));
+                                mail.mailbox = Some(emc2_core::MailMailbox {
+                                    path: path.clone(),
+                                    uid_validity: validity.clone(),
+                                    uid: u64::from(uid),
+                                });
+                                messages.push(mail);
+                            }
+                        }
+                    }
+                    Ok(ProviderSearchFetch {
+                        messages,
+                        examined,
+                        complete,
+                        narrowed,
+                        mailboxes: searched,
+                    })
+                })();
+                let _ = session.logout();
+                result
+            })
+            .await
+            .map_err(|_| MailError::Join)?
+        })
+    }
+
     fn retrieve_attachment<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1745,6 +2095,8 @@ struct TokenResponse {
 #[derive(Deserialize)]
 struct GmailList {
     messages: Option<Vec<GmailId>>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
 }
 #[derive(Deserialize)]
 struct GmailId {
@@ -2562,6 +2914,120 @@ impl MailTransport for GmailTransport {
             Ok(output)
         })
     }
+    fn search_provider<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        plan: ProviderSearchPlan,
+        limit: usize,
+        known: ProviderSearchKnown,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<ProviderSearchFetch>> {
+        Box::pin(async move {
+            let (q, narrowed) = gmail_search_query(&plan);
+            let token = self.access_token(account).await?;
+            let mut ids = Vec::<String>::new();
+            let mut pages = HashSet::<Option<String>>::new();
+            let mut page_token: Option<String> = None;
+            loop {
+                if pages.contains(&page_token) || pages.len() >= limit {
+                    return Err(MailError::rejected(
+                        "Gmail search exceeded its retrieval bound.",
+                    ));
+                }
+                pages.insert(page_token.clone());
+                provider_search_cancelled(&cancel)?;
+                let mut url = Url::parse("https://gmail.googleapis.com/gmail/v1/users/me/messages")
+                    .map_err(MailError::transport)?;
+                {
+                    let mut query = url.query_pairs_mut();
+                    query.append_pair("q", &q);
+                    query.append_pair("maxResults", &(limit - ids.len()).max(1).to_string());
+                    if let Some(page) = &page_token {
+                        query.append_pair("pageToken", page);
+                    }
+                }
+                let page: GmailList = self.get_json(&token, url.to_string()).await?;
+                let items = page.messages.unwrap_or_default();
+                if items.len() > limit - ids.len() {
+                    return Err(MailError::rejected(
+                        "Gmail search exceeded its retrieval bound.",
+                    ));
+                }
+                for item in items {
+                    if item.id.is_empty() || ids.contains(&item.id) {
+                        return Err(MailError::rejected(
+                            "Gmail search returned an unavailable email identity.",
+                        ));
+                    }
+                    ids.push(item.id);
+                }
+                page_token = page.next_page_token;
+                if page_token.is_none() || ids.len() >= limit {
+                    break;
+                }
+            }
+            let complete = page_token.is_none();
+            let missing: Vec<String> = ids
+                .iter()
+                .filter(|id| !known(&format!("{}:{id}", account.account.id), None))
+                .cloned()
+                .collect();
+            let mut messages = Vec::new();
+            for offset in (0..missing.len()).step_by(2) {
+                provider_search_cancelled(&cancel)?;
+                let batch = &missing[offset..missing.len().min(offset + 2)];
+                let reads = batch.iter().map(|id| {
+                    let token = token.clone();
+                    async move {
+                    let detail: GmailMessage = self
+                        .get_json(
+                            &token,
+                            format!(
+                                "https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}?format=raw"
+                            ),
+                        )
+                        .await?;
+                    if detail.id != *id {
+                        return Err(MailError::rejected(
+                            "Gmail search returned an unavailable email identity.",
+                        ));
+                    }
+                    let labels = detail.label_ids.unwrap_or_default();
+                    let raw = detail.raw.ok_or(MailError::Parse)?;
+                    let bytes = decode_gmail_source(&raw)?;
+                    let mut mail = parse_raw_message(
+                        &bytes,
+                        &account.account.id,
+                        id,
+                        Some("received"),
+                    )?;
+                    mail.unread = labels.iter().any(|label| label == "UNREAD");
+                    mail.thread_id = detail.thread_id.or(mail.thread_id);
+                    mail.direction = Some(if labels.iter().any(|label| label == "SENT")
+                        && !labels.iter().any(|label| label == "INBOX")
+                    {
+                        MailDirection::Sent
+                    } else {
+                        MailDirection::Received
+                    });
+                    mail.label_ids = Some(labels);
+                    Ok::<Mail, MailError>(mail)
+                    }
+                });
+                for read in futures_util::future::join_all(reads).await {
+                    messages.push(read?);
+                }
+            }
+            Ok(ProviderSearchFetch {
+                messages,
+                examined: ids.len(),
+                complete,
+                narrowed,
+                mailboxes: Vec::new(),
+            })
+        })
+    }
+
     fn sync_labels<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -2937,6 +3403,30 @@ impl MailTransport for LiveTransport {
         })
     }
 
+    fn search_provider<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        plan: ProviderSearchPlan,
+        limit: usize,
+        known: ProviderSearchKnown,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<ProviderSearchFetch>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => {
+                    inner
+                        .search_provider(account, plan, limit, known, cancel)
+                        .await
+                }
+                Self::Imap(inner) => {
+                    inner
+                        .search_provider(account, plan, limit, known, cancel)
+                        .await
+                }
+            }
+        })
+    }
+
     fn send_message<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -2971,6 +3461,7 @@ struct MockState {
     archive_error: Option<String>,
     attachment_bytes: Vec<u8>,
     move_identity: RemoteMoveIdentity,
+    provider_search_fetch: Option<ProviderSearchFetch>,
 }
 impl MockTransport {
     pub fn new() -> Self {
@@ -2983,6 +3474,7 @@ impl MockTransport {
                 archive_error: None,
                 attachment_bytes: b"synthetic attachment".to_vec(),
                 move_identity: RemoteMoveIdentity::default(),
+                provider_search_fetch: None,
             }),
         }
     }
@@ -3018,6 +3510,13 @@ impl MockTransport {
             .lock()
             .expect("mock transport lock")
             .move_identity = identity;
+    }
+
+    pub fn set_provider_search_fetch(&self, fetch: ProviderSearchFetch) {
+        self.inner
+            .lock()
+            .expect("mock transport lock")
+            .provider_search_fetch = Some(fetch);
     }
 
     pub fn calls(&self) -> Vec<MockCall> {
@@ -3138,6 +3637,29 @@ impl MailTransport for MockTransport {
             labels.sort();
             labels.dedup();
             Ok(labels)
+        })
+    }
+
+    fn search_provider<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _plan: ProviderSearchPlan,
+        _limit: usize,
+        _known: ProviderSearchKnown,
+        _cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<ProviderSearchFetch>> {
+        Box::pin(async move {
+            Ok(self
+                .state()
+                .provider_search_fetch
+                .clone()
+                .unwrap_or(ProviderSearchFetch {
+                    messages: Vec::new(),
+                    examined: 0,
+                    complete: true,
+                    narrowed: Vec::new(),
+                    mailboxes: Vec::new(),
+                }))
         })
     }
 
@@ -3654,6 +4176,35 @@ mod tests {
         assert!(!source.contains("X-Other"));
         assert!(source.contains("Attachments can be downloaded separately."));
         assert!(source.len() < 10240);
+    }
+
+    #[test]
+    fn gmail_and_imap_provider_search_queries_match_electron_translation() {
+        let plan = emc2_core::provider_search_plan(
+            "invoice from:person@example.com -subject:spam is:unread is:pinned body:secret after:2024-01-02",
+        )
+        .unwrap();
+        let (gmail, gmail_narrowed) = gmail_search_query(&plan);
+        assert!(gmail.contains("invoice"));
+        assert!(gmail.contains("from:\"person@example.com\""));
+        assert!(gmail.contains("-subject:\"spam\""));
+        assert!(gmail.contains("is:unread"));
+        assert!(gmail.contains("\"secret\""));
+        assert!(gmail.contains("after:"));
+        assert_eq!(gmail_narrowed, vec!["is:pinned", "body:"]);
+
+        let (imap, imap_narrowed) = imap_search_query(&plan).unwrap();
+        for expected in [
+            "TEXT \"invoice\"",
+            "FROM \"person@example.com\"",
+            "NOT SUBJECT \"spam\"",
+            "UNSEEN",
+            "BODY \"secret\"",
+            "SINCE ",
+        ] {
+            assert!(imap.contains(expected), "{imap} missing {expected}");
+        }
+        assert_eq!(imap_narrowed, vec!["is:pinned"]);
     }
 
     #[test]

@@ -1465,6 +1465,12 @@ pub enum BackendCommand {
     SaveContact(SavedContact),
     DeleteContact(String),
     DeleteRecentRecipient(String),
+    SearchProvider {
+        account_id: String,
+        query: String,
+    },
+    CancelProviderSearch,
+    ProviderSearchTaskSettled,
     SaveComposePreferences(ComposePreferences),
     SaveConnectionSettings {
         client_id: Option<String>,
@@ -1588,6 +1594,19 @@ pub enum BackendCommand {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProviderSearchPhase {
+    Running,
+    Done(emc2_core::ProviderSearchResult),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderSearchState {
+    pub key: String,
+    pub phase: ProviderSearchPhase,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub search_edit: TextEdit,
@@ -1596,6 +1615,7 @@ pub struct AppState {
     pub search_invalid: Option<String>,
     pub search_typos: bool,
     pub search_options_open: bool,
+    pub provider_search: Option<ProviderSearchState>,
     pub interaction: InteractionPreferences,
     pub navigation: NavigationHistory,
     pub focus_region: ShellRegion,
@@ -1804,6 +1824,7 @@ impl AppState {
             search_invalid: None,
             search_typos: false,
             search_options_open: false,
+            provider_search: None,
             interaction: InteractionPreferences::default(),
             navigation: NavigationHistory::default(),
             focus_region: ShellRegion::List,
@@ -2273,6 +2294,7 @@ impl AppState {
     }
 
     pub fn set_account_filter_nav(&mut self, account_id: Option<String>) {
+        self.forget_provider_search();
         self.route = NavRoute::Mail(MailView::Inbox);
         self.account_filter =
             account_id.filter(|id| self.accounts.iter().any(|account| account.id == *id));
@@ -2312,6 +2334,7 @@ impl AppState {
     }
 
     fn apply_navigation_location(&mut self, location: &NavigationLocation) {
+        self.forget_provider_search();
         self.route = location.route;
         self.inbox_tab = location.inbox_tab;
         self.account_filter = location
@@ -2401,6 +2424,7 @@ impl AppState {
     }
 
     pub fn apply_search_text(&mut self, text: String, record_history: bool) {
+        self.forget_provider_search();
         let entering = !text.trim().is_empty()
             && (self.search_applied.trim().is_empty() || !matches!(self.route, NavRoute::Mail(_)));
         if entering {
@@ -2449,6 +2473,51 @@ impl AppState {
         let text = text.into();
         self.search_edit.replace_text(text.clone());
         self.apply_search_text(text, false);
+    }
+
+    pub fn provider_search_key(account_id: &str, query: &str) -> String {
+        format!(
+            "{account_id}
+{query}"
+        )
+    }
+
+    pub fn start_provider_search(&mut self, account_id: &str) {
+        let query = self.search_applied.clone();
+        if query.trim().is_empty() {
+            return;
+        }
+        let key = Self::provider_search_key(account_id, &query);
+        self.provider_search = Some(ProviderSearchState {
+            key,
+            phase: ProviderSearchPhase::Running,
+        });
+        self.pending_commands.push(BackendCommand::SearchProvider {
+            account_id: account_id.into(),
+            query,
+        });
+    }
+
+    fn forget_provider_search(&mut self) {
+        if matches!(
+            self.provider_search.as_ref().map(|run| &run.phase),
+            Some(ProviderSearchPhase::Running)
+        ) {
+            self.pending_commands
+                .push(BackendCommand::CancelProviderSearch);
+        }
+        self.provider_search = None;
+    }
+
+    pub fn cancel_provider_search(&mut self) {
+        if matches!(
+            self.provider_search.as_ref().map(|run| &run.phase),
+            Some(ProviderSearchPhase::Running)
+        ) {
+            self.provider_search = None;
+            self.pending_commands
+                .push(BackendCommand::CancelProviderSearch);
+        }
     }
 
     pub fn clear_search(&mut self) {

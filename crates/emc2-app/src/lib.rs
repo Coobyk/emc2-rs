@@ -1068,6 +1068,35 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         BackendEvent::UpdateCheckFinished(status) => {
             state.update_status = status;
         }
+        BackendEvent::ProviderSearchFinished {
+            key,
+            cancelled,
+            result,
+        } => {
+            let matches = state
+                .provider_search
+                .as_ref()
+                .is_some_and(|run| run.key == key);
+            if matches {
+                if cancelled {
+                    state.provider_search = None;
+                } else {
+                    state.provider_search = Some(crate::state::ProviderSearchState {
+                        key,
+                        phase: match result {
+                            Ok(result) => crate::state::ProviderSearchPhase::Done(result),
+                            Err(message) => {
+                                crate::state::ProviderSearchPhase::Failed(if message.is_empty() {
+                                    "Older mail search failed. Cached results are unchanged.".into()
+                                } else {
+                                    message
+                                })
+                            }
+                        },
+                    });
+                }
+            }
+        }
         BackendEvent::ContactImportFinished { result, refreshed } => {
             state.contact_import.pending = false;
             match result {

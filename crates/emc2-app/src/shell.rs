@@ -743,6 +743,130 @@ fn filter_select_row(
         )
 }
 
+fn filter_action_button(
+    key: &'static str,
+    label: String,
+    enabled: bool,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    el().key(key)
+        .label(label.clone())
+        .h(28.0)
+        .px(8.0)
+        .center_y()
+        .radius(RADIUS_CONTROL)
+        .fill(theme.accent_soft)
+        .hover_fill(if enabled {
+            theme.hover
+        } else {
+            theme.accent_soft
+        })
+        .press_fill(theme.selected)
+        .focusable(enabled)
+        .child(
+            text(label)
+                .font(type_style(kit, 11.5, 600.0, theme))
+                .color(if enabled {
+                    theme.accent
+                } else {
+                    theme.text_faint
+                }),
+        )
+        .on_press(move |state: &mut AppState| {
+            if enabled {
+                action(state);
+            }
+        })
+}
+
+fn provider_search_row(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let query = state.search_applied.clone();
+    if query.trim().is_empty()
+        || matches!(
+            state.route,
+            NavRoute::Mail(MailView::Drafts)
+                | NavRoute::Mail(MailView::Scheduled)
+                | NavRoute::Mail(MailView::Trash)
+        )
+        || state.search_pending
+        || state.search_invalid.is_some()
+    {
+        return el().key("provider-search-hidden").size(0.0, 0.0);
+    }
+    let Some(account_id) = state.account_filter.clone() else {
+        return row().key("provider-search-row").w_full().child(
+            text("Choose an account to search older mail.")
+                .font(type_style(kit, 11.5, 450.0, theme))
+                .color(theme.text_muted),
+        );
+    };
+    let Some((index, account)) = state
+        .accounts
+        .iter()
+        .enumerate()
+        .find(|(_, account)| account.id == account_id)
+    else {
+        return el().key("provider-search-hidden").size(0.0, 0.0);
+    };
+    let account_name = account_label(state, index, account);
+    let key = AppState::provider_search_key(&account_id, &query);
+    let run = state.provider_search.as_ref().filter(|run| run.key == key);
+    if let Some(run) = run {
+        return match &run.phase {
+            crate::state::ProviderSearchPhase::Running => row()
+                .key("provider-search-row")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(format!("Searching {account_name}…"))
+                        .font(type_style(kit, 11.5, 500.0, theme))
+                        .color(theme.text_secondary)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(filter_action_button(
+                    "provider-search-cancel",
+                    "Cancel".into(),
+                    true,
+                    theme,
+                    kit,
+                    |state: &mut AppState| state.cancel_provider_search(),
+                )),
+            crate::state::ProviderSearchPhase::Done(result) => {
+                row().key("provider-search-row").w_full().child(
+                    text(emc2_core::provider_search_coverage(result))
+                        .font(type_style(kit, 11.5, 450.0, theme))
+                        .color(theme.text_secondary),
+                )
+            }
+            crate::state::ProviderSearchPhase::Failed(message) => {
+                row().key("provider-search-row").w_full().child(
+                    text(message.clone())
+                        .font(type_style(kit, 11.5, 450.0, theme))
+                        .color(theme.danger),
+                )
+            }
+        };
+    }
+    row()
+        .key("provider-search-row")
+        .w_full()
+        .child(filter_action_button(
+            "provider-search-start",
+            format!("Search older mail in {account_name}"),
+            true,
+            theme,
+            kit,
+            move |state: &mut AppState| {
+                let account_id = account_id.clone();
+                state.start_provider_search(&account_id);
+            },
+        ))
+}
+
 pub(crate) fn search_options_popover(
     state: &AppState,
     theme: &Emc2Theme,
@@ -954,6 +1078,13 @@ pub(crate) fn search_options_popover(
                         s.record_navigation_visit(true);
                     },
                 )),
+        )
+        .child(provider_search_row(state, theme, kit))
+        .child(
+            text("Use from:, to:, subject:, body:, account:, is:unread, is:pinned, before:YYYY-MM-DD or after:YYYY-MM-DD. Words match anywhere in sender, recipients, subject or text. When nothing matches exactly, unquoted words of 4 or more letters allow one typo. Searches imported mail and saved drafts on this device, including Sent, Archive and Snoozed. Provider history may be incomplete. With one account selected, searching older mail asks the provider for up to 100 more matches: Gmail uses Gmail search, IMAP searches Archive (or All Mail) and Sent, and account: and is:pinned apply only on this device.")
+                .key("search-syntax-help")
+                .font(type_style(kit, 10.5, 400.0, theme))
+                .color(theme.text_faint),
         );
 
     if reset_visible {
