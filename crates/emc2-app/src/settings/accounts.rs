@@ -1,9 +1,8 @@
-use emc2_core::provider_name;
-use rune::{El, col, el, row};
+use rune::{El, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::{
-    card, description_text, integration_note, label_text, provider_badge, setting_row, settings_ui,
+    description_text, group_heading, integration_note, label_text, setting_row, settings_ui,
     settings_ui_mut,
 };
 use crate::state::{AppState, BackendCommand, DialogKind};
@@ -20,28 +19,39 @@ fn validate_account_name(value: &str) -> Result<String, String> {
     }
 }
 
-fn sync_label(account: &emc2_core::Account) -> String {
-    if let Some(error) = &account.error {
-        return format!("Error: {error}");
-    }
-    if let Some(failure) = &account.sync_failure {
-        return format!("Sync failure: {}", failure.code);
-    }
-    if let Some(warning) = &account.sync_warning {
-        return format!("Sync warning: {}", warning.code);
-    }
-    match account.sync_status {
-        Some(emc2_core::SyncStatus::Queued) => "Sync queued".into(),
-        Some(emc2_core::SyncStatus::Running) => "Syncing".into(),
-        None => "Up to date".into(),
-    }
+fn account_action(
+    key: String,
+    label: &'static str,
+    disabled: bool,
+    theme: &Emc2Theme,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    el().key(key)
+        .label(label)
+        .ml(6.0)
+        .center_y()
+        .disabled(disabled)
+        .focusable(!disabled)
+        .child(
+            text(label)
+                .font(TextStyle::new(13.0 * theme.font_scale, 400.0).lh(17.0))
+                .color(if disabled {
+                    theme.text_faint
+                } else {
+                    theme.text_muted
+                })
+                .single_line(),
+        )
+        .on_press(on_press)
 }
 
-fn account_display_name(state: &AppState, account: &emc2_core::Account) -> String {
-    let raw = account.name.as_deref().unwrap_or(account.email.as_str());
-    state.display_text(raw, None)
-}
-fn account_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, account: &emc2_core::Account) -> El {
+fn account_row(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    index: usize,
+    account: &emc2_core::Account,
+) -> El {
     let id = account.id.clone();
     let rename_id = id.clone();
     let save_id = id.clone();
@@ -49,100 +59,84 @@ fn account_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, account: &emc2_co
     let confirm_id = id.clone();
     let remove_id = id.clone();
     let retry_id = id.clone();
-    let retryable =
-        account.error.is_some() || account.sync_failure.is_some() || account.sync_warning.is_some();
     let renaming = settings_ui(|ui| ui.renaming_account.as_deref() == Some(id.as_str()));
     let confirming = settings_ui(|ui| ui.disconnect_confirm.as_deref() == Some(id.as_str()));
+    let label = crate::shell::account_label(state, index, account);
+    let status = crate::shell::account_status_copy(account);
+    let attention =
+        account.error.is_some() || account.sync_failure.is_some() || account.sync_warning.is_some();
     let main = row()
         .key(format!("settings-account-{id}"))
-        .label(account_display_name(state, account))
+        .label(label.clone())
         .focusable(true)
         .keyboard_focus_only()
         .tab_index(-1)
         .w_full()
         .min_h(44.0)
+        .py(12.0)
         .center_y()
-        .gap(12.0)
+        .gap(10.0)
+        .child(crate::shell::provider_mark(account, 18.0, theme))
         .child(
-            el().size(9.0, 9.0)
-                .radius(5.0)
-                .fill(theme.account_dots[0])
-                .a11y_hidden(),
-        )
-        .child(provider_badge(provider_name(account.provider), theme))
-        .child(
-            col()
+            text(label)
+                .font(TextStyle::new(13.0 * theme.font_scale, 500.0).lh(17.0))
+                .color(theme.text)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
-                .child(label_text(account_display_name(state, account), theme))
-                .child(description_text(
-                    format!(
-                        "{} · {} · {}",
-                        state.display_text(&account.email, None),
-                        provider_name(account.provider),
-                        sync_label(account)
-                    ),
-                    theme,
-                )),
+                .truncate(),
         )
         .child(
-            Button::new(if renaming { "Editing" } else { "Rename" })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(renaming)
-                .on_press(move |s: &mut AppState| {
-                    let current = s
-                        .accounts
-                        .iter()
-                        .find(|item| item.id == rename_id)
-                        .and_then(|item| item.name.clone())
-                        .unwrap_or_else(|| {
-                            s.accounts
-                                .iter()
-                                .find(|item| item.id == rename_id)
-                                .map(|item| item.email.clone())
-                                .unwrap_or_default()
-                        });
-                    s.connect_form.name.replace_text(&current);
-                    s.connect_form.error = None;
-                    settings_ui_mut(|ui| ui.renaming_account = Some(rename_id.clone()));
-                })
-                .build(kit)
-                .key(format!("rename-account-{id}")),
-        )
-        .child(
-            Button::new("Retry")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(!retryable)
-                .help(if retryable {
-                    "Queue synchronization for this account."
+            text(status)
+                .font(TextStyle::new(12.0 * theme.font_scale, 400.0).lh(16.0))
+                .color(if attention {
+                    theme.danger
                 } else {
-                    "Retry is available when the account has an error or sync warning."
+                    theme.text_faint
                 })
-                .on_press(move |s: &mut AppState| {
-                    s.pending_commands
-                        .push(BackendCommand::SyncAccount(retry_id.clone()));
-                })
-                .build(kit)
-                .key(format!("retry-account-{id}")),
+                .single_line(),
         )
-        .child(
-            Button::new(if confirming {
-                "Confirming…"
-            } else {
-                "Disconnect"
-            })
-            .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Small)
-            .disabled(confirming)
-            .on_press(move |_: &mut AppState| {
+        .child(account_action(
+            format!("rename-account-{id}"),
+            "Rename",
+            renaming,
+            theme,
+            move |s: &mut AppState| {
+                let current = s
+                    .accounts
+                    .iter()
+                    .find(|item| item.id == rename_id)
+                    .and_then(|item| item.name.clone())
+                    .unwrap_or_else(|| {
+                        s.accounts
+                            .iter()
+                            .find(|item| item.id == rename_id)
+                            .map(|item| item.email.clone())
+                            .unwrap_or_default()
+                    });
+                s.connect_form.name.replace_text(&current);
+                s.connect_form.error = None;
+                settings_ui_mut(|ui| ui.renaming_account = Some(rename_id.clone()));
+            },
+        ))
+        .child(account_action(
+            format!("retry-account-{id}"),
+            "Retry connection",
+            account.sync_status.is_some(),
+            theme,
+            move |s: &mut AppState| {
+                s.pending_commands
+                    .push(BackendCommand::SyncAccount(retry_id.clone()));
+            },
+        ))
+        .child(account_action(
+            format!("disconnect-account-{id}"),
+            "Disconnect",
+            confirming,
+            theme,
+            move |_: &mut AppState| {
                 settings_ui_mut(|ui| ui.disconnect_confirm = Some(confirm_id.clone()));
-            })
-            .build(kit)
-            .key(format!("disconnect-account-{id}")),
-        );
+            },
+        ));
     let mut panel = col()
         .key(format!("account-panel-{id}"))
         .w_full()
@@ -300,11 +294,36 @@ fn account_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, account: &emc2_co
     panel
 }
 
+fn settings_group(key: &'static str, theme: &Emc2Theme, rows: Vec<El>) -> El {
+    let mut group = col()
+        .key(key)
+        .w_full()
+        .max_w(780.0)
+        .px(14.0)
+        .radius(10.0)
+        .fill(crate::theme::mix_srgb(theme.text, theme.surface, 0.04))
+        .border(1.0, theme.line);
+    for (index, row_el) in rows.into_iter().enumerate() {
+        if index > 0 {
+            group = group.child(
+                el().key(format!("{key}-separator-{index}"))
+                    .h(1.0)
+                    .w_full()
+                    .fill(theme.line)
+                    .a11y_hidden(),
+            );
+        }
+        group = group.child(row_el);
+    }
+    group
+}
+
 pub(crate) fn accounts_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let mut rows: Vec<El> = state
         .accounts
         .iter()
-        .map(|account| account_row(state, theme, kit, account))
+        .enumerate()
+        .map(|(index, account)| account_row(state, theme, kit, index, account))
         .collect();
     if state.accounts.is_empty() {
         rows.push(setting_row(
@@ -315,7 +334,7 @@ pub(crate) fn accounts_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -
             el(),
         ));
     }
-    rows.push(setting_row(
+    let connect_rows = vec![setting_row(
         "connect-account-row",
         theme,
         "Connect account",
@@ -330,21 +349,18 @@ pub(crate) fn accounts_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -
             })
             .build(kit)
             .key("connect-account-button"),
-    ));
-    rows.push(integration_note(
-        "accounts-backend-gap",
-        theme,
-        "Account-specific retry and encrypted rename persistence are wired through backend commands. Busy status and richer per-command failure/rollback signals remain backend contracts. Disconnect is confirmation-gated and does not optimistically remove the row before the backend accepts the command.",
-    ));
+    )];
     col()
         .key("settings-accounts")
         .w_full()
         .gap(14.0)
-        .child(card(
-            "accounts-card",
+        .child(group_heading("Connected", theme).key("accounts-connected-heading"))
+        .child(settings_group("accounts-connected-group", theme, rows))
+        .child(group_heading("Connect account", theme).key("accounts-connect-heading"))
+        .child(settings_group("accounts-connect-group", theme, connect_rows))
+        .child(integration_note(
+            "accounts-backend-gap",
             theme,
-            "Connected accounts",
-            "Accounts are synced locally into encrypted storage.",
-            rows,
+            "Account-specific retry and encrypted rename persistence are wired through backend commands. Busy status and richer per-command failure/rollback signals remain backend contracts. Disconnect is confirmation-gated and does not optimistically remove the row before the backend accepts the command. The inline Electron provider-choice rows are not fully mirrored yet.",
         ))
 }

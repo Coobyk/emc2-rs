@@ -1558,7 +1558,7 @@ fn from_srgb_components(r: f64, g: f64, b: f64, a: f64) -> Color {
     }
 }
 
-fn mix_srgb(first: Color, second: Color, amount: f32) -> Color {
+pub(crate) fn mix_srgb(first: Color, second: Color, amount: f32) -> Color {
     let first_amount = f64::from(amount);
     let second_amount = 1.0 - first_amount;
     let a = srgb_components(first);

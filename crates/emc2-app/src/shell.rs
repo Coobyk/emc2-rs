@@ -1262,7 +1262,7 @@ fn account_warning(state: &AppState, index: usize, account: &Account, theme: &Em
         })
 }
 
-fn account_status_copy(account: &Account) -> String {
+pub(crate) fn account_status_copy(account: &Account) -> String {
     let mut status = if account.sync_status == Some(emc2_core::SyncStatus::Queued) {
         "Connection retry queued.".to_string()
     } else if account.sync_status == Some(emc2_core::SyncStatus::Running) {
@@ -1278,7 +1278,7 @@ fn account_status_copy(account: &Account) -> String {
     status
 }
 
-fn provider_mark(account: &Account, size: f32, theme: &Emc2Theme) -> El {
+pub(crate) fn provider_mark(account: &Account, size: f32, theme: &Emc2Theme) -> El {
     let content =
         if let Some(mark) = crate::provider_marks::brand_mark(account.provider, &account.email) {
             icon(mark, size)
@@ -1307,7 +1307,7 @@ fn account_dot(color: Color) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden()
 }
 
-fn account_label(state: &AppState, index: usize, account: &Account) -> String {
+pub(crate) fn account_label(state: &AppState, index: usize, account: &Account) -> String {
     if state.privacy_mode {
         return format!(
             "Account {} · {}",
@@ -1315,28 +1315,24 @@ fn account_label(state: &AppState, index: usize, account: &Account) -> String {
             provider_name(account.provider)
         );
     }
-    let base = account
+    let Some(name) = account
         .name
         .as_deref()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(account.email.as_str());
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return state.display_text(&account.email, None);
+    };
     let duplicate = state
         .accounts
         .iter()
-        .filter(|other| {
-            other
-                .name
-                .as_deref()
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or(other.email.as_str())
-                == base
-        })
+        .filter(|other| other.name.as_deref().map(str::trim) == Some(name))
         .count()
         > 1;
     let label = if duplicate {
-        format!("{base} {}", index + 1)
+        format!("{name} · {}", index + 1)
     } else {
-        base.to_string()
+        name.to_string()
     };
     state.display_text(&label, None)
 }
@@ -1969,6 +1965,31 @@ mod tests {
             focused.as_deref(),
             Some(format!("settings-account-{account_id}").as_str())
         );
+    }
+
+    #[test]
+    fn account_labels_match_original_duplicate_and_address_rules() {
+        let mut state = AppState::demo();
+        state.privacy_mode = false;
+        state.accounts[0].name = Some(" Same ".into());
+        state.accounts[1].name = Some("Same".into());
+        assert_eq!(account_label(&state, 0, &state.accounts[0]), "Same · 1");
+        assert_eq!(account_label(&state, 1, &state.accounts[1]), "Same · 2");
+        state.accounts[1].name = None;
+        let email = state.accounts[1].email.clone();
+        assert_eq!(account_label(&state, 1, &state.accounts[1]), email);
+    }
+
+    #[test]
+    fn account_status_copy_is_fixed_and_does_not_expose_provider_errors() {
+        let mut state = AppState::demo();
+        state.accounts[0].error = Some("private provider detail".into());
+        let copy = account_status_copy(&state.accounts[0]);
+        assert_eq!(
+            copy,
+            "Connection needs attention. Retry connection in Settings."
+        );
+        assert!(!copy.contains("private provider detail"));
     }
 
     #[test]

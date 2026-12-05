@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Accounts settings now use the original connected/connect group structure, provider-mark rows, privacy-safe fixed status copy, duplicate account labels and link-style Rename / Retry connection / Disconnect actions; sidebar attention counts also match the Electron rule that cleanup warnings alone do not count as attention.
 ### Added
 
 - The native Rust/Rune client now implements the audited mailbox, reader, composer, workspace, settings, dialog and menu behavior much more closely, including collision-resistant multi-account selection, strict send admission, validated mail content, encrypted compose/privacy/account preferences, and safer storage, synchronization, backup, MCP and assistant-proposal boundaries.

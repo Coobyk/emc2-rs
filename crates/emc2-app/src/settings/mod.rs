@@ -175,23 +175,6 @@ fn error_text(value: impl Into<String>, theme: &Emc2Theme) -> El {
         .wrap()
 }
 
-fn provider_badge(value: impl Into<String>, theme: &Emc2Theme) -> El {
-    let value = value.into();
-    el().key(format!("provider-badge-{value}"))
-        .h(20.0)
-        .px(7.0)
-        .center()
-        .radius(10.0)
-        .fill(theme.accent_soft)
-        .label(value.clone())
-        .child(
-            text(value)
-                .font(TextStyle::new(10.5, 650.0).lh(12.0))
-                .color(theme.accent_ink)
-                .a11y_hidden(),
-        )
-}
-
 fn card(
     key: &'static str,
     theme: &Emc2Theme,
@@ -986,7 +969,8 @@ mod tests {
                 SettingsSection::Accounts,
                 vec![
                     "settings-accounts",
-                    "accounts-card",
+                    "accounts-connected-group",
+                    "accounts-connect-group",
                     "connect-account-button",
                     "accounts-backend-gap",
                 ],

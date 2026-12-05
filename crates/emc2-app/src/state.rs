@@ -2206,11 +2206,7 @@ impl AppState {
     pub fn account_attention_count(&self) -> usize {
         self.accounts
             .iter()
-            .filter(|account| {
-                account.error.is_some()
-                    || account.sync_failure.is_some()
-                    || account.sync_warning.is_some()
-            })
+            .filter(|account| account.error.is_some() || account.sync_failure.is_some())
             .count()
     }
 
