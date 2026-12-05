@@ -10,9 +10,10 @@ use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, SurfaceFit, TextStyle, Tx, col, el,
     hairline, icon, rich, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Select};
 
 use crate::icons;
+use crate::shell::account_label;
 use crate::state::{
     AppState, BackendCommand, MailSort, MailView, NavRoute, ReadFilter, RelevanceFilter,
 };
@@ -467,6 +468,7 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
         .fill(theme.surface)
         .focusable(true)
         .on_key(|state: &mut AppState, ev: &KeyEvent, tx: &mut Tx| handle_list_key(state, ev, tx));
+    let mut layer = Vec::new();
     root = root.child(category_rail(
         state,
         theme,
@@ -475,6 +477,7 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
         searching,
         visible.len(),
         side_by_side,
+        &mut layer,
     ));
     if typo_fallback {
         root = root.child(typo_banner(theme));
@@ -492,6 +495,9 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
             kit,
             state.now_ms(),
         ));
+    }
+    for overlay in layer {
+        root = root.child(overlay);
     }
     root
 }
@@ -617,6 +623,7 @@ fn snooze_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit, now:
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn category_rail(
     state: &AppState,
     theme: &Emc2Theme,
@@ -625,6 +632,7 @@ fn category_rail(
     searching: bool,
     visible_count: usize,
     compact_tabs: bool,
+    layer: &mut Vec<El>,
 ) -> El {
     let selection_count = selected_in_scope(state).len();
     let mut rail = row()
@@ -644,7 +652,7 @@ fn category_rail(
     } else if view == MailView::Inbox && !searching {
         inbox_tabs(state, theme, compact_tabs)
     } else {
-        summary_controls(state, theme, kit, view, visible_count)
+        summary_controls(state, theme, kit, layer, view, visible_count)
     };
     rail.child(content.grow(1.0).min_w(0.0).shrink())
 }
@@ -1010,6 +1018,7 @@ fn summary_controls(
     state: &AppState,
     theme: &Emc2Theme,
     kit: &Kit,
+    layer: &mut Vec<El>,
     view: MailView,
     visible_count: usize,
 ) -> El {
@@ -1071,6 +1080,67 @@ fn summary_controls(
                 .build(kit)
                 .key("mail-sort-selector"),
         )
+        .child(label_filter_select(state, kit, layer))
+}
+
+fn label_filter_select(state: &AppState, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let mut entries = Vec::new();
+    for label in &state.labels {
+        if label.label_type != emc2_core::GmailLabelType::User
+            || state
+                .account_filter
+                .as_ref()
+                .is_some_and(|account| account != &label.account_id)
+        {
+            continue;
+        }
+        let owner = state
+            .accounts
+            .iter()
+            .position(|account| account.id == label.account_id)
+            .map(|index| account_label(state, index, &state.accounts[index]))
+            .unwrap_or_else(|| "Gmail".into());
+        let name = state.display_text(&label.name, None);
+        let display = if state.account_filter.is_some() {
+            name
+        } else {
+            format!("{name} ({owner})")
+        };
+        entries.push((display, format!("{}:{}", label.account_id, label.id)));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries.dedup_by(|left, right| left.0 == right.0);
+    if entries.is_empty() {
+        return el().key("mail-label-filter-empty").size(0.0, 0.0);
+    }
+    let mut displays = vec!["All labels".to_string()];
+    displays.extend(entries.iter().map(|(display, _)| display.clone()));
+    let current = entries
+        .iter()
+        .find(|(_, value)| Some(value) == state.label_filter.as_ref())
+        .map(|(display, _)| display.clone());
+    Select::new("mail-label-filter", &displays)
+        .label("Filter by Gmail label")
+        .placeholder("All labels")
+        .current(current.as_deref().or(Some("All labels")))
+        .open(state.label_filter_open)
+        .on_toggle(|state: &mut AppState| {
+            state.label_filter_open = !state.label_filter_open;
+        })
+        .on_close(|state: &mut AppState| state.label_filter_open = false)
+        .on_choose(move |state: &mut AppState, value: &str, _tx: &mut Tx| {
+            state.label_filter = if value == "All labels" {
+                None
+            } else {
+                entries
+                    .iter()
+                    .find(|(display, _)| display == value)
+                    .map(|(_, value)| value.clone())
+            };
+            state.label_filter_open = false;
+        })
+        .build(kit, layer)
+        .max_w(220.0)
 }
 
 fn typo_banner(theme: &Emc2Theme) -> El {
@@ -2216,6 +2286,49 @@ mod tests {
                 .is_some_and(|key| key.starts_with("mail-row-"))),
             "demo mail rows render"
         );
+    }
+
+    #[test]
+    fn label_filter_select_opens_and_applies_account_scoped_choice() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Archive);
+        let mut runtime = Runtime::new(state, list_view, (1120.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime
+            .find("mail-label-filter-trigger")
+            .expect("label filter trigger");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("mail-label-filter-content").is_some());
+        let (x, y) = runtime.find("option1").expect("custom label option");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.label_filter.as_deref(),
+            Some("acct-work:label-clients")
+        );
+        assert!(!runtime.state.label_filter_open);
+    }
+
+    #[test]
+    fn account_scoped_label_filter_matches_only_that_gmail_label() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::AllCached);
+        state.label_filter = Some("acct-work:label-clients".into());
+        let (visible, _) = state.visible_messages();
+        assert!(visible.iter().any(|mail| mail.id == "work-001"));
+        assert!(!visible.iter().any(|mail| mail.id == "work-002"));
+        state.labels.push(emc2_core::GmailLabel {
+            id: "label-clients".into(),
+            account_id: "acct-personal".into(),
+            name: "Clients".into(),
+            label_type: emc2_core::GmailLabelType::User,
+        });
+        state.label_filter = Some("acct-personal:label-clients".into());
+        let (visible, _) = state.visible_messages();
+        assert!(!visible.iter().any(|mail| mail.id == "work-001"));
     }
 
     #[test]

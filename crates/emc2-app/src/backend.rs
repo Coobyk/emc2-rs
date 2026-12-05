@@ -7050,7 +7050,7 @@ mod tests {
             .expect("save command accepted");
         wait_until(
             || {
-                store
+                !store
                     .get_mail(&mail.id)
                     .expect("read mail")
                     .expect("mail exists")

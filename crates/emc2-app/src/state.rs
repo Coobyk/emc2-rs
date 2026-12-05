@@ -1520,6 +1520,7 @@ pub struct AppState {
     pub inbox_tab: InboxTab,
     pub account_filter: Option<String>,
     pub label_filter: Option<String>,
+    pub label_filter_open: bool,
     pub read_filter: ReadFilter,
     pub relevance_filter: RelevanceFilter,
     pub mail_sort: MailSort,
@@ -1718,6 +1719,7 @@ impl AppState {
             inbox_tab: InboxTab::Primary,
             account_filter: None,
             label_filter: None,
+            label_filter_open: false,
             read_filter: ReadFilter::All,
             relevance_filter: RelevanceFilter::All,
             mail_sort: MailSort::Newest,
@@ -2608,9 +2610,25 @@ impl AppState {
             .filter(|mail| self.relevance_filter.matches(mail.relevance))
             .filter(|mail| {
                 self.label_filter.as_ref().is_none_or(|label| {
-                    mail.label_ids
-                        .as_ref()
-                        .is_some_and(|labels| labels.iter().any(|item| item == label))
+                    let active = label.split_once(':').is_some_and(|(account_id, label_id)| {
+                        self.labels.iter().any(|known| {
+                            known.account_id == account_id
+                                && known.id == label_id
+                                && self
+                                    .account_filter
+                                    .as_ref()
+                                    .is_none_or(|account| account == &known.account_id)
+                        })
+                    });
+                    if !active {
+                        return true;
+                    }
+                    let (account_id, label_id) = label.split_once(':').expect("active label");
+                    mail.account_id == account_id
+                        && mail
+                            .label_ids
+                            .as_ref()
+                            .is_some_and(|labels| labels.iter().any(|item| item == label_id))
                 })
             })
             .collect();
