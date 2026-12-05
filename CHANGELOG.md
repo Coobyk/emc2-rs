@@ -117,6 +117,7 @@ unversioned history without treating it as a release record.
 - CI now runs `cargo check --workspace --all-targets --locked` on Windows, and a manual release workflow builds unsigned Linux x64, Windows x64 and macOS arm64 archives with `SHA256SUMS.txt`.
 
 ### Changed
+- Mail filter popover now anchors beneath its trigger and uses the original panel dimensions, row spacing, typography, surface treatment, and reset alignment.
 
 - Calendar event date and time fields now follow browser-style segment navigation and keyboard stepping while preserving event duration.
 

@@ -1,5 +1,7 @@
 use emc2_core::{Account, provider_name};
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune::{
+    Align, Color, El, ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text, text_input,
+};
 use rune_kit::{Kit, Loader, Select};
 
 use crate::icons;
@@ -692,13 +694,13 @@ fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut 
     row()
         .key("filter-label-row")
         .w_full()
-        .gap(5.0)
+        .gap(14.0)
         .center_y()
         .child(
             text("Gmail label")
-                .font(type_style(kit, 11.0, 650.0, theme))
-                .color(theme.text_faint)
-                .w(64.0),
+                .font(type_style(kit, 12.5, 400.0, theme))
+                .color(theme.text_secondary)
+                .w(72.0),
         )
         .child(select.grow(1.0).min_w(0.0))
 }
@@ -720,13 +722,13 @@ fn filter_select_row(
 ) -> El {
     row()
         .key(format!("{key}-row"))
-        .gap(5.0)
+        .gap(14.0)
         .center_y()
         .child(
             text(row_label)
-                .font(type_style(kit, 11.0, 650.0, theme))
-                .color(theme.text_faint)
-                .w(64.0),
+                .font(type_style(kit, 12.5, 400.0, theme))
+                .color(theme.text_secondary)
+                .w(72.0),
         )
         .child(
             Select::new(key, options)
@@ -950,13 +952,12 @@ pub(crate) fn search_options_popover(
         .key("toolbar-search-options")
         .role("dialog")
         .label("Mail filters and sort")
-        .absolute(210.0, 46.0)
-        .w(280.0)
-        .padding(10.0)
-        .gap(7.0)
-        .radius(RADIUS_PANE)
-        .fill(theme.surface)
-        .border(1.0, theme.control_border)
+        .w(300.0)
+        .padding(14.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(theme.raised.alpha(0.86))
+        .border(1.0, theme.line)
         .shadow(10.0, 28.0, Color::BLACK.alpha(0.24))
         .child(filter_select_row(
             "Show",
@@ -1028,12 +1029,12 @@ pub(crate) fn search_options_popover(
         .child(label_filter_row(state, theme, kit, layer))
         .child(
             row()
-                .gap(5.0)
+                .gap(14.0)
                 .child(
                     text("Pinned")
-                        .font(type_style(kit, 11.0, 650.0, theme))
-                        .color(theme.text_faint)
-                        .w(64.0),
+                        .font(type_style(kit, 12.5, 400.0, theme))
+                        .color(theme.text_secondary)
+                        .w(72.0),
                 )
                 .child(option_button(
                     "filter-pinned-view",
@@ -1088,28 +1089,28 @@ pub(crate) fn search_options_popover(
         );
 
     if reset_visible {
-        popover = popover.child(row().key("filter-reset-row").w_full().justify_end().child(
-            option_button(
-                "filter-reset-all",
-                "Reset filters and sort",
-                false,
-                theme,
-                kit,
-                |s| {
-                    s.account_filter = None;
-                    s.label_filter = None;
-                    s.read_filter = crate::state::ReadFilter::All;
-                    s.relevance_filter = crate::state::RelevanceFilter::All;
-                    s.mail_sort = crate::state::MailSort::Newest;
-                    s.clear_search();
-                },
-            ),
-        ));
+        popover = popover.child(row().key("filter-reset-row").w_full().child(option_button(
+            "filter-reset-all",
+            "Reset filters and sort",
+            false,
+            theme,
+            kit,
+            |s| {
+                s.account_filter = None;
+                s.label_filter = None;
+                s.read_filter = crate::state::ReadFilter::All;
+                s.relevance_filter = crate::state::RelevanceFilter::All;
+                s.mail_sort = crate::state::MailSort::Newest;
+                s.clear_search();
+            },
+        )));
     }
 
-    popover.modal(true, |s: &mut AppState| {
-        s.close_search_options();
-    })
+    popover
+        .anchored_fit("toolbar-filters", Side::Bottom, Align::End, 6.0)
+        .modal(true, |s: &mut AppState| {
+            s.close_search_options();
+        })
 }
 
 pub fn wrap_viewport(content: El, theme: &Emc2Theme, sidebar_open: bool, window_width: f32) -> El {
