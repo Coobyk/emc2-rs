@@ -843,6 +843,7 @@ mod tests {
                 BackendCommand::SaveConnectionSettings {
                     client_id,
                     client_secret,
+                    ..
                 } => Some((client_id.clone(), client_secret.clone())),
                 _ => None,
             })
@@ -1002,8 +1003,9 @@ mod tests {
                     "connection-google-card",
                     "connection-client-id-input",
                     "connection-client-secret-input",
+                    "connection-provider",
+                    "connection-ai-key-input",
                     "connection-save-button",
-                    "connection-provider-location-note",
                 ],
             ),
             (

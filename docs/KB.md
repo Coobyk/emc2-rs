@@ -189,9 +189,11 @@ pretending parity:
 - Workspace backup export and import are manual in the original app too;
   the wired UI flow is covered by synthetic tests rather than an installed
   or real-account verification.
-- Scoped one-click external client setup has no backend/UI contract. Typed
-  sorting-provider keys are implemented in Settings → Sorting, but that
-  surface is not yet grouped exactly like the Electron connection card.
+- Scoped one-click external client setup has no backend/UI contract. Google
+  OAuth credentials and decision-model provider keys share the Settings →
+  Google and connections form like the Electron client. The native OAuth
+  loopback setup text and exact icon/spacing details still differ from the
+  Electron hosted-callback instructions.
 - Settings → About can check GitHub releases manually and verifies
   `SHA256SUMS.txt`, but there is no background auto-installer or
   self-updating binary replacement; downloading and installing an archive

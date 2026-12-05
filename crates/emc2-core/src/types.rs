@@ -479,6 +479,16 @@ pub struct JevProviderMetadata {
     pub console: &'static str,
 }
 
+impl JevProvider {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Typesafe => "typesafe",
+            Self::Vercel => "vercel",
+            Self::Openrouter => "openrouter",
+        }
+    }
+}
+
 pub fn jev_provider_metadata(provider: JevProvider) -> JevProviderMetadata {
     match provider {
         JevProvider::Typesafe => JevProviderMetadata {

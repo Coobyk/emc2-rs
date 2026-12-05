@@ -1217,6 +1217,8 @@ pub enum BackendCommand {
     SaveConnectionSettings {
         client_id: Option<String>,
         client_secret: Option<String>,
+        provider: String,
+        api_key: Option<String>,
     },
     SaveInboxAutopilotSettings(emc2_core::InboxAutopilotSettings),
     SavePrivacyWords(PrivacyWords),

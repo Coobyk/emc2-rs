@@ -13,7 +13,8 @@ use emc2_core::{
     OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
     RecentRecipient, Rule, SavedContact, SavedView, SendPayload, StoredAccount, SyncFailure,
     SyncFailureKind, SyncFailurePhase, SyncStatus, apply_sort_decision, correspondents,
-    embedded_attachment, image_source, inbox_autopilot_action, parse_mail_content, sort_mail_local,
+    embedded_attachment, image_source, inbox_autopilot_action, jev_provider_metadata,
+    jev_provider_of, parse_mail_content, sort_mail_local,
 };
 use emc2_mail::agent::approve_agent_proposal;
 use emc2_mail::ai_sort::JevSortClient;
@@ -990,6 +991,14 @@ fn clean_google_oauth_input(value: &str, label: &str) -> Result<String, String> 
     Ok(value.to_string())
 }
 
+fn clean_connection_credential(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 2000 || value.contains('\r') || value.contains('\n') {
+        return Err("Use a single-line credential".into());
+    }
+    Ok(value.to_string())
+}
+
 fn merge_google_oauth_config(
     saved: BTreeMap<String, String>,
     input: Option<OAuthClientInput>,
@@ -1199,22 +1208,53 @@ impl Default for AiSortConfig {
     }
 }
 
+fn ai_sort_config_from_values(values: &BTreeMap<String, String>) -> AiSortConfig {
+    values
+        .get("ai_sort_config")
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
 fn ai_sort_config(store: &MailStore) -> AiSortConfig {
     store
         .get_config()
         .ok()
-        .and_then(|config| config.get("ai_sort_config").cloned())
-        .and_then(|json| serde_json::from_str(&json).ok())
+        .map(|values| ai_sort_config_from_values(&values))
         .unwrap_or_default()
+}
+
+fn encode_ai_sort_config(config: &AiSortConfig) -> Result<String, BackendError> {
+    serde_json::to_string(config)
+        .map_err(|error| BackendError(format!("AI sorting settings could not be encoded: {error}")))
 }
 
 fn save_ai_sort_config(store: &MailStore, config: &AiSortConfig) -> Result<(), BackendError> {
     let mut values = store.get_config()?;
-    let json = serde_json::to_string(config).map_err(|error| {
-        BackendError(format!("AI sorting settings could not be encoded: {error}"))
-    })?;
-    values.insert("ai_sort_config".into(), json);
+    values.insert("ai_sort_config".into(), encode_ai_sort_config(config)?);
     store.save_config(&values).map_err(BackendError::from)
+}
+
+fn connection_ai_config(
+    values: &BTreeMap<String, String>,
+    provider: &str,
+    api_key: Option<String>,
+) -> Result<AiSortConfig, BackendError> {
+    let mut config = ai_sort_config_from_values(values);
+    let previous_provider = config.provider.clone();
+    let provider = jev_provider_of(Some(provider));
+    let provider_id = provider.id().to_string();
+    if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
+        config.api_key = Some(clean_connection_credential(&api_key).map_err(BackendError)?);
+    } else if provider_id != previous_provider && config.api_key.is_some() {
+        // A stored vendor key must never be redirected to another provider.
+        config.api_key = None;
+    }
+    let metadata = jev_provider_metadata(provider);
+    config.provider = provider_id;
+    config.endpoint = metadata.endpoint.into();
+    config.model = metadata.model.into();
+    config.enabled = config.api_key.as_deref().is_some_and(|key| !key.is_empty());
+    Ok(config)
 }
 
 fn ai_sort_status(config: &AiSortConfig, testing: bool) -> AiSortStatus {
@@ -1622,7 +1662,9 @@ impl BackendWorker {
             BackendCommand::SaveConnectionSettings {
                 client_id,
                 client_secret,
-            } => self.save_connection_settings(client_id, client_secret),
+                provider,
+                api_key,
+            } => self.save_connection_settings(client_id, client_secret, provider, api_key),
             BackendCommand::SaveInboxAutopilotSettings(settings) => {
                 if settings.validate().is_err() {
                     Err(BackendError(
@@ -1912,19 +1954,29 @@ impl BackendWorker {
         &self,
         client_id: Option<String>,
         client_secret: Option<String>,
+        provider: String,
+        api_key: Option<String>,
     ) -> Result<(), BackendError> {
-        let mut config = self.store.get_config()?;
+        let mut values = self.store.get_config()?;
         if let Some(client_id) = client_id {
             let client_id =
                 clean_google_oauth_input(&client_id, "client ID").map_err(BackendError)?;
-            config.insert(GOOGLE_CLIENT_ID_KEY.into(), client_id);
+            values.insert(GOOGLE_CLIENT_ID_KEY.into(), client_id);
         }
         if let Some(client_secret) = client_secret {
             let client_secret =
                 clean_google_oauth_input(&client_secret, "client secret").map_err(BackendError)?;
-            config.insert(GOOGLE_CLIENT_SECRET_KEY.into(), client_secret);
+            values.insert(GOOGLE_CLIENT_SECRET_KEY.into(), client_secret);
         }
-        self.store.save_config(&config)?;
+
+        let ai_config = connection_ai_config(&values, &provider, api_key)?;
+        values.insert("ai_sort_config".into(), encode_ai_sort_config(&ai_config)?);
+
+        self.store.save_config(&values)?;
+        self.sink
+            .emit(BackendEvent::AiSortStatusUpdated(ai_sort_status(
+                &ai_config, false,
+            )));
         Ok(())
     }
 
@@ -2747,11 +2799,16 @@ impl BackendWorker {
         if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
             config.api_key = Some(api_key);
         }
-        config.endpoint = if config.provider == "local" {
-            String::new()
+        if config.provider == "local" {
+            config.endpoint = String::new();
+            config.model = String::new();
         } else {
-            config.provider.clone()
-        };
+            let provider = jev_provider_of(Some(config.provider.as_str()));
+            let metadata = jev_provider_metadata(provider);
+            config.provider = provider.id().into();
+            config.endpoint = metadata.endpoint.into();
+            config.model = metadata.model.into();
+        }
         save_ai_sort_config(&self.store, &config)?;
         self.sink
             .emit(BackendEvent::AiSortStatusUpdated(ai_sort_status(
@@ -2773,11 +2830,15 @@ impl BackendWorker {
 
     async fn test_ai_sort_settings(&mut self, provider: String, api_key: Option<String>) {
         let mut config = ai_sort_config(&self.store);
-        config.endpoint = if provider == "local" {
-            String::new()
+        if provider == "local" {
+            config.endpoint = String::new();
+            config.model = String::new();
         } else {
-            provider
-        };
+            let provider_id = jev_provider_of(Some(provider.as_str()));
+            let metadata = jev_provider_metadata(provider_id);
+            config.endpoint = metadata.endpoint.into();
+            config.model = metadata.model.into();
+        }
         if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
             config.api_key = Some(api_key);
         }
@@ -3557,6 +3618,75 @@ mod tests {
         assert!(!dir.join("key").exists());
         let state = bridge.initial_state().expect("initial state");
         assert!(state.linux_local_key_fallback);
+    }
+
+    fn values_with_ai_config(config: &AiSortConfig) -> BTreeMap<String, String> {
+        let mut values = BTreeMap::new();
+        values.insert(
+            "ai_sort_config".into(),
+            serde_json::to_string(config).expect("encode test config"),
+        );
+        values
+    }
+
+    #[test]
+    fn connection_ai_settings_preserve_key_for_same_provider() {
+        let mut config = AiSortConfig {
+            provider: "typesafe".into(),
+            api_key: Some("saved-key".into()),
+            ..AiSortConfig::default()
+        };
+        let values = values_with_ai_config(&config);
+        let saved = connection_ai_config(&values, "typesafe", None).expect("connection config");
+        assert_eq!(saved.provider, "typesafe");
+        assert_eq!(saved.api_key.as_deref(), Some("saved-key"));
+        assert!(saved.enabled);
+        assert_eq!(saved.endpoint, "https://api.typesafe.ai/v1/systemone");
+        assert_eq!(saved.model, "jev-latest");
+
+        config.provider = "typesafe".into();
+        let values = values_with_ai_config(&config);
+        let replaced = connection_ai_config(&values, "typesafe", Some(" replacement ".into()))
+            .expect("replacement config");
+        assert_eq!(replaced.api_key.as_deref(), Some("replacement"));
+    }
+
+    #[test]
+    fn connection_ai_settings_clear_key_when_provider_changes_without_replacement() {
+        let config = AiSortConfig {
+            provider: "typesafe".into(),
+            api_key: Some("saved-key".into()),
+            ..AiSortConfig::default()
+        };
+        let values = values_with_ai_config(&config);
+        let changed = connection_ai_config(&values, "openrouter", None).expect("changed config");
+        assert_eq!(changed.provider, "openrouter");
+        assert_eq!(changed.api_key, None);
+        assert!(!changed.enabled);
+        assert_eq!(
+            changed.endpoint,
+            "https://openrouter.ai/api/alpha/decisions"
+        );
+        assert_eq!(changed.model, "typesafe/jev-1.13");
+
+        let replaced = connection_ai_config(&values, "vercel", Some("vercel-key".into()))
+            .expect("replacement provider config");
+        assert_eq!(replaced.provider, "vercel");
+        assert_eq!(replaced.api_key.as_deref(), Some("vercel-key"));
+        assert!(replaced.enabled);
+        assert_eq!(
+            replaced.endpoint,
+            "https://ai-gateway.vercel.sh/typesafe/v1/systemone"
+        );
+        assert_eq!(replaced.model, "typesafe-ai/jev");
+    }
+
+    #[test]
+    fn connection_ai_settings_reject_multiline_keys() {
+        let values = BTreeMap::new();
+        let error = connection_ai_config(&values, "typesafe", Some("one\ntwo".into()))
+            .expect_err("multiline key rejected");
+        assert!(error.0.contains("single-line credential"));
     }
 
     #[test]

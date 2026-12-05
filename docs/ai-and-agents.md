@@ -20,12 +20,14 @@ subject and preview text), expects typed category/relevance/reason answers,
 requires HTTPS except for loopback development endpoints, times out requests
 and falls back to local sorting on missing-key, network or parse failures.
 
-Settings → Sorting now configures remote AI sorting: choose a provider
-(TypeSafe, Vercel or OpenRouter), save an API key that is stored encrypted and
-never displayed again, test the connection, or clear the stored key. Remote
-sorting still falls back to the local heuristic sorter when it is disabled,
-unconfigured or failing. The Electron-era `settings.env` instructions are not
-active.
+Settings → Google and connections configures remote AI sorting beside the
+Google OAuth client credentials: choose a provider (TypeSafe, Vercel or
+OpenRouter) and save an API key that is stored encrypted and never displayed
+again. Saving a blank key keeps the existing key for the same provider, while
+changing providers without a replacement clears the saved key so one vendor's
+credential is never sent to another vendor. Remote sorting falls back to the
+local heuristic sorter when no key is configured or a request fails. The
+Electron-era `settings.env` instructions are not active.
 
 ## MCP boundary
 
