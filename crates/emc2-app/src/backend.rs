@@ -1994,7 +1994,27 @@ impl BackendWorker {
             BackendCommand::SetupOpenCode {
                 id,
                 replace_confirmed,
-            } => self.setup_open_code(&id, replace_confirmed),
+            } => match self.setup_open_code(&id, replace_confirmed) {
+                Err(error) => Err(error),
+                Ok(result) => {
+                    if result == emc2_core::OpenCodeSetupResult::Saved {
+                        let mut settings =
+                            self.store
+                                .get_mcp_settings()
+                                .unwrap_or(emc2_core::McpSettings {
+                                    enabled: false,
+                                    allow_sending: false,
+                                    token: None,
+                                    endpoint: None,
+                                });
+                        if !settings.enabled {
+                            settings.enabled = true;
+                            self.update_mcp(settings).await;
+                        }
+                    }
+                    Ok(())
+                }
+            },
             BackendCommand::CreateAgentGrant {
                 name,
                 account_ids,
@@ -4697,7 +4717,11 @@ impl BackendWorker {
         Ok(())
     }
 
-    fn setup_open_code(&mut self, id: &str, replace_confirmed: bool) -> Result<(), BackendError> {
+    fn setup_open_code(
+        &mut self,
+        id: &str,
+        replace_confirmed: bool,
+    ) -> Result<emc2_core::OpenCodeSetupResult, BackendError> {
         let grant = self
             .store
             .list_agent_grants()?
@@ -4709,7 +4733,7 @@ impl BackendWorker {
             grant_id: id.into(),
             result,
         });
-        Ok(())
+        Ok(result)
     }
 
     fn copy_open_code_config(&mut self, id: &str) -> Result<(), BackendError> {

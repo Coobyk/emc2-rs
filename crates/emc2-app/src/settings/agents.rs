@@ -334,7 +334,11 @@ fn grant_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, grant: &AgentGrantS
                     theme,
                 ))
                 .child(
-                    Button::new("Set up OpenCode")
+                    Button::new(if state.mcp.enabled {
+                        "Set up OpenCode"
+                    } else {
+                        "Enable MCP and set up OpenCode"
+                    })
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -346,6 +350,11 @@ fn grant_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, grant: &AgentGrantS
                         .build(kit)
                         .key(format!("setup-opencode-{id}")),
                 )
+                .child(if state.opencode_setup_saved_id.as_deref() == Some(id.as_str()) {
+                    description_text("Setup saved. Restart OpenCode on this computer.", theme)
+                } else {
+                    el().key(format!("opencode-saved-empty-{id}")).h(0.0).w(0.0).a11y_hidden()
+                })
                 .child(if state.opencode_replace_confirmation.as_deref() == Some(id.as_str()) {
                     col()
                         .key(format!("opencode-replace-confirm-{id}"))

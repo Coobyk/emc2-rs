@@ -1031,6 +1031,7 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     )
                 }
                 OpenCodeSetupResult::ConfirmReplace => {
+                    state.opencode_setup_saved_id = None;
                     state.opencode_replace_confirmation = Some(grant_id.clone());
                     (
                         ToastKind::Warning,
@@ -1038,10 +1039,12 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     )
                 }
                 OpenCodeSetupResult::Cancelled => {
+                    state.opencode_setup_saved_id = None;
                     state.opencode_replace_confirmation = None;
                     (ToastKind::Info, "OpenCode setup cancelled.".into())
                 }
                 OpenCodeSetupResult::Manual => {
+                    state.opencode_setup_saved_id = None;
                     state.opencode_replace_confirmation = None;
                     (
                         ToastKind::Warning,
@@ -1049,6 +1052,7 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     )
                 }
                 OpenCodeSetupResult::Failed => {
+                    state.opencode_setup_saved_id = None;
                     state.opencode_replace_confirmation = None;
                     (
                         ToastKind::Error,
