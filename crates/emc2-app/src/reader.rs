@@ -855,7 +855,7 @@ fn expanded_message(
         details = details.child(invitation);
     }
     if let Some(attachments) = mail.attachments.as_ref().filter(|items| !items.is_empty()) {
-        details = details.child(attachment_list(theme, mail, attachments));
+        details = details.child(attachment_list(state, theme, mail, attachments));
     }
     if selected && let Some(labels) = provider_label_chips(state, theme, kit, mail) {
         details = details.child(labels);
@@ -1737,6 +1737,7 @@ fn provider_label_chips(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &M
 }
 
 fn attachment_list(
+    state: &AppState,
     theme: &Emc2Theme,
     mail: &Mail,
     attachments: &[emc2_core::MailAttachment],
@@ -1856,6 +1857,65 @@ fn attachment_list(
                         .color(theme.link),
                 )
         };
+        let preview_key = format!("attachment-preview:{}:{}", mail.id, attachment.id);
+        let image_type = matches!(
+            attachment.content_type.to_ascii_lowercase().as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
+        );
+        let can_preview =
+            image_type && attachment.size <= 524_288 && attachment.unavailable != Some(true);
+        let preview_open = state.attachment_previews.contains(&preview_key);
+        let preview_button: Option<El> = can_preview.then(|| {
+            let mail_id = mail.id.clone();
+            let attachment_id = attachment.id.clone();
+            let key = preview_key.clone();
+            let label = if preview_open {
+                "Hide preview"
+            } else {
+                "Preview"
+            };
+            row()
+                .key(format!("attachment-preview-button-{}", attachment.id))
+                .role("button")
+                .label(format!("{} {}", label, attachment.filename))
+                .focusable(true)
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .hover(theme.hover)
+                .on_press(move |state: &mut AppState| {
+                    if state.attachment_previews.contains(&key) {
+                        state.attachment_previews.remove(&key);
+                        state.remote_images.remove(&key);
+                    } else {
+                        state.attachment_previews.insert(key.clone());
+                        if !state.remote_images.contains_key(&key) {
+                            state
+                                .remote_images
+                                .insert(key.clone(), crate::state::RemoteImageLoad::Loading);
+                            state
+                                .pending_commands
+                                .push(BackendCommand::LoadAttachmentPreview {
+                                    mail_id: mail_id.clone(),
+                                    attachment_id: attachment_id.clone(),
+                                    key: key.clone(),
+                                });
+                        }
+                    }
+                })
+                .child(
+                    text(label)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.link),
+                )
+        });
+        let actions = row()
+            .key(format!("attachment-actions-{}", attachment.id))
+            .gap(4.0)
+            .center_y()
+            .children(preview_button.into_iter().chain([download]));
+
         list = list.child(
             row()
                 .key(format!("attachment-{}", attachment.id))
@@ -1893,8 +1953,55 @@ fn attachment_list(
                             .truncate(),
                         ),
                 )
-                .child(download),
+                .child(actions),
         );
+        if preview_open {
+            let mut preview = col()
+                .key(format!("attachment-preview-panel-{}", attachment.id))
+                .w_full()
+                .gap(4.0)
+                .px(8.0)
+                .pb(6.0);
+            if state.privacy_mode {
+                preview = preview.child(
+                    text("Preview pixels may contain personal information.")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_muted),
+                );
+            }
+            if let Some(image) = state.remote_image(&preview_key) {
+                let height = image
+                    .intrinsic_size()
+                    .map(|[width, height]| {
+                        if width > 0.0 {
+                            (560.0 * height / width).clamp(24.0, 420.0)
+                        } else {
+                            180.0
+                        }
+                    })
+                    .unwrap_or(180.0);
+                preview = preview.child(
+                    el().pixels_fit(image.pixels(), SurfaceFit::Fit)
+                        .w_full()
+                        .max_w(560.0)
+                        .h(height)
+                        .radius(RADIUS_CONTROL)
+                        .fill(theme.raised),
+                );
+            } else {
+                let message = if state.remote_image_failed(&preview_key) {
+                    "Image preview is unavailable. Download the file to open it."
+                } else {
+                    "Loading attachment…"
+                };
+                preview = preview.child(
+                    text(message)
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_muted),
+                );
+            }
+            list = list.child(preview);
+        }
     }
     list
 }
@@ -3530,6 +3637,62 @@ mod tests {
         let all_text = visible_text(&runtime);
         assert!(!all_text.contains("[Image:"), "{all_text}");
         assert!(all_text.contains("Loading image…"), "{all_text}");
+    }
+
+    #[test]
+    fn image_attachment_preview_button_loads_and_hides_preview() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "personal-005")
+                .expect("fixture mail");
+            mail.attachments = Some(vec![emc2_core::MailAttachment {
+                id: "preview-1".into(),
+                filename: "photo.png".into(),
+                content_type: "image/png".into(),
+                size: 4,
+                unavailable: None,
+                content_id: None,
+                upload_id: Some("upload-preview".into()),
+                source_index: Some(0),
+                remote_part: None,
+                size_is_estimate: None,
+                content: None,
+            }]);
+        }
+        state.open_mail("personal-005");
+        state.pending_commands.clear();
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime
+            .find("attachment-preview-button-preview-1")
+            .expect("preview button");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("attachment-preview-panel-preview-1").is_some());
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::LoadAttachmentPreview { mail_id, attachment_id, key }
+                        if mail_id == "personal-005"
+                            && attachment_id == "preview-1"
+                            && key == "attachment-preview:personal-005:preview-1"
+                ))
+        );
+        let (x, y) = runtime
+            .find("attachment-preview-button-preview-1")
+            .expect("hide preview button");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("attachment-preview-panel-preview-1").is_none());
     }
 
     #[test]

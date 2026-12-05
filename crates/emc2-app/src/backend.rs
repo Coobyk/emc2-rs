@@ -1979,6 +1979,14 @@ impl BackendWorker {
                 self.load_embedded_image(mail_id, attachment_id, key);
                 return;
             }
+            BackendCommand::LoadAttachmentPreview {
+                mail_id,
+                attachment_id,
+                key,
+            } => {
+                self.load_attachment_preview(mail_id, attachment_id, key);
+                return;
+            }
             BackendCommand::ImportNotificationSound { path } => {
                 self.import_notification_sound(&path)
             }
@@ -2079,6 +2087,58 @@ impl BackendWorker {
         Ok(())
     }
 
+    fn stored_attachment_bytes(
+        &self,
+        mail_id: &str,
+        file: &emc2_core::MailAttachment,
+    ) -> Result<Vec<u8>, BackendError> {
+        let bytes = if let Some(upload_id) = &file.upload_id {
+            self.store.upload_bytes(upload_id)?
+        } else {
+            self.store
+                .get_attachment_bytes(mail_id, &file.id)?
+                .ok_or_else(|| BackendError("Attachment bytes are unavailable.".into()))?
+        };
+        if bytes.len() as u64 != file.size && file.size_is_estimate != Some(true) {
+            return Err(BackendError("Attachment bytes are incomplete.".into()));
+        }
+        Ok(bytes)
+    }
+
+    fn load_attachment_preview(&self, mail_id: String, attachment_id: String, key: String) {
+        let result = (|| {
+            let mail = self
+                .store
+                .get_mail(&mail_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "This email is unavailable.".to_string())?;
+            let file = mail
+                .attachments
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|file| file.id == attachment_id)
+                .ok_or_else(|| "Attachment not found.".to_string())?;
+            let image_type = matches!(
+                file.content_type.to_ascii_lowercase().as_str(),
+                "image/png"
+                    | "image/jpeg"
+                    | "image/gif"
+                    | "image/webp"
+                    | "image/bmp"
+                    | "image/avif"
+            );
+            if !image_type || file.size > 524_288 || file.unavailable == Some(true) {
+                return Err("Image preview is unavailable. Download the file to open it.".into());
+            }
+            self.stored_attachment_bytes(&mail_id, file)
+                .map(|bytes| Arc::<[u8]>::from(bytes))
+                .map_err(|error| error.to_string())
+        })();
+        self.sink
+            .emit(BackendEvent::RemoteImageLoaded { src: key, result });
+    }
+
     fn save_attachment(
         &self,
         mail_id: &str,
@@ -2101,16 +2161,7 @@ impl BackendWorker {
                 "Attachment must be retrieved before download.".into(),
             ));
         }
-        let bytes = if let Some(upload_id) = &file.upload_id {
-            self.store.upload_bytes(upload_id)?
-        } else {
-            self.store
-                .get_attachment_bytes(mail_id, attachment_id)?
-                .ok_or_else(|| BackendError("Attachment bytes are unavailable.".into()))?
-        };
-        if bytes.len() as u64 != file.size && file.size_is_estimate != Some(true) {
-            return Err(BackendError("Attachment bytes are incomplete.".into()));
-        }
+        let bytes = self.stored_attachment_bytes(mail_id, file)?;
         std::fs::write(path, bytes)?;
         Ok(())
     }

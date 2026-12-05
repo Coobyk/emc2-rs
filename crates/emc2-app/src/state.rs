@@ -1431,6 +1431,11 @@ pub enum BackendCommand {
         attachment_id: String,
         key: String,
     },
+    LoadAttachmentPreview {
+        mail_id: String,
+        attachment_id: String,
+        key: String,
+    },
 }
 
 #[derive(Clone)]
@@ -1568,6 +1573,7 @@ pub struct AppState {
     pub outbox_id_aliases: BTreeMap<String, String>,
     pub image_cache: Option<Arc<ImageCache>>,
     pub remote_images: BTreeMap<String, RemoteImageLoad>,
+    pub attachment_previews: BTreeSet<String>,
     pub logo_images: BTreeMap<String, RemoteImageLoad>,
     pub logo_scan_busy: bool,
 
@@ -1765,6 +1771,7 @@ impl AppState {
             outbox_id_aliases: BTreeMap::new(),
             image_cache: None,
             remote_images: BTreeMap::new(),
+            attachment_previews: BTreeSet::new(),
             logo_images: BTreeMap::new(),
             logo_scan_busy: false,
             fixed_now_ms,
@@ -2413,6 +2420,10 @@ impl AppState {
     pub fn toggle_privacy_mode(&mut self) {
         self.privacy_mode = !self.privacy_mode;
         self.privacy_session_show_images = false;
+        for key in self.attachment_previews.iter().cloned().collect::<Vec<_>>() {
+            self.remote_images.remove(&key);
+        }
+        self.attachment_previews.clear();
         if !self.privacy_mode {
             self.request_logo_images();
         }
