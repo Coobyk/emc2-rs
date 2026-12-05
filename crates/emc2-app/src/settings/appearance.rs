@@ -231,6 +231,150 @@ const ACCENT_ORDER: [AccentChoice; 6] = [
     AccentChoice::Graphite,
 ];
 
+fn reading_layout_key(index: usize) -> &'static str {
+    match index {
+        0 => "reading-layout-choice-0",
+        _ => "reading-layout-choice-1",
+    }
+}
+
+fn select_reading_layout(state: &mut AppState, index: usize) {
+    state.reading_layout = if index == 1 {
+        ReadingLayout::Full
+    } else {
+        ReadingLayout::Split
+    };
+}
+
+fn reading_layout_key_handler(
+    index: usize,
+) -> impl Fn(&mut AppState, &rune::KeyEvent, &mut rune::Tx) -> bool {
+    move |state, event, tx| {
+        if event.mods.alt || event.mods.ctrl || event.mods.logo {
+            return false;
+        }
+        let next = match event.key {
+            rune::Key::Home => Some(0),
+            rune::Key::End => Some(1),
+            rune::Key::Left | rune::Key::Up => Some((index + 1) % 2),
+            rune::Key::Right | rune::Key::Down => Some((index + 1) % 2),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        tx.focus(reading_layout_key(next), false);
+        select_reading_layout(state, next);
+        true
+    }
+}
+
+fn reading_layout_mockup(full: bool, selected: bool, theme: &Emc2Theme) -> El {
+    let ink = if selected {
+        theme.accent_ink
+    } else {
+        theme.text_secondary
+    }
+    .alpha(0.5);
+    let mockup = el()
+        .key("reading-layout-mockup")
+        .size(66.0, 36.0)
+        .radius(4.0)
+        .border(1.0, if selected { Color::TRANSPARENT } else { ink });
+    if full {
+        mockup.child(
+            el().key("reading-layout-mockup-full")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(ink.alpha(0.18))
+                .a11y_hidden(),
+        )
+    } else {
+        mockup
+            .child(
+                el().key("reading-layout-mockup-list")
+                    .absolute(0.0, 0.0)
+                    .size(21.0, 36.0)
+                    .fill(ink)
+                    .a11y_hidden(),
+            )
+            .child(
+                el().key("reading-layout-mockup-reader")
+                    .absolute(24.0, 0.0)
+                    .size(42.0, 36.0)
+                    .fill(ink.alpha(0.18))
+                    .a11y_hidden(),
+            )
+    }
+}
+
+fn reading_layout_choice(
+    theme: &Emc2Theme,
+    index: usize,
+    label: &'static str,
+    full: bool,
+    selected: bool,
+) -> El {
+    col()
+        .key(reading_layout_key(index))
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(if selected {
+            theme.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .focusable(true)
+        .focus_selected(selected)
+        .role("radio")
+        .checked(selected)
+        .label(label)
+        .on_key(reading_layout_key_handler(index))
+        .on_press(move |s: &mut AppState| select_reading_layout(s, index))
+        .child(reading_layout_mockup(full, selected, theme))
+        .child(
+            text(label)
+                .font(TextStyle::new(13.0, 400.0).lh(16.0))
+                .align(rune::Align::Center)
+                .color(if selected {
+                    theme.accent_ink
+                } else {
+                    theme.text_secondary
+                }),
+        )
+}
+
+fn reading_layout_control(state: &AppState, theme: &Emc2Theme) -> El {
+    row()
+        .key("reading-layout-control")
+        .gap(4.0)
+        .padding(2.0)
+        .radius(10.0)
+        .fill(theme.chrome)
+        .border(1.0, theme.line)
+        .role("radiogroup")
+        .label("Reading pane layout")
+        .focus_group()
+        .child(reading_layout_choice(
+            theme,
+            0,
+            "Side by side",
+            false,
+            state.reading_layout == ReadingLayout::Split,
+        ))
+        .child(reading_layout_choice(
+            theme,
+            1,
+            "Full width",
+            true,
+            state.reading_layout == ReadingLayout::Full,
+        ))
+}
+
 pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let appearance_index = match state.theme.appearance {
         AppearanceMode::System => 0,
@@ -250,10 +394,6 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         ReaderToolbarMode::CompactOneRow => 0,
         ReaderToolbarMode::ActionsOnly => 1,
         ReaderToolbarMode::TwoRows => 2,
-    };
-    let reading_index = match state.reading_layout {
-        ReadingLayout::Split => 0,
-        ReadingLayout::Full => 1,
     };
     let frame_index = match state.frame_inset {
         FrameInset::Inset => 0,
@@ -358,20 +498,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                     theme,
                     "Reading pane",
                     "Split keeps the list beside the reader; Full gives the reader the whole width.",
-                    segmented(
-                        kit,
-                        "reading-layout-control",
-                        "Reading pane layout",
-                        &["Side by side", "Full width"],
-                        reading_index,
-                        |s, index| {
-                            s.reading_layout = if index == 1 {
-                                ReadingLayout::Full
-                            } else {
-                                ReadingLayout::Split
-                            };
-                        },
-                    ),
+                    reading_layout_control(state, theme),
                 ),
                 setting_row(
                     "density-row",
@@ -656,6 +783,35 @@ mod tests {
         assert!(texts.iter().any(|text| {
             text.contains("hides Emc² in the system tray when the OS tray host supports it")
         }));
+    }
+
+    #[test]
+    fn reading_layout_mockup_choices_wrap_keyboard_selection() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        for key in [
+            "reading-layout-control",
+            "reading-layout-choice-0",
+            "reading-layout-choice-1",
+            "reading-layout-mockup-list",
+            "reading-layout-mockup-full",
+        ] {
+            assert_key(&rt, key);
+        }
+        click_key(&mut rt, "reading-layout-choice-1");
+        assert_eq!(rt.state.reading_layout, crate::state::ReadingLayout::Full);
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        assert_eq!(rt.state.reading_layout, crate::state::ReadingLayout::Split);
+        rt.key(KeyEvent::from(Key::Left));
+        rt.frame(0.0);
+        assert_eq!(rt.state.reading_layout, crate::state::ReadingLayout::Full);
+        rt.key(KeyEvent::from(Key::Home));
+        rt.frame(0.0);
+        assert_eq!(rt.state.reading_layout, crate::state::ReadingLayout::Split);
+        rt.key(KeyEvent::from(Key::End));
+        rt.frame(0.0);
+        assert_eq!(rt.state.reading_layout, crate::state::ReadingLayout::Full);
     }
 
     #[test]
