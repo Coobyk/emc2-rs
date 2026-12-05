@@ -272,7 +272,7 @@ fn apply_body_link(s: &mut AppState) {
         .map(|compose| compose.link_edit.text.trim().to_string())
         .unwrap_or_default();
     let Some(url) = compose_link(&value) else {
-        set_compose_status(s, "Enter a valid http, https or mailto link.");
+        set_compose_status(s, "Enter a valid web or email link without credentials.");
         return;
     };
     edit_compose_body(s, |body| body.set_mark(rune::edit::Mark::Link(url)));
@@ -282,10 +282,11 @@ fn apply_body_link(s: &mut AppState) {
     }
 }
 
-fn remove_body_link(s: &mut AppState) {
-    edit_compose_body(s, |body| {
-        body.remove_mark(&rune::edit::Mark::Link(String::new()));
-    });
+fn cancel_body_link(s: &mut AppState) {
+    if let Some(compose) = &mut s.compose {
+        compose.link_open = false;
+        compose.link_edit.replace_text("");
+    }
 }
 
 fn replace_body_preserving_format(edit: &mut rune::TextEdit, replacement: &str) {
@@ -2736,6 +2737,32 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         ("B", "compose-format-bold", BodyFormat::Bold),
         ("I", "compose-format-italic", BodyFormat::Italic),
         ("U", "compose-format-underline", BodyFormat::Underline),
+    ] {
+        format_bar = format_bar.child(text_button_disabled(
+            label,
+            key,
+            kit,
+            ButtonVariant::GhostMuted,
+            frozen,
+            move |s: &mut AppState| toggle_body_format(s, format),
+        ));
+    }
+    format_bar = format_bar.child(text_button_disabled(
+        "Link",
+        "compose-format-link",
+        kit,
+        ButtonVariant::GhostMuted,
+        frozen,
+        |s: &mut AppState| {
+            if let Some(compose) = &mut s.compose {
+                compose.link_open = !compose.link_open;
+                if compose.link_open {
+                    compose.link_edit.replace_text("");
+                }
+            }
+        },
+    ));
+    for (label, key, format) in [
         (
             "• List",
             "compose-format-bullet-list",
@@ -2757,18 +2784,6 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             move |s: &mut AppState| toggle_body_format(s, format),
         ));
     }
-    format_bar = format_bar.child(text_button_disabled(
-        "Link",
-        "compose-format-link",
-        kit,
-        ButtonVariant::GhostMuted,
-        frozen,
-        |s: &mut AppState| {
-            if let Some(compose) = &mut s.compose {
-                compose.link_open = !compose.link_open;
-            }
-        },
-    ));
     body_column = body_column.child(format_bar);
     if compose.link_open {
         let link_input = TextInput::new(&compose.link_edit)
@@ -2777,7 +2792,16 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             .width(Some(240.0))
             .on_edit(|s: &mut AppState| {
                 &mut s.compose.as_mut().expect("composer is open").link_edit
-            });
+            })
+            .on_key(|s: &mut AppState, event, _| {
+                if event.key == rune::Key::Escape {
+                    cancel_body_link(s);
+                    true
+                } else {
+                    false
+                }
+            })
+            .on_submit(|s: &mut AppState, _| apply_body_link(s));
         body_column = body_column.child(
             row()
                 .key("compose-link-controls")
@@ -2785,20 +2809,20 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                 .gap(6.0)
                 .child(link_input.build(kit).key("compose-link-input"))
                 .child(text_button_disabled(
-                    "Apply link",
-                    "compose-apply-link",
+                    "Add link",
+                    "compose-add-link",
                     kit,
                     ButtonVariant::Outline,
                     frozen,
                     apply_body_link,
                 ))
                 .child(text_button_disabled(
-                    "Remove link",
-                    "compose-remove-link",
+                    "Cancel link",
+                    "compose-cancel-link",
                     kit,
                     ButtonVariant::GhostMuted,
                     frozen,
-                    remove_body_link,
+                    cancel_body_link,
                 )),
         );
     }
@@ -4155,6 +4179,86 @@ subject",
             Some("<p>Hello <strong>world</strong></p>")
         );
         assert_eq!(draft.body, "Hello world");
+    }
+
+    #[test]
+    fn link_controls_add_and_cancel_like_electron() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer opens");
+            compose.body.replace_text("Hello world");
+            compose.body.set_selection(6, 11);
+        }
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "compose-format-link");
+        assert!(rt.find("compose-link-input").is_some());
+        rt.update(|state, _| {
+            state
+                .compose
+                .as_mut()
+                .expect("composer")
+                .link_edit
+                .replace_text("https://example.com");
+        });
+        assert!(rt.find("compose-add-link").is_some());
+        rt.update(|state, _| {
+            apply_body_link(state);
+            let compose = state.compose.as_ref().expect("composer");
+            assert!(!compose.link_open);
+            assert!(compose.link_edit.text.is_empty());
+            state.save_current_draft();
+        });
+        rt.update(|state, _| {
+            let draft = state
+                .drafts
+                .iter()
+                .find(|draft| {
+                    Some(&draft.id)
+                        == state
+                            .compose
+                            .as_ref()
+                            .and_then(|compose| compose.draft_id.as_ref())
+                })
+                .expect("draft");
+            assert_eq!(
+                draft.html.as_deref(),
+                Some(r#"<p>Hello <a href="https://example.com/">world</a></p>"#)
+            );
+        });
+
+        click(&mut rt, "compose-format-link");
+        rt.update(|state, _| {
+            state
+                .compose
+                .as_mut()
+                .expect("composer")
+                .link_edit
+                .replace_text("https://cancelled.example");
+        });
+        assert!(rt.find("compose-cancel-link").is_some());
+        rt.update(|state, _| {
+            cancel_body_link(state);
+            let compose = state.compose.as_ref().expect("composer");
+            assert!(!compose.link_open);
+            assert!(compose.link_edit.text.is_empty());
+            let draft = state
+                .drafts
+                .iter()
+                .find(|draft| {
+                    Some(&draft.id)
+                        == state
+                            .compose
+                            .as_ref()
+                            .and_then(|compose| compose.draft_id.as_ref())
+                })
+                .expect("draft");
+            assert_eq!(
+                draft.html.as_deref(),
+                Some(r#"<p>Hello <a href="https://example.com/">world</a></p>"#)
+            );
+        });
     }
 
     #[test]

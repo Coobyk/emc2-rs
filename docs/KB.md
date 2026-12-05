@@ -193,9 +193,10 @@ pretending parity:
 - Gmail custom labels now synchronize, render by account-specific label name and can be edited through the reader dialog with provider-confirmed writes. The mail-list Gmail-label filter is implemented account-scoped and is available in both ordinary inbox and summary-control layouts, though the combined Electron filter-popover layout is not yet pixel-exact.
 - Oversized Gmail sync recovery is implemented through bounded `format=full` metadata reads: unavailable bodies are marked explicitly and Google attachment locators retain exact size/identity for later retrieval. IMAP oversized-message envelope/bodystructure recovery is implemented, including estimated attachment identities. Gmail provider attachment download/rebinding is implemented with exact metadata identity, size and source-hash validation plus encrypted upload storage, IMAP retrieval is implemented with transfer decoding, though it is memory-buffered rather than stream/cancel-exact. Image attachment previewing is implemented with the original type/size limits and privacy clearing. Reader downloads expose loading state and cooperative cancellation that prevents caching/rebinding; Gmail network futures are dropped promptly, while blocking IMAP sockets can finish in the background before being discarded. Provider-held files use one native-save-dialog click followed by retrieval, encrypted rebinding and writing; exact browser object-url download behavior is still missing.
 - Provider-backed inbox restoration is now implemented for Gmail and IMAP. The IMAP path uses the recorded archive mailbox and atomic MOVE support, but the Electron implementation’s deepest message-identity rechecks and copy-confirmed fallback behavior are not yet fully mirrored.
-- Rich compose formatting is implemented through the native rich text editor,
-  but its link-editing popover, paste/caret restoration and privacy-veil focus
-  behavior are not yet pixel- or interaction-exact with Electron.
+- Rich compose formatting is implemented through the native rich text editor.
+  Inline link controls now use the original ordering, labels, validation copy,
+  Enter submission and Escape/cancel semantics, but paste/caret restoration and
+  privacy-veil focus behavior are not yet pixel- or interaction-exact with Electron.
 - BIMI DNS logo lookup, registry+BIMI unknown-domain negative caching and the
   Electron favicon memory/coalescing/concurrency contracts and bounded
   per-domain registry/BIMI resolution are implemented, including shared in-flight registry downloads, stored-fetch-time freshness and stale offline fallback.
