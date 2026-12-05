@@ -2132,7 +2132,7 @@ impl BackendWorker {
                 return Err("Image preview is unavailable. Download the file to open it.".into());
             }
             self.stored_attachment_bytes(&mail_id, file)
-                .map(|bytes| Arc::<[u8]>::from(bytes))
+                .map(Arc::<[u8]>::from)
                 .map_err(|error| error.to_string())
         })();
         self.sink
