@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Utc};
-use emc2_core::{Draft, DraftAttachment, OutboxState, missed_schedule};
+use emc2_core::{
+    Draft, DraftAttachment, OutboxState, compose_link, missed_schedule, valid_compose_markup,
+};
 use rune::{Align, Color, Current, El, FileDialogOptions, Side, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
@@ -33,7 +35,6 @@ fn mark_unsaved(s: &mut AppState) {
     if composer_frozen(s) {
         return;
     }
-    clear_stale_html(s);
     if let Some(compose) = &mut s.compose {
         compose.save_status = "Unsaved changes".into();
     }
@@ -232,6 +233,90 @@ fn text_button_disabled(
         .key(key)
 }
 
+#[derive(Clone, Copy)]
+enum BodyFormat {
+    Bold,
+    Italic,
+    Underline,
+    BulletList,
+    NumberedList,
+    Quote,
+}
+
+fn edit_compose_body(s: &mut AppState, edit: impl FnOnce(&mut rune::TextEdit)) {
+    if composer_frozen(s) {
+        return;
+    }
+    if let Some(compose) = &mut s.compose {
+        compose.rich_body = true;
+        edit(&mut compose.body);
+    }
+    mark_unsaved(s);
+}
+
+fn toggle_body_format(s: &mut AppState, format: BodyFormat) {
+    edit_compose_body(s, |body| match format {
+        BodyFormat::Bold => body.toggle_mark(rune::edit::Mark::Bold),
+        BodyFormat::Italic => body.toggle_mark(rune::edit::Mark::Italic),
+        BodyFormat::Underline => body.toggle_mark(rune::edit::Mark::Underline),
+        BodyFormat::BulletList => body.toggle_block(rune::edit::Block::Bullet(0)),
+        BodyFormat::NumberedList => body.toggle_block(rune::edit::Block::Numbered(0)),
+        BodyFormat::Quote => body.toggle_block(rune::edit::Block::Quote),
+    });
+}
+
+fn apply_body_link(s: &mut AppState) {
+    let value = s
+        .compose
+        .as_ref()
+        .map(|compose| compose.link_edit.text.trim().to_string())
+        .unwrap_or_default();
+    let Some(url) = compose_link(&value) else {
+        set_compose_status(s, "Enter a valid http, https or mailto link.");
+        return;
+    };
+    edit_compose_body(s, |body| body.set_mark(rune::edit::Mark::Link(url)));
+    if let Some(compose) = &mut s.compose {
+        compose.link_open = false;
+        compose.link_edit.replace_text("");
+    }
+}
+
+fn remove_body_link(s: &mut AppState) {
+    edit_compose_body(s, |body| {
+        body.remove_mark(&rune::edit::Mark::Link(String::new()));
+    });
+}
+
+fn replace_body_preserving_format(edit: &mut rune::TextEdit, replacement: &str) {
+    let old = edit.text.clone();
+    if old == replacement {
+        return;
+    }
+    let mut prefix = 0;
+    for ((_, a), (_, b)) in old.char_indices().zip(replacement.char_indices()) {
+        if a != b {
+            break;
+        }
+        prefix += a.len_utf8();
+    }
+    let mut suffix = 0;
+    let mut old_chars = old[prefix..].chars().rev().peekable();
+    let mut new_chars = replacement[prefix..].chars().rev().peekable();
+    while let (Some(&a), Some(&b)) = (old_chars.peek(), new_chars.peek()) {
+        if a != b {
+            break;
+        }
+        suffix += a.len_utf8();
+        old_chars.next();
+        new_chars.next();
+    }
+    let old_end = old.len().saturating_sub(suffix).max(prefix);
+    let new_end = replacement.len().saturating_sub(suffix).max(prefix);
+    edit.set_selection(prefix, old_end);
+    edit.insert(&replacement[prefix..new_end]);
+}
+
 fn composer_icon_button(
     icon: &'static rune::Icon,
     label: &'static str,
@@ -338,7 +423,6 @@ fn compose_account_identity(state: &AppState, account_id: &str) -> (String, Stri
 
 const MAX_SUBJECT_CHARS: usize = 998;
 const MAX_BODY_CHARS: usize = 1_000_000;
-const MAX_COMPOSE_HTML_CHARS: usize = 256_000;
 const MAX_RECIPIENTS_PER_FIELD: usize = 100;
 const MAX_ADDRESS_CHARS: usize = 320;
 const ATTACHMENT_COUNT_LIMIT: usize = 20;
@@ -1097,14 +1181,9 @@ fn validate_send_payload(state: &AppState, compose: &ComposeState) -> Result<(),
         .as_ref()
         .and_then(|id| state.drafts.iter().find(|draft| &draft.id == id))
         && let Some(html) = &draft.html
+        && !valid_compose_markup(Some(html), &draft.body)
     {
-        if html.chars().count() > MAX_COMPOSE_HTML_CHARS {
-            return Err("Formatted content is too large.".into());
-        }
-        return Err(
-            "Formatted content has not been revalidated in the plain-text composer. Edit the body to convert it to plain text before sending."
-                .into(),
-        );
+        return Err("Formatted content is invalid. Edit the body before sending.".into());
     }
     Ok(())
 }
@@ -1130,19 +1209,6 @@ fn validate_send_envelope(
 fn set_compose_status(s: &mut AppState, value: impl Into<String>) {
     if let Some(compose) = &mut s.compose {
         compose.save_status = value.into();
-    }
-}
-
-fn clear_stale_html(s: &mut AppState) {
-    let Some(draft_id) = s
-        .compose
-        .as_ref()
-        .and_then(|compose| compose.draft_id.clone())
-    else {
-        return;
-    };
-    if let Some(draft) = s.drafts.iter_mut().find(|draft| draft.id == draft_id) {
-        draft.html = None;
     }
 }
 
@@ -1331,13 +1397,13 @@ fn set_compose_account(s: &mut AppState, next_account: String) {
     if let Some(compose) = &mut s.compose {
         compose.account_id = next_account;
         compose.thread_id = None;
-        compose.body.text = replace_signature(
+        let replacement = replace_signature(
             &compose.body.text,
             previous_signature.as_deref(),
             next_signature.as_deref(),
         );
+        replace_body_preserving_format(&mut compose.body, &replacement);
     }
-    clear_stale_html(s);
     mark_unsaved(s);
 }
 
@@ -1362,7 +1428,7 @@ fn insert_template_exact(s: &mut AppState, template_id: String) {
         }
         let suffix = signature.as_deref().map(signature_suffix);
         let body = compose.body.text.clone();
-        compose.body.text = match suffix
+        let replacement = match suffix
             .as_deref()
             .and_then(|suffix| body.strip_suffix(suffix).map(|prefix| (prefix, suffix)))
         {
@@ -1377,8 +1443,8 @@ fn insert_template_exact(s: &mut AppState, template_id: String) {
                 template.body
             ),
         };
+        replace_body_preserving_format(&mut compose.body, &replacement);
     }
-    clear_stale_html(s);
     mark_unsaved(s);
 }
 
@@ -2664,6 +2730,78 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         );
     }
     body_column = body_column.child(attachment_list);
+
+    let mut format_bar = row().key("compose-format-bar").center_y().gap(4.0);
+    for (label, key, format) in [
+        ("B", "compose-format-bold", BodyFormat::Bold),
+        ("I", "compose-format-italic", BodyFormat::Italic),
+        ("U", "compose-format-underline", BodyFormat::Underline),
+        (
+            "• List",
+            "compose-format-bullet-list",
+            BodyFormat::BulletList,
+        ),
+        (
+            "1. List",
+            "compose-format-numbered-list",
+            BodyFormat::NumberedList,
+        ),
+        ("Quote", "compose-format-quote", BodyFormat::Quote),
+    ] {
+        format_bar = format_bar.child(text_button_disabled(
+            label,
+            key,
+            kit,
+            ButtonVariant::GhostMuted,
+            frozen,
+            move |s: &mut AppState| toggle_body_format(s, format),
+        ));
+    }
+    format_bar = format_bar.child(text_button_disabled(
+        "Link",
+        "compose-format-link",
+        kit,
+        ButtonVariant::GhostMuted,
+        frozen,
+        |s: &mut AppState| {
+            if let Some(compose) = &mut s.compose {
+                compose.link_open = !compose.link_open;
+            }
+        },
+    ));
+    body_column = body_column.child(format_bar);
+    if compose.link_open {
+        let link_input = TextInput::new(&compose.link_edit)
+            .label("Link address")
+            .placeholder("https://example.com")
+            .width(Some(240.0))
+            .on_edit(|s: &mut AppState| {
+                &mut s.compose.as_mut().expect("composer is open").link_edit
+            });
+        body_column = body_column.child(
+            row()
+                .key("compose-link-controls")
+                .center_y()
+                .gap(6.0)
+                .child(link_input.build(kit).key("compose-link-input"))
+                .child(text_button_disabled(
+                    "Apply link",
+                    "compose-apply-link",
+                    kit,
+                    ButtonVariant::Outline,
+                    frozen,
+                    apply_body_link,
+                ))
+                .child(text_button_disabled(
+                    "Remove link",
+                    "compose-remove-link",
+                    kit,
+                    ButtonVariant::GhostMuted,
+                    frozen,
+                    remove_body_link,
+                )),
+        );
+    }
 
     body_column = body_column.child(
         TextArea::new(&compose.body)
@@ -3955,7 +4093,7 @@ subject",
     }
 
     #[test]
-    fn stale_html_blocks_send_until_plain_text_edit_clears_it() {
+    fn plain_drafts_have_no_html_and_mismatched_html_blocks_send() {
         let mut state = AppState::demo();
         state.open_new_compose();
         {
@@ -3970,25 +4108,53 @@ subject",
             .as_ref()
             .and_then(|compose| compose.draft_id.clone())
             .expect("draft id");
+        let draft = state
+            .drafts
+            .iter()
+            .find(|draft| draft.id == draft_id)
+            .expect("draft");
+        assert_eq!(draft.body, "Body");
+        assert!(draft.html.is_none());
         state
             .drafts
             .iter_mut()
             .find(|draft| draft.id == draft_id)
             .expect("draft")
-            .html = Some("<p>Body</p>".into());
+            .html = Some("<p>Different</p>".into());
         let compose = state.compose.clone().expect("composer");
         assert!(validate_send_envelope(&state, &compose, None).is_err());
-        mark_unsaved(&mut state);
-        assert!(
-            state
-                .drafts
-                .iter()
-                .find(|draft| draft.id == draft_id)
-                .expect("draft")
-                .html
-                .is_none()
+    }
+
+    #[test]
+    fn rich_formatting_saves_canonical_html_and_derived_plain_text() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer opens");
+            compose.to.replace_text("maya@example.org");
+            compose.subject.replace_text("Hello");
+            compose.body.replace_text("Hello world");
+            compose.body.set_selection(6, 11);
+            compose.body.toggle_mark(rune::edit::Mark::Bold);
+            compose.rich_body = true;
+        }
+        state.save_current_draft();
+        let draft = state
+            .drafts
+            .iter()
+            .find(|draft| {
+                Some(&draft.id)
+                    == state
+                        .compose
+                        .as_ref()
+                        .and_then(|compose| compose.draft_id.as_ref())
+            })
+            .expect("draft");
+        assert_eq!(
+            draft.html.as_deref(),
+            Some("<p>Hello <strong>world</strong></p>")
         );
-        assert!(validate_send_envelope(&state, &compose, None).is_ok());
+        assert_eq!(draft.body, "Hello world");
     }
 
     #[test]

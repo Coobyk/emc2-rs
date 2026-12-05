@@ -10,8 +10,8 @@ use emc2_core::{
     McpSettings, OutboxState, OutboxStatus, PrivacyAccount, PrivacyWords, Project, ProjectDecision,
     Provider, RecentRecipient, Rule, SavedContact, SavedView, SavedViewKind, SavedViewSort,
     SyntheticDataset, apply_privacy_words, collect_mail_private_names, compile_mail_search,
-    embedded_attachment, image_source, inbox_tab, learned_owner_names, parse_mail_content,
-    redact_private_text, scoped_message_names,
+    compose_markup, embedded_attachment, image_source, inbox_tab, learned_owner_names,
+    parse_mail_content, redact_private_text, scoped_message_names,
 };
 use rune::{Image, ImageCache, Key, Mods, TextEdit};
 
@@ -804,6 +804,9 @@ pub struct ComposeState {
     pub show_cc_bcc: bool,
     pub subject: TextEdit,
     pub body: TextEdit,
+    pub rich_body: bool,
+    pub link_open: bool,
+    pub link_edit: TextEdit,
     pub minimized: bool,
     pub expanded: bool,
     pub inline_under_mail_id: Option<String>,
@@ -814,6 +817,26 @@ pub struct ComposeState {
     pub account_menu_open: bool,
     pub recipient_completion: RecipientCompletion,
     pub send_phase: ComposeSendPhase,
+}
+
+fn compose_body_edit(body: &str, html: Option<&str>) -> TextEdit {
+    let edit = html
+        .filter(|html| !html.trim().is_empty())
+        .map(TextEdit::from_html)
+        .unwrap_or_else(|| TextEdit::new(body));
+    edit.rich()
+        .allow_marks([
+            rune::edit::Mark::Bold,
+            rune::edit::Mark::Italic,
+            rune::edit::Mark::Underline,
+            rune::edit::Mark::Link(String::new()),
+        ])
+        .allow_blocks([
+            rune::edit::Block::Paragraph,
+            rune::edit::Block::Bullet(0),
+            rune::edit::Block::Numbered(0),
+            rune::edit::Block::Quote,
+        ])
 }
 
 impl ComposeState {
@@ -829,7 +852,10 @@ impl ComposeState {
             bcc: TextEdit::new(""),
             show_cc_bcc: false,
             subject: TextEdit::new(""),
-            body: TextEdit::new(""),
+            body: compose_body_edit("", None),
+            rich_body: false,
+            link_open: false,
+            link_edit: TextEdit::new(""),
             minimized: false,
             expanded: false,
             inline_under_mail_id: None,
@@ -881,7 +907,8 @@ impl ComposeState {
         state.show_cc_bcc = draft.cc.as_ref().is_some_and(|items| !items.is_empty())
             || draft.bcc.as_ref().is_some_and(|items| !items.is_empty());
         state.subject.replace_text(draft.subject.clone());
-        state.body.replace_text(draft.body.clone());
+        state.body = compose_body_edit(&draft.body, draft.html.as_deref());
+        state.rich_body = draft.html.is_some();
         state.save_status = "Saved".into();
         state
     }
@@ -2982,6 +3009,24 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| self.next_local_id("draft"));
         let now = self.now_ms();
+        let formatted = if compose.rich_body || !compose.body.is_plain() {
+            match compose_markup(&compose.body.to_html()) {
+                Ok(content) => Some(content),
+                Err(error) => {
+                    if let Some(current) = &mut self.compose {
+                        current.save_status = error;
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let body = formatted
+            .as_ref()
+            .map(|content| content.body.clone())
+            .unwrap_or_else(|| compose.body.text.clone());
+        let html = formatted.map(|content| content.html);
         let draft = Draft {
             calendar_context: existing
                 .as_ref()
@@ -2993,7 +3038,7 @@ impl AppState {
                 .map_or(1, |draft| draft.revision.saturating_add(1)),
             updated_at: now,
             send_unknown: existing.as_ref().is_some_and(|draft| draft.send_unknown),
-            html: existing.as_ref().and_then(|draft| draft.html.clone()),
+            html,
             invitation: existing.as_ref().and_then(|draft| draft.invitation.clone()),
             cc: non_empty_addresses(&compose.cc.text),
             bcc: non_empty_addresses(&compose.bcc.text),
@@ -3002,7 +3047,7 @@ impl AppState {
                 .and_then(|draft| draft.attachments.clone()),
             to: split_addresses(&compose.to.text),
             subject: compose.subject.text.clone(),
-            body: compose.body.text.clone(),
+            body,
             in_reply_to: compose.in_reply_to.clone(),
             thread_id: compose.thread_id.clone(),
             references: existing.as_ref().and_then(|draft| draft.references.clone()),

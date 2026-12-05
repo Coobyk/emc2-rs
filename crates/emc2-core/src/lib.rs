@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Pure domain types, classification, search, sanitization, privacy and workspace models for Emc².
 
+pub mod compose_content;
 pub mod content;
 pub mod fixtures;
 pub mod inbox_autopilot;
@@ -15,6 +16,7 @@ pub mod types;
 pub mod updates;
 pub mod workspace;
 
+pub use compose_content::*;
 pub use content::*;
 pub use fixtures::*;
 pub use inbox_autopilot::*;

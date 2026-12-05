@@ -159,6 +159,9 @@ still require current test receipts before being claimed for a change:
 The Rust shell deliberately surfaces some incomplete integrations instead of
 pretending parity:
 
+- Rich compose formatting is implemented through the native rich text editor,
+  but its link-editing popover, paste/caret restoration and privacy-veil focus
+  behavior are not yet pixel- or interaction-exact with Electron.
 - BIMI DNS logo lookup is not implemented yet, so sender-published BIMI
   marks do not participate between the theSVG registry and favicon fallback.
   Individual logo loading also lacks the original short-lived negative-cache
