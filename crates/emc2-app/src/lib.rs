@@ -383,13 +383,29 @@ fn tray_menu() -> Vec<rune::TrayItem> {
     ]
 }
 
-fn install_tray(app: &rune::App<AppState>) {
-    let handle = app.handle();
-    let mut rgba = vec![0u8; 32 * 32 * 4];
+fn tray_icon_pixels() -> (u32, Vec<u8>) {
+    let size = if cfg!(target_os = "linux") { 22 } else { 32 };
+    let decoded = rune::image::png_rgba8(include_bytes!("../assets/icon.png"));
+    if let Ok(icon) = decoded {
+        let resized =
+            image::imageops::resize(&icon, size, size, image::imageops::FilterType::Lanczos3);
+        return (size, resized.into_raw());
+    }
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&[42, 103, 242, 255]);
     }
-    let spec = rune::TraySpec::new("dev.emc2.mail", "Emc²", rune::TrayIcon::rgba(32, 32, rgba))
+    (size, rgba)
+}
+
+fn tray_icon() -> rune::TrayIcon {
+    let (size, rgba) = tray_icon_pixels();
+    rune::TrayIcon::rgba(size, size, rgba)
+}
+
+fn install_tray(app: &rune::App<AppState>) {
+    let handle = app.handle();
+    let spec = rune::TraySpec::new("dev.emc2.mail", "Emc²", tray_icon())
         .tooltip("Emc²")
         .menu(tray_menu());
     match rune::Tray::new(spec, move |event| match event {
@@ -1417,5 +1433,19 @@ mod tests {
         assert!(!state.connect_form.pending);
         assert_eq!(state.connect_form.error, None);
         assert_eq!(state.status_note.as_deref(), Some(GMAIL_BROWSER_OPEN_ERROR));
+    }
+
+    #[test]
+    fn tray_icon_uses_the_application_artwork_at_the_platform_size() {
+        let (size, rgba) = tray_icon_pixels();
+        assert_eq!(size, if cfg!(target_os = "linux") { 22 } else { 32 });
+        assert_eq!(rgba.len(), (size * size * 4) as usize);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[..3] != [42, 103, 242])
+        );
     }
 }

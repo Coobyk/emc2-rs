@@ -14,6 +14,7 @@ dirs.workspace = true
 emc2-core.workspace = true
 emc2-mail.workspace = true
 emc2-store.workspace = true
+image.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
 rune-notify.workspace = true

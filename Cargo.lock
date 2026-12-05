@@ -1209,6 +1209,7 @@ dependencies = [
  "emc2-core",
  "emc2-mail",
  "emc2-store",
+ "image",
  "reqwest",
  "rune",
  "rune-kit",
