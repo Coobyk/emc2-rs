@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Custom IMAP SMTP security now uses the Electron fixed 465/TLS or 587/STARTTLS selector instead of a free-form port field.
 - Account connection detail dialogs now use fixed provider-specific titles/forms like Electron instead of switching provider pills mid-entry.
 - Account connection forms now use the Electron provider guidance copy, expose official app-password help as an external link, and show the credential-storage footer in the dialog actions.
 - Custom IMAP connection now carries the optional “IMAP username (if different)” through encrypted account credentials, uses password labeling like Electron, and disables duplicate/back navigation while the connection check is pending.

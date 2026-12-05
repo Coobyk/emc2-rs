@@ -954,6 +954,7 @@ pub struct ConnectAccountForm {
     pub error: Option<String>,
     pub pending: bool,
     pub form_visible: bool,
+    pub smtp_port_select_open: bool,
 }
 
 impl Default for ConnectAccountForm {
@@ -973,6 +974,7 @@ impl Default for ConnectAccountForm {
             error: None,
             pending: false,
             form_visible: false,
+            smtp_port_select_open: false,
         }
     }
 }

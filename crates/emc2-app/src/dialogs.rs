@@ -2035,7 +2035,7 @@ fn calendar_event_dialog(
     dialog_frame("event-dialog", title, 560.0, theme, kit, body)
 }
 
-fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let form = &state.connect_form;
     let providers = [
         Provider::Gmail,
@@ -2260,15 +2260,48 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                         .grow(1.0),
                     )
                     .child(
-                        input_field(
-                            &form.smtp_port,
-                            "SMTP port",
-                            "465",
-                            "connect-smtp-port",
-                            kit,
-                            |s: &mut AppState| &mut s.connect_form.smtp_port,
-                        )
-                        .w(92.0),
+                        col()
+                            .key("connect-smtp-port-field")
+                            .w(150.0)
+                            .gap(5.0)
+                            .child(
+                                text("Port")
+                                    .key("connect-smtp-port-label")
+                                    .font(kit.ty.text_xsmall_medium)
+                                    .color(theme.text_secondary),
+                            )
+                            .child(
+                                Select::new(
+                                    "connect-smtp-port",
+                                    &["465 · TLS".to_string(), "587 · STARTTLS".to_string()],
+                                )
+                                .appearance(SelectAppearance::Field)
+                                .fill()
+                                .current(Some(match form.smtp_port.text.trim() {
+                                    "587" => "587 · STARTTLS",
+                                    _ => "465 · TLS",
+                                }))
+                                .open(form.smtp_port_select_open)
+                                .step_closed(true)
+                                .on_toggle(|s: &mut AppState| {
+                                    s.connect_form.smtp_port_select_open =
+                                        !s.connect_form.smtp_port_select_open;
+                                })
+                                .on_close(|s: &mut AppState| {
+                                    s.connect_form.smtp_port_select_open = false;
+                                })
+                                .on_choose(|s: &mut AppState, value: &str, _| {
+                                    s.connect_form.smtp_port.replace_text(
+                                        if value.starts_with("587") {
+                                            "587"
+                                        } else {
+                                            "465"
+                                        },
+                                    );
+                                    s.connect_form.smtp_port_select_open = false;
+                                })
+                                .build(kit, layer),
+                            ),
                     ),
             );
     }
@@ -3712,7 +3745,7 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
             DialogKind::CommandPalette => command_palette(state, theme, kit),
             DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit),
             DialogKind::Teach => teach_dialog(state, theme, kit),
-            DialogKind::ConnectAccount => connect_dialog(state, theme, kit),
+            DialogKind::ConnectAccount => connect_dialog(state, theme, kit, &mut dialog_layer),
             DialogKind::CalendarEventEditor => {
                 calendar_event_dialog(state, theme, kit, &mut dialog_layer)
             }
@@ -4272,6 +4305,24 @@ mod tests {
         assert!(has_key(&rt, "connect-app-password-help"));
         assert!(has_key(&rt, "connect-credential-storage"));
         assert!(has_key(&rt, "connect-password"));
+    }
+
+    #[test]
+    fn connect_custom_imap_smtp_port_uses_fixed_transport_choices() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::ConnectAccount);
+        state.connect_form.provider = Provider::Imap;
+        state.connect_form.form_visible = true;
+        state.connect_form.smtp_port.replace_text("465");
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "connect-smtp-port-trigger"));
+        click(&mut rt, "connect-smtp-port-trigger");
+        rt.settle_all();
+        assert!(rt.state.connect_form.smtp_port_select_open);
+        click(&mut rt, "option1");
+        rt.settle_all();
+        assert_eq!(rt.state.connect_form.smtp_port.text, "587");
+        assert!(!rt.state.connect_form.smtp_port_select_open);
     }
 
     #[test]
