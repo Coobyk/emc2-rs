@@ -88,6 +88,45 @@ fn known_missing_logo(dir: &Path, domain: &str) -> bool {
     misses.contains_key(domain)
 }
 
+fn favicon_miss_memory() -> &'static MissMemory {
+    static MEMORY: OnceLock<MissMemory> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn missing_favicon(memory: &MissMemory, dir: &Path, domain: &str) -> bool {
+    let Ok(mut memory) = memory.lock() else {
+        return false;
+    };
+    let Some(misses) = memory.get_mut(dir) else {
+        return false;
+    };
+    misses.retain(|_, at| at.elapsed() < REGISTRY_RETRY);
+    misses.contains_key(domain)
+}
+
+fn record_missing_favicon(memory: &MissMemory, dir: &Path, domain: &str) {
+    let Ok(mut memory) = memory.lock() else {
+        return;
+    };
+    if memory.len() >= 4
+        && !memory.contains_key(dir)
+        && let Some(oldest) = memory.keys().next().cloned()
+    {
+        memory.remove(&oldest);
+    }
+    let misses = memory.entry(dir.to_path_buf()).or_default();
+    misses.retain(|_, at| at.elapsed() < REGISTRY_RETRY);
+    if misses.len() >= 256
+        && let Some(oldest) = misses
+            .iter()
+            .max_by_key(|(_, at)| at.elapsed())
+            .map(|(domain, _)| domain.clone())
+    {
+        misses.remove(&oldest);
+    }
+    misses.insert(domain.into(), Instant::now());
+}
+
 fn record_missing_logo(dir: &Path, domain: &str) {
     let Ok(mut memory) = miss_memory().lock() else {
         return;
@@ -559,28 +598,39 @@ fn write_fallback_cache(file: &Path, image: &LogoImage) {
     }
 }
 
-async fn download_favicon(domain: &str) -> Option<LogoImage> {
-    let response = client(REQUEST_TIMEOUT)
-        .ok()?
-        .get(format!("{FAVICON_URL}/{domain}.ico"))
-        .send()
-        .await
-        .ok()?;
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .map(str::to_string)?;
-    if !response.status().is_success() || !content_type.starts_with("image/") {
+async fn download_favicon(dir: &Path, domain: &str) -> Option<LogoImage> {
+    let memory = favicon_miss_memory();
+    if missing_favicon(memory, dir, domain) {
         return None;
     }
-    let bytes = response_bytes(response, MAX_IMAGE_BYTES).await.ok()?;
-    (!bytes.is_empty()).then_some(LogoImage {
-        content_type,
-        bytes,
-    })
+    let image = async {
+        let response = client(REQUEST_TIMEOUT)
+            .ok()?
+            .get(format!("{FAVICON_URL}/{domain}.ico"))
+            .send()
+            .await
+            .ok()?;
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .map(str::to_string)?;
+        if !response.status().is_success() || !content_type.starts_with("image/") {
+            return None;
+        }
+        let bytes = response_bytes(response, MAX_IMAGE_BYTES).await.ok()?;
+        (!bytes.is_empty()).then_some(LogoImage {
+            content_type,
+            bytes,
+        })
+    }
+    .await;
+    if image.is_none() {
+        record_missing_favicon(memory, dir, domain);
+    }
+    image
 }
 
 async fn resolve_with_registry(
@@ -620,7 +670,7 @@ async fn resolve_with_registry(
         if let Some(image) = stale_logo() {
             return (LogoStatus::Found, Some(image));
         }
-        if favicon_fallback && let Some(image) = download_favicon(domain).await {
+        if favicon_fallback && let Some(image) = download_favicon(dir, domain).await {
             write_fallback_cache(&fallback_file, &image);
             trim_image_cache(&cache_dir);
             return (LogoStatus::Found, Some(image));
@@ -664,7 +714,7 @@ async fn resolve_with_registry(
     if let Some(image) = stale_logo() {
         return (LogoStatus::Found, Some(image));
     }
-    if favicon_fallback && let Some(image) = download_favicon(domain).await {
+    if favicon_fallback && let Some(image) = download_favicon(dir, domain).await {
         write_fallback_cache(&fallback_file, &image);
         trim_image_cache(&cache_dir);
         return (LogoStatus::Found, Some(image));

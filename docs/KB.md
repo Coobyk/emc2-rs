@@ -163,8 +163,9 @@ pretending parity:
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.
 - BIMI DNS logo lookup and the registry+BIMI unknown-domain negative cache
-  are implemented. Favicon fallback loading still lacks some of the original
-  in-memory miss caching, request coalescing and concurrency caps.
+  are implemented. Favicon fallback loading has the original five-minute miss cache, but
+  still lacks some of the original in-memory positive caching, request
+  coalescing and concurrency caps.
 - Custom notification audio files and in-app sound playback are not
   implemented in the native shell. The original Custom audio choice is
   disabled; System default and Off are implemented. Desktop notification clicks
