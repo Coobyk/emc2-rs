@@ -112,8 +112,9 @@ still require current test receipts before being claimed for a change:
 - Custom themes are implemented in Rust. The library stores up to 32 validated
   themes locally; editing supports simple canvas/accent derivation or all 12
   dark/light palette fields, previews live, prevents duplicate names, imports
-  strict Emc² version 1 JSON files up to 64 KiB and exports
-  `*.emc2-theme.json`.
+  strict Emc² version 1 JSON pasted text or files up to 64 KiB (file selection
+  fills the review editor) and exports `*.emc2-theme.json`. Duplicating opens
+  a review editor; deleting the active theme restores the Graphite fallback.
 - Inbox autopilot is implemented in Rust. It is off by default, runs only
   after classification for mail first seen after the initial import, handles
   only lowest-relevance automated mail in explicitly enabled non-Primary

@@ -4,7 +4,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 use super::{
     card, description_text, error_text, label_text, segmented, setting_row, switch_control,
 };
-use crate::state::{AppState, CustomThemeEditorState};
+use crate::state::{AppState, CustomThemeEditorState, CustomThemeImportState};
 use crate::theme::Emc2Theme;
 
 const THEME_FILE_EXTENSION: &str = "json";
@@ -349,41 +349,155 @@ fn choose_import_file(_: &mut AppState, tx: &mut rune::Tx) {
     tx.open_files(options, |state: &mut AppState, result, _| match result {
         Ok(Some(paths)) => {
             let Some(path) = paths.first() else { return };
-            match std::fs::read_to_string(path)
-                .map_err(|error| error.to_string())
-                .and_then(|text| emc2_core::parse_theme_file(&text))
-            {
-                Ok((name, palettes)) => {
-                    if state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES {
-                        state.custom_theme_feedback = Some(
-                            "You can save up to 32 custom themes. Delete one before adding another.".into(),
-                        );
-                        return;
-                    }
-                    let mut theme = emc2_core::CustomTheme {
-                        id: format!("custom:{}", uuid::Uuid::new_v4()),
-                        name: emc2_core::unique_theme_name(&name, &state.theme.custom_themes),
-                        palettes,
-                    };
-                    if emc2_core::validate_custom_theme(&mut theme).is_ok() {
-                        state.theme.selected_custom_theme = Some(theme.id.clone());
-                        state.theme.custom_themes.push(theme.clone());
-                        state.custom_theme_feedback = Some(format!("{} is now your theme.", theme.name));
-                    } else {
-                        state.custom_theme_feedback = Some("Theme import failed: invalid theme.".into());
-                    }
-                }
-                Err(error) => {
-                    state.custom_theme_feedback = Some(format!("Theme import failed: {error}"));
+            let Some(import) = state.custom_theme_import.as_mut() else {
+                return;
+            };
+            import.error = None;
+            let size = std::fs::metadata(path).ok().map(|metadata| metadata.len());
+            if size.is_none_or(|size| size > emc2_core::MAX_THEME_FILE_BYTES as u64) {
+                import.error = Some(if size.is_some() {
+                    "Theme files must be 64 KB or smaller.".into()
+                } else {
+                    "This file could not be read. Try pasting its JSON.".into()
+                });
+                return;
+            }
+            match std::fs::read_to_string(path) {
+                Ok(contents) => import.text.replace_text(contents),
+                Err(_) => {
+                    import.error = Some("This file could not be read. Try pasting its JSON.".into())
                 }
             }
         }
         Ok(None) => {}
         Err(error) => {
-            state.custom_theme_feedback =
-                Some(format!("Could not open the theme file dialog: {error}"));
+            if let Some(import) = state.custom_theme_import.as_mut() {
+                import.error = Some(format!("Could not open the theme file dialog: {error}"));
+            }
         }
     });
+}
+
+fn save_imported_theme(
+    state: &mut AppState,
+    name: String,
+    palettes: emc2_core::ThemePalettes,
+) -> Result<(), String> {
+    if state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES {
+        return Err(
+            "You can save up to 32 custom themes. Delete one before adding another.".into(),
+        );
+    }
+    let mut theme = emc2_core::CustomTheme {
+        id: format!("custom:{}", uuid::Uuid::new_v4()),
+        name: emc2_core::unique_theme_name(&name, &state.theme.custom_themes),
+        palettes,
+    };
+    emc2_core::validate_custom_theme(&mut theme).map_err(str::to_string)?;
+    state.theme.selected_custom_theme = Some(theme.id.clone());
+    state.theme.custom_themes.push(theme.clone());
+    state.custom_theme_feedback = Some(format!("{} is now your theme.", theme.name));
+    Ok(())
+}
+
+fn import_pasted_theme(state: &mut AppState) {
+    let Some(import) = state.custom_theme_import.as_ref() else {
+        return;
+    };
+    let text = import.text.text.clone();
+    let result = emc2_core::parse_theme_file(&text)
+        .map_err(|error| error.to_string())
+        .and_then(|(name, palettes)| {
+            save_imported_theme(state, name, palettes).map_err(|error| error.to_string())
+        });
+    match result {
+        Ok(()) => state.custom_theme_import = None,
+        Err(error) => {
+            if let Some(import) = state.custom_theme_import.as_mut() {
+                import.error = Some(error);
+            }
+        }
+    }
+}
+
+fn cancel_import_theme(state: &mut AppState) {
+    state.custom_theme_import = None;
+}
+
+fn import_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
+    let import = state.custom_theme_import.as_ref()?;
+    let mut panel = col()
+        .key("custom-theme-import")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(theme.raised)
+        .border(1.0, theme.line)
+        .child(label_text("Import theme", theme))
+        .child(description_text(
+            "Import a theme from a JSON file or pasted text.",
+            theme,
+        ))
+        .child(setting_row(
+            "custom-theme-import-file-row",
+            theme,
+            "Theme file",
+            "Choose an Emc² theme JSON file up to 64 KB.",
+            Button::new("Choose theme file")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(choose_import_file)
+                .build(kit)
+                .key("choose-theme-import-file-button"),
+        ))
+        .child(setting_row(
+            "custom-theme-import-json-row",
+            theme,
+            "Theme JSON",
+            "Paste an Emc² version 1 theme document.",
+            TextInput::new(&import.text)
+                .label("Theme JSON")
+                .placeholder("{\"format\":\"emc2-theme\",…}")
+                .height(132.0)
+                .width(Some(360.0))
+                .on_edit(|s: &mut AppState| {
+                    &mut s
+                        .custom_theme_import
+                        .as_mut()
+                        .expect("theme import missing")
+                        .text
+                })
+                .build(kit)
+                .key("custom-theme-import-json-input"),
+        ));
+    if let Some(error) = &import.error {
+        panel = panel.child(error_text(error.clone(), theme).key("custom-theme-import-error"));
+    }
+    panel = panel.child(
+        row()
+            .key("custom-theme-import-actions")
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new("Import theme")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(import.text.text.trim().is_empty())
+                    .on_press(import_pasted_theme)
+                    .build(kit)
+                    .key("import-pasted-theme-button"),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(cancel_import_theme)
+                    .build(kit)
+                    .key("cancel-theme-import-button"),
+            ),
+    );
+    Some(panel)
 }
 
 fn theme_export_slug(name: &str) -> String {
@@ -525,15 +639,7 @@ fn library_row(
                 .on_press({
                     let custom = custom.clone();
                     move |s: &mut AppState| {
-                        let mut copy = custom.clone();
-                        copy.id = format!("custom:{}", uuid::Uuid::new_v4());
-                        copy.name = emc2_core::unique_theme_name(
-                            &format!("{} copy", custom.name.chars().take(43).collect::<String>()),
-                            &s.theme.custom_themes,
-                        );
-                        s.theme.selected_custom_theme = Some(copy.id.clone());
-                        s.theme.custom_themes.push(copy);
-                        s.custom_theme_feedback = Some("Theme duplicated.".into());
+                        open_editor(s, new_editor_for_state(s, Some(&custom)));
                     }
                 })
                 .build(kit)
@@ -562,6 +668,7 @@ fn library_row(
                         s.theme.custom_themes.retain(|theme| theme.id != id);
                         if s.theme.selected_custom_theme.as_ref() == Some(&id) {
                             s.theme.selected_custom_theme = None;
+                            s.theme.preset = crate::theme::ThemePreset::Graphite;
                         }
                         s.custom_theme_delete = None;
                         s.custom_theme_feedback = Some("Custom theme deleted.".into());
@@ -631,7 +738,7 @@ pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) 
             .gap(8.0)
             .center_y()
             .child(
-                Button::new("New theme")
+                Button::new("Create theme")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES)
@@ -651,7 +758,10 @@ pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) 
                 Button::new("Import theme")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(choose_import_file)
+                    .disabled(state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES)
+                    .on_press(|s: &mut AppState| {
+                        s.custom_theme_import = Some(CustomThemeImportState::default());
+                    })
                     .build(kit)
                     .key("import-custom-theme-button"),
             ),
@@ -670,6 +780,9 @@ pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) 
                         .wrap(),
                 ),
         );
+    }
+    if let Some(import) = import_panel(state, theme, kit) {
+        rows.push(import);
     }
     if let Some(editor) = editor_panel(state, theme, kit) {
         rows.push(editor);

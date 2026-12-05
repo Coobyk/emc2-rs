@@ -340,7 +340,9 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
 #[cfg(test)]
 mod tests {
     use super::appearance_section;
-    use crate::state::{AppState, CustomThemeEditorState, ShellPreferenceStore};
+    use crate::state::{
+        AppState, CustomThemeEditorState, CustomThemeImportState, ShellPreferenceStore,
+    };
     use crate::theme::Emc2Theme;
     use rune::{Cx, El};
 
@@ -350,13 +352,17 @@ mod tests {
         appearance_section(state, &theme, &kit)
     }
 
-    fn runtime_with_state(state: AppState) -> rune::Runtime<AppState> {
+    fn runtime_with_state_height(state: AppState, height: f32) -> rune::Runtime<AppState> {
         rune::Runtime::new(
             state,
             appearance_test_view,
-            (900.0, 1800.0),
+            (900.0, height),
             rune::Env::new(true, 1.0),
         )
+    }
+
+    fn runtime_with_state(state: AppState) -> rune::Runtime<AppState> {
+        runtime_with_state_height(state, 1800.0)
     }
 
     fn runtime() -> rune::Runtime<AppState> {
@@ -460,6 +466,61 @@ mod tests {
             rt.state.theme.selected_custom_theme,
             Some(rt.state.theme.custom_themes[0].id.clone())
         );
+    }
+
+    #[test]
+    fn pasted_theme_import_applies_unique_theme_and_cancel_discards_it() {
+        let mut state = AppState::demo();
+        let theme = emc2_core::CustomTheme {
+            id: format!("custom:{}", uuid::Uuid::new_v4()),
+            name: "Pasted theme".into(),
+            palettes: emc2_core::ThemePalettes {
+                dark: emc2_core::generate_palette(
+                    "#101014",
+                    "#286cf2",
+                    emc2_core::ThemeScheme::Dark,
+                ),
+                light: emc2_core::generate_palette(
+                    "#ffffff",
+                    "#286cf2",
+                    emc2_core::ThemeScheme::Light,
+                ),
+            },
+        };
+        state.custom_theme_import = Some(CustomThemeImportState {
+            text: rune::TextEdit::new(emc2_core::serialize_theme_file(&theme).unwrap()),
+            error: None,
+        });
+        let mut rt = runtime_with_state_height(state, 3200.0);
+        rt.frame(0.0);
+        assert_key(&rt, "custom-theme-import");
+        assert_key(&rt, "custom-theme-import-json-input");
+        click_key(&mut rt, "import-pasted-theme-button");
+        assert_eq!(rt.state.theme.custom_themes.len(), 1);
+        assert_eq!(rt.state.theme.custom_themes[0].name, "Pasted theme");
+        assert!(rt.state.custom_theme_import.is_none());
+        assert_eq!(
+            rt.state.theme.selected_custom_theme,
+            Some(rt.state.theme.custom_themes[0].id.clone())
+        );
+
+        let mut invalid_state = AppState::demo();
+        invalid_state.custom_theme_import = Some(CustomThemeImportState {
+            text: rune::TextEdit::new("not json"),
+            error: None,
+        });
+        let mut rt = runtime_with_state_height(invalid_state, 3200.0);
+        rt.frame(0.0);
+        click_key(&mut rt, "import-pasted-theme-button");
+        assert!(rt.state.theme.custom_themes.is_empty());
+        assert!(rt.state.custom_theme_import.is_some());
+        assert!(
+            element_texts(&rt)
+                .iter()
+                .any(|text| text == "Choose a valid JSON theme file.")
+        );
+        click_key(&mut rt, "cancel-theme-import-button");
+        assert!(rt.state.custom_theme_import.is_none());
     }
 
     #[test]

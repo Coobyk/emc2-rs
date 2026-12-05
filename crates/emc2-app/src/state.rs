@@ -687,6 +687,12 @@ impl CustomThemeEditorState {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct CustomThemeImportState {
+    pub text: TextEdit,
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ShellPreferenceStore {
     inner: Arc<std::sync::Mutex<rune::prefs::Prefs>>,
@@ -1353,6 +1359,7 @@ pub struct AppState {
     pub notification_sound_player: Option<rune::Player>,
     pub notification_sound_started_at: Option<std::time::Instant>,
     pub custom_theme_editor: Option<CustomThemeEditorState>,
+    pub custom_theme_import: Option<CustomThemeImportState>,
     pub custom_theme_feedback: Option<String>,
     pub custom_theme_delete: Option<String>,
     pub sidebar_open: bool,
@@ -1538,6 +1545,7 @@ impl AppState {
             notification_sound_player: None,
             notification_sound_started_at: None,
             custom_theme_editor: None,
+            custom_theme_import: None,
             custom_theme_feedback: None,
             custom_theme_delete: None,
             sidebar_open: true,
