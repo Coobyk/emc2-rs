@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Compose rich-body pastes now insert plain clipboard text as in Electron, while privacy reveal preserves the editor caret and selection.
 - Compose privacy now preserves a focused empty editor while typing, masks an entered link address with “Hidden. Focus to edit.” without discarding it, and restores the saved address when the field receives focus.
 - Privacy mode now veils a non-empty compose body until the editor scope is focused, disables formatting while veiled, restores the same editor/caret state on reveal, and blocks veiled link insertion.
 - The rich compose format bar now includes the Electron separators before link and list controls.

@@ -197,9 +197,10 @@ pretending parity:
   Inline link controls now use the original ordering, labels, validation copy,
   Enter submission and Escape/cancel semantics. Non-empty compose bodies veil
   and reveal through the native focus scope, empty focused editors remain
-  editable while typing, and entered link addresses are masked/restored without
-  being discarded. Paste/caret restoration and the finest privacy-focus timing
-  are not yet pixel- or interaction-exact with Electron.
+  editable while typing, entered link addresses are masked/restored without
+  being discarded, rich-body paste inserts plain clipboard text, and revealing
+  preserves caret/selection. The finest privacy-focus timing is still not
+  pixel-exact with Electron.
 - BIMI DNS logo lookup, registry+BIMI unknown-domain negative caching and the
   Electron favicon memory/coalescing/concurrency contracts and bounded
   per-domain registry/BIMI resolution are implemented, including shared in-flight registry downloads, stored-fetch-time freshness and stale offline fallback.

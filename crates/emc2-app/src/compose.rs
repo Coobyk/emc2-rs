@@ -2931,6 +2931,12 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                 .read_only(frozen)
                 .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").body)
                 .on_change(|s: &mut AppState, _| mark_unsaved(s))
+                .on_input_paste(|s: &mut AppState, content, _| {
+                    if let Some(compose) = &mut s.compose {
+                        compose.body.paste(content.text());
+                    }
+                    true
+                })
                 .build(kit)
                 .key("compose-body")
                 .grow(1.0)
@@ -4450,6 +4456,57 @@ subject",
         assert_eq!(
             compose.link_edit.text,
             "https://private-host.example.test/x"
+        );
+    }
+
+    #[test]
+    fn private_editor_reveal_preserves_caret_and_selection() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer");
+            compose.body.replace_text("Draft body for selection");
+            compose.body.set_selection(6, 11);
+        }
+        state.toggle_privacy_mode();
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("compose-body-veil").is_some());
+        let (x, y) = rt.find("compose-body-veil").expect("veil");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let body = &rt.state.compose.as_ref().expect("composer").body;
+        assert_eq!((body.anchor, body.focus), (6, 11));
+    }
+
+    #[test]
+    fn compose_body_paste_drops_source_formatting() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .body
+            .replace_text("xx");
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("compose-body").expect("body");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.paste_content(
+            rune::clipboard::ClipboardContent::new("plain paste").with_html("<b>plain paste</b>"),
+        );
+        rt.frame(0.0);
+        let body = &rt.state.compose.as_ref().expect("composer").body;
+        assert!(body.text.contains("plain paste"));
+        assert!(
+            body.marks()
+                .iter()
+                .all(|mark| !matches!(mark.mark, rune::Mark::Bold))
         );
     }
 
