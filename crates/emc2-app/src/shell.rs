@@ -1,7 +1,5 @@
 use emc2_core::{Account, provider_name};
-use rune::{
-    Color, El, LineCap, ScrollSpec, Shape, TextStyle, canvas, col, el, icon, row, text, text_input,
-};
+use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, text, text_input};
 use rune_kit::{Kit, Loader};
 
 use crate::icons;
@@ -10,8 +8,7 @@ use crate::state::{
     WindowControlStyle, WorkView,
 };
 use crate::theme::{
-    BackdropMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE, RADIUS_PRIMARY,
-    SIDEBAR_WIDTH, TOOLBAR_HEIGHT, hex,
+    BackdropMode, Emc2Theme, RADIUS_CONTROL, RADIUS_PANE, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, hex,
 };
 
 pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: bool) -> El {
@@ -40,34 +37,32 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
         .key("new-message-btn")
         .label("New message")
         .w_full()
-        .h(38.0)
-        .center()
-        .gap(7.0)
-        .radius(RADIUS_PRIMARY)
+        .min_h(38.0)
+        .px(12.0)
+        .py(8.0)
+        .center_y()
+        .gap(10.0)
+        .corners([3.0, 10.0, 3.0, 10.0])
         .fill(theme.primary_fill)
-        .gradient(Color::WHITE.alpha(0.14), Color::BLACK.alpha(0.08))
-        .border_gradient(
-            1.0,
-            Color::WHITE.alpha(if theme.is_dark { 0.18 } else { 0.28 }),
-            Color::BLACK.alpha(if theme.is_dark { 0.20 } else { 0.10 }),
-        )
-        .shadow(
-            1.0,
-            4.0,
-            Color::BLACK.alpha(if theme.is_dark { 0.28 } else { 0.14 }),
-        )
-        .hover_fill(theme.accent.alpha(0.92))
-        .press_fill(theme.accent.alpha(0.82))
+        .hover_fill(theme.accent.alpha(0.88))
+        .press_fill(theme.accent.alpha(0.76))
         .focusable(true)
         .child(icon(&icons::COMPOSE, 16.0).color(compose_ink))
         .child(
             text("New message")
-                .font(type_style(kit, 13.5, 650.0, theme))
+                .font(type_style(kit, 13.0, 500.0, theme))
                 .color(compose_ink),
         )
         .on_press(|s: &mut AppState| s.open_new_compose());
 
-    let mut navigation = col().key("sidebar-nav-content").w_full().px(10.0).pb(10.0);
+    let mut navigation = col()
+        .key("sidebar-nav-content")
+        .w_full()
+        .px(12.0)
+        .pt(6.0)
+        .pb(16.0)
+        .gap(1.0)
+        .child(compose);
 
     navigation = navigation.child(fold_heading("workspace", "Workspace", state, theme, kit));
     if !state.sidebar_folded.contains("workspace") {
@@ -77,7 +72,7 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
                 glyph,
                 label,
                 count,
-                state.route == route,
+                !state.settings_modal && state.route == route,
                 theme,
                 kit,
                 move |s| navigate_to(s, route),
@@ -94,7 +89,7 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
                 glyph,
                 label,
                 count,
-                state.route == route,
+                !state.settings_modal && state.route == route,
                 theme,
                 kit,
                 move |s| navigate_to(s, route),
@@ -104,27 +99,29 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
 
     navigation = navigation.child(fold_heading("accounts", "Accounts", state, theme, kit));
     if !state.sidebar_folded.contains("accounts") {
-        navigation = navigation.child(account_item(state, None, theme, kit));
+        if !state.accounts.is_empty() {
+            navigation = navigation.child(account_item(state, None, theme, kit));
+        }
         for (index, account) in state.accounts.iter().enumerate() {
             navigation = navigation.child(account_item(state, Some((index, account)), theme, kit));
         }
         navigation = navigation.child(
             row()
                 .key("nav-connect-account")
-                .label("Connect account")
+                .label("Add account")
                 .w_full()
-                .h(30.0)
-                .px(8.0)
+                .min_h(30.0 * theme.font_scale)
+                .px(10.0)
                 .center_y()
-                .gap(8.0)
+                .gap(10.0)
                 .radius(RADIUS_CONTROL)
                 .hover_fill(theme.hover)
                 .press_fill(theme.selected)
                 .focusable(true)
-                .child(icon(&icons::PLUS, 14.0).color(theme.text_muted))
+                .child(icon(&icons::PLUS, 16.0 * theme.font_scale).color(theme.text_muted))
                 .child(
-                    text("Connect account")
-                        .font(type_style(kit, 12.5, 500.0, theme))
+                    text("Add account")
+                        .font(type_style(kit, 13.0, 400.0, theme))
                         .color(theme.text_secondary)
                         .grow(1.0)
                         .min_w(0.0)
@@ -195,7 +192,6 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
         .min_h(0.0)
         .fill(sidebar_fill)
         .child(header)
-        .child(col().w_full().px(12.0).pb(10.0).child(compose))
         .child(scroll)
         .child(sidebar_footer(state, theme, kit))
 }
@@ -867,15 +863,18 @@ fn fold_heading(
             format!("Fold {label}")
         })
         .w_full()
-        .h(28.0)
-        .px(8.0)
-        .mt(8.0)
+        .min_h(28.0 * theme.font_scale)
+        .px(10.0)
+        .mt(15.0)
         .center_y()
-        .gap(5.0)
-        .radius(RADIUS_CONTROL)
-        .hover_fill(theme.hover)
-        .press_fill(theme.selected)
+        .justify_between()
         .focusable(true)
+        .child(
+            text(label)
+                .font(type_style(kit, 11.0, 500.0, theme))
+                .color(theme.text_muted)
+                .single_line(),
+        )
         .child(
             icon(
                 if folded {
@@ -883,15 +882,10 @@ fn fold_heading(
                 } else {
                     &icons::CHEVRON_DOWN
                 },
-                12.0,
+                11.0,
             )
-            .color(theme.text_faint),
-        )
-        .child(
-            text(label)
-                .font(type_style(kit, 11.0, 650.0, theme))
-                .color(theme.text_faint)
-                .single_line(),
+            .color(theme.text_faint)
+            .opacity(if folded { 1.0 } else { 0.0 }),
         )
         .on_press(move |s: &mut AppState| s.toggle_sidebar_fold(id))
 }
@@ -1028,7 +1022,7 @@ fn nav_item(
     let ink = if selected {
         theme.accent
     } else {
-        theme.text_secondary
+        theme.nav_ink
     };
     let icon_ink = if selected {
         theme.accent
@@ -1039,10 +1033,10 @@ fn nav_item(
         .key(key)
         .label(label)
         .w_full()
-        .h(30.0)
-        .px(8.0)
+        .min_h(30.0 * theme.font_scale)
+        .px(10.0)
         .center_y()
-        .gap(8.0)
+        .gap(10.0)
         .radius(RADIUS_CONTROL)
         .hover_fill(if selected {
             active_nav_fill(theme)
@@ -1051,13 +1045,13 @@ fn nav_item(
         })
         .press_fill(theme.selected)
         .focusable(true)
-        .child(icon(glyph, 15.0).color(icon_ink))
+        .child(icon(glyph, 16.0 * theme.font_scale).color(icon_ink))
         .child(
             text(label)
                 .font(type_style(
                     kit,
-                    12.5,
-                    if selected { 600.0 } else { 500.0 },
+                    13.0,
+                    if selected { 500.0 } else { 400.0 },
                     theme,
                 ))
                 .color(ink)
@@ -1130,13 +1124,11 @@ fn account_item(
         )
     };
     let selected = state.account_filter == account_id;
-    let mail_active = matches!(state.route, NavRoute::Mail(_));
-    let ticked = selected && mail_active;
-    let filled = selected && !mail_active;
+    let ticked = selected;
     let ink = if selected {
         theme.accent
     } else {
-        theme.text_secondary
+        theme.nav_ink
     };
     let icon_ink = if selected {
         theme.accent
@@ -1148,62 +1140,54 @@ fn account_item(
         .key(key)
         .label(label.clone())
         .w_full()
-        .h(30.0)
-        .px(8.0)
+        .min_h(30.0 * theme.font_scale)
+        .px(10.0)
         .center_y()
-        .gap(8.0)
+        .gap(10.0)
         .radius(RADIUS_CONTROL)
-        .hover_fill(if filled {
-            active_nav_fill(theme)
-        } else {
-            theme.hover
-        })
+        .hover_fill(theme.hover)
         .press_fill(theme.selected)
         .focusable(true)
-        .child(if account.is_some() {
-            account_dot(dot)
+        .child(if let Some((_, account)) = account {
+            provider_mark(account, 13.0 * theme.font_scale, theme)
         } else {
-            icon(&icons::INBOX, 13.0).color(icon_ink)
+            icon(&icons::MAIL_STACK, 16.0 * theme.font_scale).color(icon_ink)
         })
-        .child(
-            col()
+        .child({
+            let mut name_row = row()
                 .grow(1.0)
                 .min_w(0.0)
-                .child(
-                    text(label)
-                        .font(type_style(
-                            kit,
-                            12.5,
-                            if selected { 600.0 } else { 500.0 },
-                            theme,
-                        ))
-                        .color(ink)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    text(
-                        account
-                            .map(|(_, account)| provider_name(account.provider))
-                            .unwrap_or("All connected accounts"),
-                    )
-                    .font(type_style(kit, 9.5, 500.0, theme))
-                    .color(theme.text_faint)
+                .center_y()
+                .gap(6.0 * theme.font_scale);
+            if account.is_some() {
+                name_row = name_row.child(
+                    el().size(6.0 * theme.font_scale, 6.0 * theme.font_scale)
+                        .radius(3.0 * theme.font_scale)
+                        .fill(dot)
+                        .a11y_hidden(),
+                );
+            }
+            name_row.child(
+                text(label)
+                    .font(type_style(
+                        kit,
+                        13.0,
+                        if selected { 500.0 } else { 400.0 },
+                        theme,
+                    ))
+                    .color(ink)
                     .min_w(0.0)
                     .truncate(),
-                ),
-        );
+            )
+        });
     if ticked {
         item = item.child(
             el().key("account-active-tick")
-                .absolute(0.0, 5.0)
-                .size(2.0, 20.0)
+                .absolute(0.0, 7.0)
+                .size(2.0, 16.0)
                 .fill(theme.accent)
                 .a11y_hidden(),
         );
-    }
-    if filled {
-        item = item.fill(active_nav_fill(theme));
     }
     if let Some((index, account)) = account
         && (account.error.is_some()
@@ -1223,19 +1207,14 @@ fn account_item(
                     account_label(state, index, account),
                     account_status_copy(account)
                 ))
-                .size(20.0, 20.0)
+                .size(24.0, 24.0)
                 .center()
-                .radius(10.0)
-                .fill(if busy {
-                    theme.warning_soft
-                } else {
-                    theme.danger_soft
-                })
                 .focusable(true)
                 .child(
-                    text(if busy { "…" } else { "!" })
-                        .font(type_style(kit, 11.0, 750.0, theme))
-                        .color(if busy { theme.warning } else { theme.danger }),
+                    el().size(5.0, 5.0)
+                        .radius(2.5)
+                        .fill(if busy { theme.text_faint } else { theme.danger })
+                        .a11y_hidden(),
                 )
                 .on_press(move |s: &mut AppState| {
                     let _ = &account_id_for_settings;
@@ -1264,6 +1243,31 @@ fn account_status_copy(account: &Account) -> String {
         status.push_str(" Mail result retained; connection cleanup failed.");
     }
     status
+}
+
+fn provider_mark(account: &Account, size: f32, theme: &Emc2Theme) -> El {
+    let content =
+        if let Some(mark) = crate::provider_marks::brand_mark(account.provider, &account.email) {
+            icon(mark, size)
+        } else if matches!(
+            account.provider,
+            emc2_core::Provider::Gmail | emc2_core::Provider::GmailImap
+        ) {
+            icon(&crate::provider_marks::GMAIL_MARK, size)
+        } else if account.provider == emc2_core::Provider::Icloud {
+            icon(&crate::provider_marks::ICLOUD_MARK, size * 0.68).color(if theme.is_dark {
+                hex("#3d9bff")
+            } else {
+                hex("#1877d6")
+            })
+        } else {
+            icon(&icons::MAIL, size).color(theme.text_muted)
+        };
+    el().size(size, size)
+        .center()
+        .radius(3.0)
+        .child(content)
+        .a11y_hidden()
 }
 
 fn account_dot(color: Color) -> El {
@@ -1312,10 +1316,9 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .enumerate()
             .find(|(_, account)| account.id == id)
     });
-    let has_selected_account = selected.is_some();
     let footer_label = selected
         .map(|(index, account)| account_label(state, index, account))
-        .unwrap_or_else(|| "Manage accounts".to_string());
+        .unwrap_or_else(|| "All accounts".to_string());
     let connected = state.accounts.len();
     let account_subtitle = if connected == 0 {
         "Connect an account".to_string()
@@ -1326,49 +1329,55 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     };
     let account_card = row()
         .key("sidebar-account-card")
-        .label(if has_selected_account {
-            format!("Manage accounts, {footer_label}")
-        } else {
-            footer_label.clone()
-        })
+        .label(format!(
+            "Manage accounts, {footer_label}{}",
+            if state.accounts.is_empty() {
+                ", Connect an account"
+            } else {
+                ""
+            }
+        ))
         .w_full()
         .h(44.0)
-        .px(8.0)
-        .center_y()
-        .gap(8.0)
+        .padding(4.0)
+        .items_start()
+        .gap(10.0)
         .radius(RADIUS_CONTROL)
         .hover_fill(theme.hover)
         .press_fill(theme.selected)
         .focusable(true)
         .child(
-            el().size(24.0, 24.0)
+            el().size(30.0, 30.0)
+                .mt(1.0)
                 .center()
-                .radius(12.0)
-                .fill(theme.raised)
-                .child(
-                    selected
-                        .map(|(index, _)| account_dot(theme.account_dot(index)))
-                        .unwrap_or_else(|| icon(&icons::INBOX, 14.0).color(theme.text_muted)),
-                )
+                .radius(RADIUS_CONTROL)
+                .fill(theme.surface)
+                .border(1.0, theme.line)
+                .child(if let Some((_, account)) = selected {
+                    provider_mark(account, 13.0 * theme.font_scale, theme)
+                } else {
+                    icon(&icons::MAIL, 18.0 * theme.font_scale).color(theme.text_muted)
+                })
                 .a11y_hidden(),
         )
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
+                .gap(2.0)
                 .child(
                     text(footer_label)
-                        .font(type_style(kit, 12.0, 650.0, theme))
+                        .font(type_style(kit, 12.0, 500.0, theme))
                         .color(theme.text)
                         .min_w(0.0)
                         .truncate(),
                 )
                 .child(
                     text(account_subtitle)
-                        .font(type_style(kit, 10.0, 500.0, theme))
+                        .font(type_style(kit, 11.0, 400.0, theme))
                         .color(theme.text_faint)
                         .min_w(0.0)
-                        .truncate(),
+                        .wrap(),
                 ),
         )
         .on_press(|s: &mut AppState| {
@@ -1389,16 +1398,6 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         "Not synced".to_string()
     };
 
-    let sync_icon: El = if state.syncing {
-        Loader::new().size(14.0).color(theme.text_muted).build(kit)
-    } else {
-        icon(&icons::SYNC, 14.0).color(if attention > 0 {
-            theme.danger
-        } else {
-            theme.text_muted
-        })
-    };
-
     let mut sync_button = row()
         .key("sidebar-sync")
         .label(if state.accounts.is_empty() {
@@ -1406,28 +1405,11 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         } else {
             format!("Sync mail, {sync_label}")
         })
-        .h(30.0)
-        .max_w(156.0)
-        .px(7.0)
+        .py(6.0)
         .center_y()
-        .gap(6.0)
-        .radius(RADIUS_CONTROL)
+        .gap(5.0)
         .disabled(state.syncing || state.accounts.is_empty())
-        .hover_fill(theme.hover)
-        .press_fill(theme.selected)
-        .focusable(true)
-        .child(sync_icon)
-        .child(
-            text(sync_label)
-                .font(type_style(kit, 11.5, 500.0, theme))
-                .color(if attention > 0 {
-                    theme.danger
-                } else {
-                    theme.text_secondary
-                })
-                .min_w(0.0)
-                .truncate(),
-        );
+        .focusable(true);
     if attention > 0 {
         sync_button = sync_button.child(
             el().size(6.0, 6.0)
@@ -1436,6 +1418,17 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .a11y_hidden(),
         );
     }
+    sync_button = sync_button.child(
+        text(sync_label)
+            .font(type_style(kit, 11.0, 400.0, theme))
+            .color(if attention > 0 {
+                theme.danger
+            } else {
+                theme.text_secondary
+            })
+            .min_w(0.0)
+            .truncate(),
+    );
     sync_button = sync_button.on_press(|s: &mut AppState| {
         if !s.syncing && !s.accounts.is_empty() {
             request_sync(s);
@@ -1445,18 +1438,26 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     col()
         .key("sidebar-footer")
         .w_full()
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
-        .child(account_card)
+        .child(
+            col()
+                .key("sidebar-account-footer")
+                .w_full()
+                .px(12.0)
+                .pt(8.0)
+                .pb(4.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
+                .child(account_card),
+        )
         .child(
             row()
                 .key("sidebar-footer-actions")
                 .w_full()
-                .h(FOOTER_HEIGHT)
-                .px(8.0)
+                .h(48.0)
+                .px(16.0)
                 .center_y()
-                .justify_between()
-                .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
+                .gap(8.0)
                 .child(sync_button)
+                .child(el().grow(1.0))
                 .child(
                     el().key("sidebar-settings")
                         .label(if state.settings_modal {
@@ -1464,13 +1465,22 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                         } else {
                             "Settings"
                         })
-                        .size(30.0, 30.0)
+                        .size(24.0, 24.0)
                         .center()
                         .radius(RADIUS_CONTROL)
+                        .fill(if state.settings_modal {
+                            theme.accent_soft
+                        } else {
+                            Color::TRANSPARENT
+                        })
                         .hover_fill(theme.hover)
                         .press_fill(theme.selected)
                         .focusable(true)
-                        .child(settings_glyph(theme.text_muted))
+                        .child(icon(&icons::SETTINGS, 16.0).color(if state.settings_modal {
+                            theme.accent_ink
+                        } else {
+                            theme.text_muted
+                        }))
                         .on_press(|s: &mut AppState| {
                             if s.settings_modal {
                                 s.close_settings();
@@ -1557,24 +1567,6 @@ fn shell_icon_button(
             .border(1.0, theme.accent.alpha(0.62));
     }
     button.on_press(on_press)
-}
-
-fn settings_glyph(color: Color) -> El {
-    canvas(
-        Shape::new()
-            .line([3.5, 7.0], [9.0, 7.0], 1.8, LineCap::Round, color)
-            .line([13.0, 7.0], [20.5, 7.0], 1.8, LineCap::Round, color)
-            .line([3.5, 12.0], [14.0, 12.0], 1.8, LineCap::Round, color)
-            .line([18.0, 12.0], [20.5, 12.0], 1.8, LineCap::Round, color)
-            .line([3.5, 17.0], [7.0, 17.0], 1.8, LineCap::Round, color)
-            .line([11.0, 17.0], [20.5, 17.0], 1.8, LineCap::Round, color)
-            .rounded_rect([9.0, 5.0, 4.0, 4.0], 1.4, color)
-            .rounded_rect([14.0, 10.0, 4.0, 4.0], 1.4, color)
-            .rounded_rect([7.0, 15.0, 4.0, 4.0], 1.4, color)
-            .view_box(24.0, 24.0),
-    )
-    .size(15.0, 15.0)
-    .a11y_hidden()
 }
 
 fn hint_pill(label: &'static str, theme: &Emc2Theme, kit: &Kit) -> El {

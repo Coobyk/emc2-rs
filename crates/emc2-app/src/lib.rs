@@ -6,6 +6,7 @@ pub mod dialogs;
 pub mod icons;
 pub mod mail_list;
 mod notifications;
+mod provider_marks;
 pub mod reader;
 pub mod settings;
 pub mod shell;

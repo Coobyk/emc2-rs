@@ -174,6 +174,10 @@ still require current test receipts before being claimed for a change:
 The Rust shell deliberately surfaces some incomplete integrations instead of
 pretending parity:
 
+- Sidebar provider marks, account rows and the account/sync/settings footer now
+  mirror the Electron structure closely, but warning buttons are still nested
+  rather than separate grid siblings, account-specific settings targets are not
+  preserved, and fold chevrons do not yet react to hover/focus visibility.
 - Rich compose formatting is implemented through the native rich text editor,
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.

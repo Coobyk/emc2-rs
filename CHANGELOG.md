@@ -43,6 +43,7 @@ unversioned history without treating it as a release record.
 - Inactive drawn window-control dots now use the original theme-dependent inactive color tokens.
 - Drawn window-control dots now carry the original half-point inner edge.
 - Window-control groups now keep the original header gaps and outer margins.
+- Sidebar account rows now use the original provider brand marks, single-line labels, exact row metrics, status markers and account-footer ordering/appearance; the navigation column also matches the original scrolling compose control, group spacing, section headings and sync/settings footer layout more closely.
 - Appearance settings now include the Electron window-controls choices on Windows/Linux: drawn macOS-style close/minimize/maximize controls on either side or system caption buttons. The native shell uses a 52-point draggable titlebar, reserves the correct caption insets, updates button labels for maximized windows and follows the system reduced-motion setting rather than a non-original manual switch; the non-original appearance sliders for text size and motion were removed while the original keyboard text-size shortcuts remain.
 - Theme-library editing, duplication, export and deletion now operate on the selected custom theme instead of duplicating every saved theme in a separate list.
 - Notification sanitization now applies the original UTF-16 code-unit truncation limits, including astral-character edge behavior.
