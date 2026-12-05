@@ -1498,6 +1498,81 @@ fn event_invitation_controls(
         )
 }
 
+fn google_meeting_controls(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    event: &CalendarEvent,
+) -> El {
+    let key = format!("google-meeting-controls-{}", event.id);
+    let Some(account_id) = event.account_id.clone() else {
+        return el().key(key).h(0.0).a11y_hidden();
+    };
+    if event.source != CalendarEventSource::Local
+        || event.work_session.is_some()
+        || event.cancelled == Some(true)
+        || !state
+            .google_calendars
+            .iter()
+            .any(|connection| connection.account_id == account_id && connection.access)
+    {
+        return el().key(key).h(0.0).a11y_hidden();
+    }
+    let operation = state.calendar_operations.iter().find(|operation| {
+        operation.kind == "google-insert"
+            && operation.account_id == account_id
+            && operation.event_id == event.id
+    });
+    if operation.is_some_and(|operation| operation.state == "unknown") {
+        let event_id = event.id.clone();
+        let revision = event.revision;
+        return col()
+            .key(key)
+            .w_full()
+            .gap(5.0)
+            .child(
+                text("A Google action has an unknown outcome. No automatic retry is allowed.")
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.danger)
+                    .wrap(),
+            )
+            .child(
+                Button::new("Check submitted Google action")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        s.pending_commands
+                            .push(BackendCommand::CreateGoogleMeeting {
+                                event_id: event_id.clone(),
+                                revision,
+                                reconcile: true,
+                            });
+                    })
+                    .build(kit)
+                    .key(format!("check-google-insert-{}", event.id)),
+            );
+    }
+    let event_id = event.id.clone();
+    let revision = event.revision;
+    let complete = operation.is_some_and(|operation| operation.state == "complete");
+    row().key(key).w_full().child(
+        Button::new("Create on Google and notify attendees")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(complete)
+            .on_press(move |s: &mut AppState| {
+                s.pending_commands
+                    .push(BackendCommand::CreateGoogleMeeting {
+                        event_id: event_id.clone(),
+                        revision,
+                        reconcile: false,
+                    });
+            })
+            .build(kit)
+            .key(format!("create-google-meeting-{}", event.id)),
+    )
+}
+
 fn response_label(response: CalendarResponse) -> &'static str {
     match response {
         CalendarResponse::Accepted => "Accepted",
@@ -1703,6 +1778,7 @@ fn agenda_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, event: &CalendarEv
         )
         .child(event_edit_controls(kit, event))
         .child(event_invitation_controls(state, theme, kit, event))
+        .child(google_meeting_controls(state, theme, kit, event))
         .child(rsvp_controls(state, theme, kit, event))
         .child(work_session_controls(theme, kit, event))
 }

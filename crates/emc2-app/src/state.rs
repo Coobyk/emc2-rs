@@ -1300,6 +1300,11 @@ pub enum BackendCommand {
         request_id: String,
         reconcile: bool,
     },
+    CreateGoogleMeeting {
+        event_id: String,
+        revision: u32,
+        reconcile: bool,
+    },
     ConnectAccount {
         provider: Provider,
         email: String,

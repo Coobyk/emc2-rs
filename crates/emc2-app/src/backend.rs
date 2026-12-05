@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use emc2_core::{
     Account, AccountCredentials, AgentGrant, AgentProposal, AgentProposalReceipt,
-    AgentProposalStatus, CalendarEvent, Commitment, ComposePreferences, Draft, DraftAttachment,
-    DraftContent, Mail, MailContentNode, MailDirection, MailHandled, MailHandledBy, McpSettings,
-    OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
-    RecentRecipient, Rule, SavedContact, SavedView, SendPayload, StoredAccount, SyncFailure,
-    SyncFailureKind, SyncFailurePhase, SyncStatus, apply_sort_decision, correspondents,
-    embedded_attachment, image_source, inbox_autopilot_action, jev_provider_metadata,
-    jev_provider_of, parse_mail_content, sort_mail_local,
+    AgentProposalStatus, CalendarEvent, CalendarEventSource, Commitment, ComposePreferences, Draft,
+    DraftAttachment, DraftContent, Mail, MailContentNode, MailDirection, MailHandled,
+    MailHandledBy, McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project,
+    ProjectDecision, RecentRecipient, Rule, SavedContact, SavedView, SendPayload, StoredAccount,
+    SyncFailure, SyncFailureKind, SyncFailurePhase, SyncStatus, apply_sort_decision,
+    correspondents, embedded_attachment, image_source, inbox_autopilot_action,
+    jev_provider_metadata, jev_provider_of, parse_mail_content, sort_mail_local,
 };
 use emc2_mail::agent::approve_agent_proposal;
 use emc2_mail::ai_sort::JevSortClient;
@@ -1745,6 +1745,15 @@ impl BackendWorker {
                     .await;
                 return;
             }
+            BackendCommand::CreateGoogleMeeting {
+                event_id,
+                revision,
+                reconcile,
+            } => {
+                self.create_google_meeting(&event_id, revision, reconcile)
+                    .await;
+                return;
+            }
             BackendCommand::CancelGmailOAuth => {
                 self.cancel_gmail_oauth();
                 Ok(())
@@ -2851,6 +2860,292 @@ impl BackendWorker {
             Err(error) => self.sink.error(error),
         }
         self.publish_snapshot();
+    }
+
+    async fn create_google_meeting(&mut self, event_id: &str, revision: u32, reconcile: bool) {
+        match self
+            .create_google_meeting_inner(event_id, revision, reconcile)
+            .await
+        {
+            Ok(state) => self.sink.notice(
+                if state == "complete" {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Warning
+                },
+                if state == "complete" {
+                    "Google accepted the calendar change and attendee notification request."
+                } else {
+                    "Google outcome unknown. Do not resend. Check the submitted action to reconcile."
+                },
+            ),
+            Err(error) => self.sink.error(error),
+        }
+        self.publish_snapshot();
+    }
+
+    async fn create_google_meeting_inner(
+        &mut self,
+        event_id: &str,
+        expected_revision: u32,
+        reconcile: bool,
+    ) -> Result<String, BackendError> {
+        let event = self
+            .store
+            .get_record::<CalendarEvent>("calendarEvent", event_id)?
+            .filter(|event| {
+                event.source == CalendarEventSource::Local
+                    && event.cancelled != Some(true)
+                    && event.revision == expected_revision
+            })
+            .ok_or_else(|| {
+                BackendError("Event or selected account changed. Refresh before sending.".into())
+            })?;
+        let account_id = event.account_id.clone().ok_or_else(|| {
+            BackendError("Choose a connected Gmail account on this event first.".into())
+        })?;
+        let account = self
+            .store
+            .get_account(&account_id)?
+            .ok_or_else(|| BackendError("Choose a Gmail account.".into()))?;
+        let connection = self.google_calendar_connection(&account)?;
+        let operation_id = emc2_core::sha256_hex(
+            serde_json::to_string(&serde_json::json!(["google-insert", account_id, event_id]))
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let remote_id = format!(
+            "emc2{}",
+            emc2_core::sha256_hex(
+                serde_json::to_string(&serde_json::json!([account_id, event_id]))
+                    .unwrap_or_default()
+                    .as_bytes()
+            )
+        );
+        let operations: Vec<emc2_core::CalendarOperation> =
+            self.store.list_records("calendarOperation")?;
+        let saved = self
+            .store
+            .get_record::<emc2_core::CalendarOperation>("calendarOperation", &operation_id)?
+            .or_else(|| {
+                operations
+                    .iter()
+                    .find(|operation| {
+                        operation.kind == "google-insert" && operation.event_id == event_id
+                    })
+                    .cloned()
+            });
+        if let Some(saved) = &saved
+            && (saved.id != operation_id
+                || saved.account_id != account_id
+                || saved.kind != "google-insert")
+        {
+            return Err(BackendError(
+                "The submitted operation belongs to another account.".into(),
+            ));
+        }
+        let input = serde_json::to_string(&serde_json::json!([
+            event.title,
+            event.start,
+            event.end,
+            event.all_day,
+            event.location,
+            event.description,
+            event
+                .attendees
+                .iter()
+                .map(|person| person.email.clone())
+                .collect::<Vec<_>>()
+        ]))
+        .unwrap_or_default();
+        let Some(config) = self
+            .store
+            .get_config()
+            .ok()
+            .and_then(|config| GoogleOAuthConfig::from_config(&config))
+            .or_else(GoogleOAuthConfig::from_env)
+        else {
+            return Err(BackendError(
+                "Save your Google client ID and secret first.".into(),
+            ));
+        };
+        let client = emc2_mail::google_calendar::GoogleCalendarClient::new(config);
+        let writer = client.writer(&account).await.map_err(BackendError::from)?;
+        let identity = writer.gmail_identity().await.map_err(BackendError::from)?;
+        if !identity.eq_ignore_ascii_case(&account.account.email)
+            || !self.google_source_current(&account, &connection, None)
+        {
+            return Err(BackendError(
+                "Google identity changed. Reconnect the selected account.".into(),
+            ));
+        }
+        if event
+            .organizer
+            .as_deref()
+            .is_some_and(|organizer| !organizer.eq_ignore_ascii_case(&identity))
+        {
+            return Err(BackendError(
+                "Only the organizer can create this Google meeting.".into(),
+            ));
+        }
+
+        if reconcile {
+            let Some(saved_operation) = saved else {
+                return Err(BackendError("No submitted operation to reconcile.".into()));
+            };
+            if saved_operation.state == "complete" {
+                return Ok("complete".into());
+            }
+            let Some(saved_remote) = saved_operation.remote_id.clone() else {
+                return Err(BackendError("No submitted operation to reconcile.".into()));
+            };
+            let remote = writer
+                .read_event("primary", &saved_remote)
+                .await
+                .map_err(BackendError::from)?;
+            if !self.google_source_current(&account, &connection, None)
+                || remote.id.as_deref() != Some(saved_remote.as_str())
+                || remote
+                    .extended_properties
+                    .as_ref()
+                    .and_then(|value| value.private.as_ref())
+                    .and_then(|private| private.get("emc2Operation"))
+                    != Some(&operation_id)
+            {
+                return Ok(saved_operation.state);
+            }
+            let result = emc2_mail::google_calendar::google_event(
+                &remote,
+                &account.account.id,
+                &emc2_core::GoogleCalendarInfo {
+                    id: "primary".into(),
+                    name: "Google Calendar".into(),
+                    selected: true,
+                },
+            )
+            .ok_or_else(|| {
+                BackendError(
+                    "Google returned an unsupported event. Keep the operation for review.".into(),
+                )
+            })?;
+            let next = emc2_core::CalendarOperation {
+                state: "complete".into(),
+                result: Some(result.clone()),
+                ..saved_operation
+            };
+            self.store.with_transaction(|session| {
+                session.put_record("calendarOperation", &operation_id, &next)?;
+                self.cache_written_google_event(session, &result)?;
+                Ok(())
+            })?;
+            return Ok("complete".into());
+        }
+
+        if let Some(saved_operation) = &saved {
+            if saved_operation.input.as_deref() != Some(input.as_str()) {
+                return Err(BackendError(
+                    "A different version was already submitted. Review the Google event before making changes.".into(),
+                ));
+            }
+            return Ok(saved_operation.state.clone());
+        }
+        let attendees: Vec<_> = event
+            .attendees
+            .iter()
+            .filter(|person| !person.email.eq_ignore_ascii_case(&identity))
+            .collect();
+        if attendees.is_empty() {
+            return Err(BackendError(
+                "Add an attendee before notifying people.".into(),
+            ));
+        }
+        let operation = emc2_core::CalendarOperation {
+            id: operation_id.clone(),
+            account_id: account.account.id.clone(),
+            event_id: event.id.clone(),
+            revision: expected_revision,
+            kind: "google-insert".into(),
+            draft_id: None,
+            state: "unknown".into(),
+            remote_id: Some(remote_id.clone()),
+            input: Some(input),
+            request_id: None,
+            response: None,
+            result: None,
+            source_mail_id: None,
+            source_fingerprint: None,
+        };
+        self.store
+            .put_record("calendarOperation", &operation_id, &operation)?;
+        if !self.google_source_current(&account, &connection, None)
+            || self
+                .store
+                .get_record::<CalendarEvent>("calendarEvent", event_id)?
+                .is_none_or(|current| current.revision != expected_revision)
+        {
+            return Ok("unknown".into());
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("id".into(), remote_id.clone().into());
+        body.insert("summary".into(), event.title.clone().into());
+        if let Some(value) = event.description.clone() {
+            body.insert("description".into(), value.into());
+        }
+        if let Some(value) = event.location.clone() {
+            body.insert("location".into(), value.into());
+        }
+        let time_key = if event.all_day { "date" } else { "dateTime" };
+        body.insert("start".into(), serde_json::json!({ time_key: event.start }));
+        body.insert("end".into(), serde_json::json!({ time_key: event.end }));
+        body.insert(
+            "attendees".into(),
+            serde_json::json!(
+                attendees
+                    .iter()
+                    .map(|person| serde_json::json!({"email": person.email}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        body.insert(
+            "conferenceData".into(),
+            serde_json::json!({"createRequest":{"requestId": emc2_core::sha256_hex(serde_json::to_string(&serde_json::json!(["conference",account_id,event_id])).unwrap_or_default().as_bytes()),"conferenceSolutionKey":{"type":"hangoutsMeet"}}}),
+        );
+        body.insert(
+            "extendedProperties".into(),
+            serde_json::json!({"private":{"emc2Operation":operation_id}}),
+        );
+        let updated = match writer.insert_event(serde_json::Value::Object(body)).await {
+            Ok(updated) => updated,
+            Err(_) => return Ok("unknown".into()),
+        };
+        if !self.google_source_current(&account, &connection, None) {
+            return Ok("unknown".into());
+        }
+        let result = emc2_mail::google_calendar::google_event(
+            &updated,
+            &account.account.id,
+            &emc2_core::GoogleCalendarInfo {
+                id: "primary".into(),
+                name: "Google Calendar".into(),
+                selected: true,
+            },
+        )
+        .ok_or_else(|| {
+            BackendError(
+                "Google returned an unsupported event. Keep the operation for review.".into(),
+            )
+        })?;
+        let next = emc2_core::CalendarOperation {
+            state: "complete".into(),
+            result: Some(result.clone()),
+            ..operation
+        };
+        self.store.with_transaction(|session| {
+            session.put_record("calendarOperation", &operation_id, &next)?;
+            self.cache_written_google_event(session, &result)?;
+            Ok(())
+        })?;
+        Ok("complete".into())
     }
 
     async fn google_event_rsvp(

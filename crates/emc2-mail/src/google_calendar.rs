@@ -317,6 +317,7 @@ pub struct ApiEvent {
     pub recurrence: Option<Vec<String>>,
     pub recurring_event_id: Option<String>,
     pub organizer: Option<ApiPerson>,
+    pub extended_properties: Option<ApiExtendedProperties>,
     pub hangout_link: Option<String>,
     pub html_link: Option<String>,
     pub conference_data: Option<ApiConferenceData>,
@@ -324,6 +325,11 @@ pub struct ApiEvent {
     pub i_cal_uid: Option<String>,
     pub sequence: Option<u32>,
     pub updated: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiExtendedProperties {
+    pub private: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +411,23 @@ impl GoogleCalendarWriter {
             encode_query(remote_id)
         ))
         .await
+    }
+
+    pub async fn insert_event(&self, body: serde_json::Value) -> MailResult<ApiEvent> {
+        let response = self
+            .client
+            .post("https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all&conferenceDataVersion=1")
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(calendar_error(status, "calendar write", &body));
+        }
+        response.json().await.map_err(MailError::transport)
     }
 
     pub async fn patch_rsvp(
