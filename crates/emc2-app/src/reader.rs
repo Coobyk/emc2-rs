@@ -950,6 +950,11 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         return section;
     };
 
+    let recipient_zone = state.offer_times.recipient_zone.text.trim();
+    let display_zone = recipient_zone
+        .parse::<chrono_tz::Tz>()
+        .ok()
+        .map(|zone| zone.name().to_string());
     let conversation_ids = conversation_members(mail, &state.messages)
         .into_iter()
         .map(|item| item.id.as_str())
@@ -1084,6 +1089,16 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                                 .grow(1.0)
                                 .min_w(0.0),
                         );
+                    if let Some(zone) = &display_zone {
+                        slot_row = slot_row.child(
+                            text(format!(
+                                "Recipient display: {}",
+                                emc2_core::offered_time(slot, zone)
+                            ))
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(theme.text_faint),
+                        );
+                    }
                     if offer.booking.is_none() {
                         let offer_id = offer.id.clone();
                         let source_id = mail.id.clone();
@@ -1397,9 +1412,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
             |s| &mut s.offer_times.recipient_zone,
         ));
     let recipient_zone = state.offer_times.recipient_zone.text.trim();
-    if !recipient_zone.is_empty()
-        && emc2_core::zoned_day_start_ms("2024-01-01", recipient_zone).is_err()
-    {
+    if !recipient_zone.is_empty() && recipient_zone.parse::<chrono_tz::Tz>().is_err() {
         form = form.child(
             text("Enter a valid IANA time zone, such as Europe/London, or leave it empty.")
                 .key("offer-recipient-zone-error")
@@ -1512,7 +1525,15 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                                 })
                                 .build(kit)
                                 .key(format!("offer-choice-check-{index}")),
-                        ),
+                        )
+                        .children(display_zone.iter().map(|zone| {
+                            text(format!(
+                                "Recipient display: {}",
+                                emc2_core::offered_time(slot, zone)
+                            ))
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(theme.text_faint)
+                        })),
                 );
             }
         }

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 chrono.workspace = true
+chrono-tz.workspace = true
 dirs.workspace = true
 emc2-core.workspace = true
 emc2-mail.workspace = true

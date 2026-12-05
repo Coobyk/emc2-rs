@@ -3,11 +3,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use emc2_core::{
-    Account, AccountCredentials, AvailabilitySettings, CalendarEvent, CalendarEventSource,
-    Commitment, CommitmentStatus, ComposePreferences, ComposeTemplate, ContactImportFormat,
-    DraftContent, InboxTab, Mail, MailSearchMatch, OfferCheckInput, OutboxState, Project, Provider,
-    ReadFilter, RelevanceFilter, Rule, SavedViewDefinition, SavedViewKind, SavedViewSort,
-    SendPayload, StoredAccount, WorkSession, WorkSessionStatus, preview_contact_import,
+    Account, AccountCredentials, AvailabilitySettings, BusyPeriod, CalendarEvent,
+    CalendarEventSource, Commitment, CommitmentStatus, ComposePreferences, ComposeTemplate,
+    ContactImportFormat, DraftContent, InboxTab, Mail, MailSearchMatch, OfferCheckInput,
+    OutboxState, Project, Provider, ReadFilter, RelevanceFilter, Rule, SavedViewDefinition,
+    SavedViewKind, SavedViewSort, SendPayload, StoredAccount, WorkSession, WorkSessionStatus,
+    preview_contact_import,
 };
 use emc2_store::{
     DataKey, MailStore, StoreError, backup_sha256, encode_key_for_environment, generate_key,
@@ -856,6 +857,20 @@ fn availability_offers_validate_source_identity_and_exclude_local_busy_time() {
     );
     let replay = store.check_calendar_offer(&input).unwrap();
     assert_eq!(replay, offer);
+    let google_busy = BusyPeriod {
+        start: offer.slots[0].start.clone(),
+        end: offer.slots[0].end.clone(),
+    };
+    let mut google_input = input.clone();
+    google_input.id = "google-offer".into();
+    google_input.google = vec![emc2_core::BusySelection {
+        account_id: "acct".into(),
+        calendar_ids: vec!["primary".into()],
+    }];
+    let with_google = store
+        .check_calendar_offer_with_google_busy(&google_input, &[google_busy])
+        .unwrap();
+    assert!(!with_google.slots.contains(&offer.slots[0]));
     let mut changed = input.clone();
     changed.fingerprint = "0".repeat(64);
     assert!(matches!(
