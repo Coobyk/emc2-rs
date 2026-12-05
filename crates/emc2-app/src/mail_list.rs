@@ -650,7 +650,14 @@ fn category_rail(
     let content = if selection_count > 0 {
         bulk_actions(state, theme, kit)
     } else if view == MailView::Inbox && !searching {
-        inbox_tabs(state, theme, compact_tabs)
+        row()
+            .key("inbox-primary-controls")
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(inbox_tabs(state, theme, compact_tabs))
+            .child(rune::spacer())
+            .child(label_filter_select(state, kit, layer))
     } else {
         summary_controls(state, theme, kit, layer, view, visible_count)
     };
@@ -2310,6 +2317,16 @@ mod tests {
             Some("acct-work:label-clients")
         );
         assert!(!runtime.state.label_filter_open);
+    }
+
+    #[test]
+    fn ordinary_inbox_rail_exposes_label_filter() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        let mut runtime = Runtime::new(state, list_view, (1120.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("inbox-tabs").is_some());
+        assert!(runtime.find("mail-label-filter-trigger").is_some());
     }
 
     #[test]

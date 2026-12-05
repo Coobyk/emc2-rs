@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- The Gmail label filter is now available in the ordinary inbox rail beside the inbox category tabs, so it no longer disappears whenever the Electron-style inbox tabs replace the generic mail summary controls.
 - Gmail attachments whose bytes were not imported can now be retrieved through provider-validated identity checks, stored as encrypted upload chunks and rebound to the exact unchanged cached message before download. The reader exposes retrieval for unavailable attachments and saves cached/uploaded attachment bytes through the native save dialog; IMAP retrieval, previewing, busy cancellation and the exact browser download interaction remain incomplete.
 - Oversized Gmail messages now fall back to bounded metadata recovery instead of disappearing from sync: headers, dates, labels and exact Google attachment locators are preserved, the oversized body is explicitly marked unavailable, and attachment metadata remains encrypted for later retrieval. IMAP oversized-message recovery and attachment download retrieval remain unavailable.
 - Stale cached Google Calendar events now remain visible while their stale-cache warning is shown, matching the Electron fallback instead of disappearing after a failed refresh.
