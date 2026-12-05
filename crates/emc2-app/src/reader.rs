@@ -963,10 +963,12 @@ fn offer_input(
     placeholder: &'static str,
     key: &'static str,
     kit: &Kit,
+    locked: bool,
     select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
 ) -> El {
     TextInput::new(edit)
         .width(None)
+        .disabled(locked)
         .label(label)
         .placeholder(placeholder)
         .on_edit(select)
@@ -1267,6 +1269,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         return section;
     }
 
+    let locked = state.offer_times.pending.is_some();
     let mut form = col()
         .key("offer-times-form")
         .w_full()
@@ -1337,6 +1340,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         for (day, name) in day_names.iter().enumerate() {
             weekdays = weekdays.child(
                 Checkbox::new(state.offer_times.days[day])
+                    .disabled(locked)
                     .label(*name)
                     .on_toggle(move |s: &mut AppState| {
                         if let Some(enabled) = s.offer_times.days.get_mut(day) {
@@ -1366,6 +1370,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "09:00",
                         "offer-start",
                         kit,
+                        locked,
                         |s| &mut s.offer_times.start,
                     )))
                     .child(el().w(150.0).child(offer_input(
@@ -1374,6 +1379,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "17:00",
                         "offer-end",
                         kit,
+                        locked,
                         |s| &mut s.offer_times.end,
                     )))
                     .child(el().w(150.0).child(offer_input(
@@ -1382,6 +1388,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "30",
                         "offer-duration",
                         kit,
+                        locked,
                         |s| &mut s.offer_times.duration_minutes,
                     )))
                     .child(el().w(150.0).child(offer_input(
@@ -1390,6 +1397,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "0",
                         "offer-buffer",
                         kit,
+                        locked,
                         |s| &mut s.offer_times.buffer_minutes,
                     ))),
             )
@@ -1399,6 +1407,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                 "Europe/London",
                 "offer-timezone",
                 kit,
+                locked,
                 |s| &mut s.offer_times.time_zone,
             ))
             .child(offer_action(
@@ -1423,8 +1432,12 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         .child(text("Dates and included calendars").font(TextStyle::new(12.5, 600.0)).color(theme.text))
         .child(
             row().key("offer-dates").w_full().gap(8.0).flex_wrap()
-                .child(el().w(180.0).child(offer_input(&state.offer_times.first_day, "First offered day", "YYYY-MM-DD", "offer-first-day", kit, |s| &mut s.offer_times.first_day)))
-                .child(el().w(180.0).child(offer_input(&state.offer_times.last_day, "Last offered day", "YYYY-MM-DD", "offer-last-day", kit, |s| &mut s.offer_times.last_day))),
+                .child(el().w(180.0).child(offer_input(&state.offer_times.first_day, "First offered day", "YYYY-MM-DD", "offer-first-day", kit,
+                        locked,
+                        |s| &mut s.offer_times.first_day)))
+                .child(el().w(180.0).child(offer_input(&state.offer_times.last_day, "Last offered day", "YYYY-MM-DD", "offer-last-day", kit,
+                        locked,
+                        |s| &mut s.offer_times.last_day))),
         )
         .child(
             text("Up to 31 local dates, 200 results. Select Google calendars explicitly. Every included read must succeed.")
@@ -1434,6 +1447,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         )
         .child(
             Checkbox::new(state.offer_times.local_only)
+                .disabled(locked)
                 .label("Local-only mode: Google calendars are not checked")
                 .on_toggle(|s: &mut AppState| {
                     s.offer_times.local_only = !s.offer_times.local_only;
@@ -1484,6 +1498,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         });
                         account_block = account_block.child(
                             Checkbox::new(checked)
+                                .disabled(locked)
                                 .label(state.display_text(&calendar.name, Some(mail)))
                                 .on_toggle(move |s: &mut AppState| {
                                     s.offer_times.local_only = false;
@@ -1526,6 +1541,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         "Europe/London",
         "offer-recipient-zone",
         kit,
+        locked,
         |s| &mut s.offer_times.recipient_zone,
     ));
     let recipient_zone = state.offer_times.recipient_zone.text.trim();
