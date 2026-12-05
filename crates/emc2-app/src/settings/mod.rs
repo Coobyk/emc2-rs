@@ -67,6 +67,7 @@ struct SettingsUiState {
     sorting_details_open: bool,
     connection_details_open: bool,
     mcp_details_open: bool,
+    backup_details_open: bool,
 }
 
 #[derive(Default)]
@@ -302,7 +303,7 @@ fn segmented(
         .key(key)
 }
 
-fn settings_details_summary(
+pub(crate) fn settings_details_summary(
     key: &'static str,
     title: &'static str,
     open: bool,
@@ -1273,6 +1274,12 @@ mod tests {
             if section == SettingsSection::Mcp {
                 assert_key(&mut rt, "mcp-connection-controls-summary");
                 settings_ui_mut(|ui| ui.mcp_details_open = true);
+                rt.update(|_, _| {});
+                rt.frame(0.0);
+            }
+            if section == SettingsSection::About {
+                assert_key(&mut rt, "backup-contents-summary");
+                settings_ui_mut(|ui| ui.backup_details_open = true);
                 rt.update(|_, _| {});
                 rt.frame(0.0);
             }

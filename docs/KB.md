@@ -203,9 +203,9 @@ pretending parity:
   In-app-only system sound uses a synthesized fallback tone when desktop
   notifications are disabled; the operating-system bell timbre and visual
   presentation are still not proven pixel- or sound-exact.
-- Workspace backup export and import are manual in the original app too;
-  the wired UI flow is covered by synthetic tests rather than an installed
-  or real-account verification.
+- Workspace backup export and import are manual in the original app too, and
+  backup contents now sit behind the original disclosure; the wired UI flow is
+  covered by synthetic tests rather than an installed or real-account verification.
 - Scoped one-click external client setup has no backend/UI contract. Google
   OAuth credentials and decision-model provider keys share the Settings →
   Google and connections form like the Electron client. The native OAuth

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rune::{El, FileDialogOptions, TextStyle, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
-use super::{card, plain_row, setting_row, settings_ui, settings_ui_mut};
+use super::{card, plain_row, setting_row, settings_details_summary, settings_ui, settings_ui_mut};
 use crate::state::{AppState, BackendCommand, BackupPreviewState};
 use crate::theme::Emc2Theme;
 
@@ -560,13 +560,24 @@ fn import_card(state: &AppState, theme: &Emc2Theme, kit: &Kit, revealed: bool) -
 
 pub(crate) fn backup_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let revealed = settings_ui(|ui| ui.backup.reveal_passphrase);
+    let contents_open = settings_ui(|ui| ui.backup_details_open);
     let mut section = col()
         .key("settings-backup-details")
         .w_full()
         .gap(14.0)
+        .child(settings_details_summary(
+            "backup-contents-summary",
+            "Backup contents",
+            contents_open,
+            theme,
+            |_: &mut AppState| {
+                settings_ui_mut(|ui| ui.backup_details_open = !ui.backup_details_open);
+            },
+        ))
         .child(export_card(state, theme, kit, revealed))
-        .child(import_card(state, theme, kit, revealed))
-        .child(card(
+        .child(import_card(state, theme, kit, revealed));
+    if contents_open {
+        section = section.child(card(
             "backup-exclusions-card",
             theme,
             "Backup contents",
@@ -598,6 +609,7 @@ pub(crate) fn backup_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> 
                 ),
             ],
         ));
+    }
     if let Some(status) = backup_status_banner(state, theme) {
         section = section.child(status);
     }
