@@ -5,7 +5,7 @@ use emc2_core::{
     UnsubscribeBlockedReason, app_password_help, matches_rule, provider_name, rule_preview_digest,
     unsubscribe_url,
 };
-use rune::{Color, El, Key, ScrollSpec, col, el, row, text};
+use rune::{Color, El, Key, Link, ScrollSpec, Span, col, el, rich, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Select,
     SelectAppearance, State, TextArea, TextInput,
@@ -2111,10 +2111,13 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     }
     let note = if form.provider == Provider::Gmail {
         "Google sign-in opens in the system browser and returns only to a loopback listener on this computer. Enter a Desktop app OAuth client ID and secret, or leave them blank to use values already saved in encrypted connection settings. These are Google Cloud app credentials, not your Gmail password.".to_string()
-    } else if let Some(help) = app_password_help(form.provider) {
-        format!("Use an app password for this provider. Provider help: {help}")
+    } else if form.provider == Provider::Imap {
+        "Connect using TLS IMAP and SMTP. Server settings come from your email provider."
+            .to_string()
+    } else if form.provider == Provider::GmailImap {
+        "For Gmail and Google Workspace, use a 16-letter Google app password, not your regular password. App passwords require 2-Step Verification and depend on account and admin policy. If unavailable, use configured Google sign-in or contact your administrator.".to_string()
     } else {
-        "Use an app password for this provider. The password is sent only to the local mail service.".to_string()
+        "Generate an app password in your provider account settings. Do not use your regular password.".to_string()
     };
     let mut body = col()
         .key("connect-body")
@@ -2221,6 +2224,23 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .wrap()
             .w_full(),
     );
+    if let Some(help) = app_password_help(form.provider) {
+        let label = "How to create an app password";
+        let end = label.len();
+        body = body.child(
+            rich(
+                label,
+                vec![Span::new(0, end).color(theme.link).underline(theme.link)],
+            )
+            .key("connect-app-password-help")
+            .font(kit.ty.text_xsmall)
+            .link(Link::new(0..end, help).href(help))
+            .on_link(|_: &mut AppState, url: &str, tx: &mut rune::Tx| {
+                let _ = tx.open_url(url);
+            })
+            .w_full(),
+        );
+    }
 
     if form.provider == Provider::Imap {
         body = body
@@ -2332,11 +2352,23 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let actions = row()
         .key("connect-actions")
         .w_full()
-        .justify_end()
         .center_y()
         .gap(6.0)
         .px(14.0)
         .pb(14.0)
+        .child(
+            text(if state.linux_local_key_fallback {
+                "Stored on this computer with a local key (file permissions only, weaker than system encryption)."
+            } else {
+                "Encrypted on this computer."
+            })
+            .key("connect-credential-storage")
+            .font(kit.ty.text_xsmall)
+            .color(theme.text_muted)
+            .wrap()
+            .grow(1.0),
+        )
+        .child(spacer())
         .child(text_button_maybe_disabled(
             "Back",
             "connect-back",
@@ -4247,6 +4279,21 @@ mod tests {
             Some("client.apps.googleusercontent.com")
         );
         assert_eq!(oauth.client_secret.as_deref(), Some("client-secret"));
+    }
+
+    #[test]
+    fn connect_form_exposes_exact_help_and_storage_copy() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::ConnectAccount);
+        let mut rt = runtime(state);
+        rt.update(|state, _| {
+            state.connect_form.provider = Provider::GmailImap;
+            state.connect_form.form_visible = true;
+        });
+        rt.frame(0.0);
+        assert!(has_key(&rt, "connect-app-password-help"));
+        assert!(has_key(&rt, "connect-credential-storage"));
+        assert!(has_key(&rt, "connect-password"));
     }
 
     #[test]
