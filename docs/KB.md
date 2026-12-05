@@ -162,9 +162,10 @@ still require current test receipts before being claimed for a change:
   draft only before provider submission. Unknown send outcomes require manual
   delivery review; a Sent-copy warning means delivery succeeded and is never a
   reason to retry.
-- MCP is loopback-only and off by default. The legacy/master token has no
-  account access. Agent grants enforce exact account/tool scope, proposal
-  digests and current conversation evidence.
+- MCP is loopback-only on the original fixed `127.0.0.1:32145/mcp` endpoint
+  and off by default. The legacy/master token has no account access. Agent
+  grants enforce exact account/tool scope, proposal digests and current
+  conversation evidence.
 - `create_project` and `track_commitment` require explicit grants, same-account
   evidence and UUID request IDs. Exact replay is idempotent; changed input does
   not overwrite existing work.

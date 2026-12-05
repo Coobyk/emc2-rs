@@ -33,9 +33,9 @@ Electron-era `settings.env` instructions are not active.
 
 The Rust MCP server is implemented in `crates/emc2-mail/src/mcp.rs` and
 `crates/emc2-mail/src/mcp/state.rs`. It is Streamable HTTP over a loopback-only
-IPv4 socket. The app backend starts it on an ephemeral local port only when
-MCP is enabled, stores the resulting endpoint in encrypted settings and stops
-it when MCP is disabled. There is no browser-hosted or remote MCP listener.
+IPv4 socket. The app backend starts it on the original fixed loopback port
+`32145` only when MCP is enabled, stores the resulting `/mcp` endpoint in
+encrypted settings and stops it when MCP is disabled. There is no browser-hosted or remote MCP listener.
 
 MCP is off by default. Sending remains separately controlled, and read/archive
 or handled-state tools can still change local mailbox state even when sending is
@@ -115,7 +115,7 @@ loopback endpoint reported by the app and an Authorization header:
 {
   "mcpServers": {
     "emc2": {
-      "url": "http://127.0.0.1:<ephemeral-port>/mcp",
+      "url": "http://127.0.0.1:32145/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
   }

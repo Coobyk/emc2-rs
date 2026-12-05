@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Local MCP now uses the original fixed loopback endpoint port and keeps `/mcp` in the reported endpoint consistently across server restarts, so client configuration remains stable.
 - Mail read/sort/Gmail-label controls are now consolidated in the toolbar filter popover like Electron, including the account-scoped privacy-safe label dropdown, instead of being duplicated in the mail rails.
 - The mail filter popover now includes the original pinned-mail shortcuts, conditional reset action, exact section labels, current-view preservation for pinned search, and click-outside dismissal.
 - IMAP archive and inbox restoration now validate exact mailbox bindings and Message-ID identity, use Gmail COPY semantics where appropriate, and commit confirmed post-move mailbox/UID identity.

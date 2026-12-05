@@ -1376,6 +1376,8 @@ fn ai_sort_status_from_store(store: &MailStore) -> AiSortStatus {
     ai_sort_status(&ai_sort_config(store), false)
 }
 
+const MCP_PORT: u16 = 32145;
+
 fn agent_grant_summaries(store: &MailStore) -> Vec<AgentGrantSummary> {
     store
         .list_agent_grants()
@@ -4410,8 +4412,12 @@ impl BackendWorker {
             ));
         }
         if self.mcp.is_none() {
-            match start_mcp_server_shared(Arc::clone(&self.store), Arc::clone(&self.service), 0)
-                .await
+            match start_mcp_server_shared(
+                Arc::clone(&self.store),
+                Arc::clone(&self.service),
+                MCP_PORT,
+            )
+            .await
             {
                 Ok(handle) => {
                     settings.endpoint = Some(format!("{}/mcp", handle.endpoint()));
@@ -4426,7 +4432,7 @@ impl BackendWorker {
                 }
             }
         } else if let Some(handle) = &self.mcp {
-            settings.endpoint = Some(handle.endpoint());
+            settings.endpoint = Some(format!("{}/mcp", handle.endpoint()));
         }
         if let Err(error) = self.store.save_mcp_settings(&settings) {
             self.sink.error(error);
