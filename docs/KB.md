@@ -215,6 +215,7 @@ pretending parity:
   notifications are disabled; the operating-system bell timbre and visual
   presentation are still not proven pixel- or sound-exact.
 - Contact CSV/vCard import is implemented with the original provider guidance, strict 512 KiB/5000-entry parser limits, privacy-safe destination selection, preview revisions, changed-name opt-in, transactional encrypted application and conflict repreview. The flow is covered by synthetic UI/store tests, not installed-application proof.
+- Saved-contact add/edit/delete and recent-recipient removal are wired through the native workspace and encrypted store. The delete confirmation uses native dialog chrome rather than browser confirm chrome, and contact section navigation/editing placement is still not pixel-identical to Electron.
 - Workspace backup export and import are manual in the original app too, and
   backup contents now sit behind the original disclosure; the wired UI flow is
   covered by synthetic tests rather than an installed or real-account verification.

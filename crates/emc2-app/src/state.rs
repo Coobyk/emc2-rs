@@ -1069,6 +1069,21 @@ impl CalendarEventForm {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ContactEditKind {
+    New,
+    Edit(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContactEditState {
+    pub kind: ContactEditKind,
+    pub account_id: String,
+    pub name: TextEdit,
+    pub email: TextEdit,
+    pub account_open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContactImportState {
     pub provider: String,
     pub account_id: String,
@@ -1150,6 +1165,7 @@ pub enum DialogKind {
     ReaderMoreMenu(String),
     GmailLabels(String),
     SavedViewEditor,
+    DeleteContact(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1441,7 +1457,14 @@ pub enum BackendCommand {
         update_names: bool,
         revision: String,
     },
+    CreateContact {
+        account_id: String,
+        name: String,
+        email: String,
+    },
     SaveContact(SavedContact),
+    DeleteContact(String),
+    DeleteRecentRecipient(String),
     SaveComposePreferences(ComposePreferences),
     SaveConnectionSettings {
         client_id: Option<String>,
@@ -1616,6 +1639,7 @@ pub struct AppState {
     pub contacts: Vec<SavedContact>,
     pub recent_recipients: Vec<RecentRecipient>,
     pub contact_import: ContactImportState,
+    pub contact_edit: Option<ContactEditState>,
     pub proposals: Vec<AgentProposal>,
     pub saved_views: Vec<SavedView>,
     pub saved_view_edit: Option<SavedViewEditState>,
@@ -1822,6 +1846,7 @@ impl AppState {
             contacts: Vec::new(),
             recent_recipients: Vec::new(),
             contact_import: ContactImportState::default(),
+            contact_edit: None,
             proposals: Vec::new(),
             saved_views: Vec::new(),
             saved_view_edit: None,
@@ -4371,6 +4396,40 @@ impl AppState {
             self.pending_commands
                 .push(BackendCommand::RejectProposal(id.to_string()));
         }
+    }
+
+    pub fn open_new_contact(&mut self) {
+        let account_id = self
+            .account_filter
+            .clone()
+            .filter(|id| self.accounts.iter().any(|account| account.id == *id))
+            .or_else(|| self.accounts.first().map(|account| account.id.clone()))
+            .unwrap_or_default();
+        let mut edit = ContactEditState {
+            kind: ContactEditKind::New,
+            account_id,
+            name: TextEdit::new(""),
+            email: TextEdit::new(""),
+            account_open: false,
+        };
+        edit.name.focused = true;
+        self.contact_edit = Some(edit);
+    }
+
+    pub fn open_contact_edit(&mut self, id: &str) {
+        let Some(contact) = self.contacts.iter().find(|contact| contact.id == id) else {
+            return;
+        };
+        let mut edit = ContactEditState {
+            kind: ContactEditKind::Edit(contact.id.clone()),
+            account_id: contact.account_id.clone(),
+            name: TextEdit::new(""),
+            email: TextEdit::new(""),
+            account_open: false,
+        };
+        edit.name.replace_text(contact.name.clone());
+        edit.email.replace_text(contact.email.clone());
+        self.contact_edit = Some(edit);
     }
 
     pub fn current_saved_view_definition(&self) -> Option<SavedViewDefinition> {

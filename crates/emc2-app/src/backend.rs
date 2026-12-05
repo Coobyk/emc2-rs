@@ -1963,9 +1963,28 @@ impl BackendWorker {
                     .emit(BackendEvent::ContactImportFinished { result, refreshed });
                 Ok(())
             }
+            BackendCommand::CreateContact {
+                account_id,
+                name,
+                email,
+            } => self
+                .store
+                .create_contact(&account_id, name, email)
+                .map(|_| ())
+                .map_err(BackendError::from),
             BackendCommand::SaveContact(contact) => self
                 .store
                 .save_contact(&contact)
+                .map(|_| ())
+                .map_err(BackendError::from),
+            BackendCommand::DeleteContact(id) => self
+                .store
+                .delete_contact(&id)
+                .map(|_| ())
+                .map_err(BackendError::from),
+            BackendCommand::DeleteRecentRecipient(id) => self
+                .store
+                .delete_recent_recipient(&id)
                 .map(|_| ())
                 .map_err(BackendError::from),
             BackendCommand::SaveComposePreferences(preferences) => self

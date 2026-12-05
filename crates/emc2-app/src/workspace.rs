@@ -2464,6 +2464,144 @@ fn compose_button(kit: &Kit, key: String, email: String, variant: ButtonVariant)
         .key(key)
 }
 
+fn submit_contact_edit(s: &mut AppState) {
+    let Some(edit) = s.contact_edit.clone() else {
+        return;
+    };
+    let name = edit.name.text.trim().to_string();
+    let email = edit.email.text.trim().to_string();
+    if !emc2_core::valid_contact_input(&name, &email) {
+        return;
+    }
+    match edit.kind {
+        crate::state::ContactEditKind::New => {
+            if edit.account_id.is_empty() {
+                return;
+            }
+            s.pending_commands.push(BackendCommand::CreateContact {
+                account_id: edit.account_id,
+                name,
+                email,
+            });
+        }
+        crate::state::ContactEditKind::Edit(id) => {
+            let Some(mut contact) = s.contacts.iter().find(|contact| contact.id == id).cloned()
+            else {
+                return;
+            };
+            contact.name = name;
+            contact.email = email;
+            s.pending_commands
+                .push(BackendCommand::SaveContact(contact));
+        }
+    }
+    s.contact_edit = None;
+}
+
+fn contact_edit_form(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let Some(edit) = &state.contact_edit else {
+        return col().key("contact-edit-form-hidden").h(0.0).a11y_hidden();
+    };
+    let valid = emc2_core::valid_contact_input(&edit.name.text, &edit.email.text)
+        && (!matches!(edit.kind, crate::state::ContactEditKind::New)
+            || !edit.account_id.is_empty());
+    let mut form = col()
+        .key("contact-edit-form")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.selected_soft);
+    if matches!(edit.kind, crate::state::ContactEditKind::New) && state.accounts.len() > 1 {
+        let entries = state
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(index, account)| {
+                (
+                    account.id.clone(),
+                    crate::shell::account_label(state, index, account),
+                )
+            })
+            .collect::<Vec<_>>();
+        let options = entries
+            .iter()
+            .map(|(_, label)| label.clone())
+            .collect::<Vec<_>>();
+        let current = entries
+            .iter()
+            .find(|(id, _)| *id == edit.account_id)
+            .map(|(_, label)| label.clone());
+        let select = Select::new("contact-account-select", &options)
+            .appearance(SelectAppearance::Field)
+            .fill()
+            .label("Account")
+            .current(current.as_deref())
+            .open(edit.account_open)
+            .on_toggle(|s: &mut AppState| {
+                if let Some(edit) = s.contact_edit.as_mut() {
+                    edit.account_open = !edit.account_open;
+                }
+            })
+            .on_close(|s: &mut AppState| {
+                if let Some(edit) = s.contact_edit.as_mut() {
+                    edit.account_open = false;
+                }
+            })
+            .on_choose(move |s: &mut AppState, value: &str, _| {
+                if let Some((id, _)) = entries.iter().find(|(_, label)| label == value)
+                    && let Some(edit) = s.contact_edit.as_mut()
+                {
+                    edit.account_id = id.clone();
+                    edit.account_open = false;
+                }
+            })
+            .build(kit, layer);
+        form = form.child(select.key("contact-account-select-field"));
+    }
+    let mut name_input = TextInput::new(&edit.name)
+        .label("Name")
+        .placeholder("Name")
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.contact_edit.as_mut().expect("contact edit").name)
+        .on_submit(|s: &mut AppState, _| submit_contact_edit(s));
+    let mut email_input = TextInput::new(&edit.email)
+        .label("Email address")
+        .placeholder("Email address")
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.contact_edit.as_mut().expect("contact edit").email)
+        .on_submit(|s: &mut AppState, _| submit_contact_edit(s));
+    if state.privacy_mode {
+        name_input = name_input.secure().revealed(false);
+        email_input = email_input.secure().revealed(false);
+    }
+    form.child(name_input.build(kit).key("contact-name-input"))
+        .child(email_input.build(kit).key("contact-email-input"))
+        .child(
+            row()
+                .key("contact-edit-actions")
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.contact_edit = None)
+                        .build(kit)
+                        .key("cancel-contact-edit"),
+                )
+                .child(
+                    Button::new("Save contact")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(!valid)
+                        .on_press(submit_contact_edit)
+                        .build(kit)
+                        .key("save-contact-button"),
+                ),
+        )
+}
+
 fn contact_account_group(
     state: &AppState,
     theme: &Emc2Theme,
@@ -2485,6 +2623,8 @@ fn contact_row(
     kit: &Kit,
     contact: &emc2_core::SavedContact,
 ) -> El {
+    let contact_id = contact.id.clone();
+    let delete_contact_id = contact.id.clone();
     row()
         .key(format!("contact-row-{}", contact.id))
         .w_full()
@@ -2499,8 +2639,25 @@ fn contact_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(heading(state.display_text(&contact.name, None), theme))
-                .child(faint(state.display_text(&contact.email, None), theme)),
+                .child(heading(
+                    state.display_text(
+                        if contact.name.is_empty() {
+                            &contact.email
+                        } else {
+                            &contact.name
+                        },
+                        None,
+                    ),
+                    theme,
+                ))
+                .child(if contact.name.is_empty() {
+                    col()
+                        .key(format!("contact-email-duplicate-hidden-{}", contact.id))
+                        .h(0.0)
+                        .a11y_hidden()
+                } else {
+                    faint(state.display_text(&contact.email, None), theme)
+                }),
         )
         .child(neutral_badge(
             state
@@ -2511,6 +2668,26 @@ fn contact_row(
                 .unwrap_or("Account"),
             theme,
         ))
+        .child(
+            Button::new("Edit")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| s.open_contact_edit(&contact_id))
+                .build(kit)
+                .key(format!("edit-contact-{}", contact.id)),
+        )
+        .child(
+            Button::new("Delete")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.dialog = Some(crate::state::DialogKind::DeleteContact(
+                        delete_contact_id.clone(),
+                    ));
+                })
+                .build(kit)
+                .key(format!("delete-contact-{}", contact.id)),
+        )
         .child(compose_button(
             kit,
             format!("compose-contact-{}", contact.id),
@@ -2525,6 +2702,7 @@ fn recipient_row(
     kit: &Kit,
     recipient: &emc2_core::RecentRecipient,
 ) -> El {
+    let recipient_id = recipient.id.clone();
     row()
         .key(format!("recent-recipient-{}", recipient.id))
         .w_full()
@@ -2544,6 +2722,17 @@ fn recipient_row(
                     format!("Last sent {}", time_label(recipient.last_sent_at)),
                     theme,
                 )),
+        )
+        .child(
+            Button::new("Remove")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.pending_commands
+                        .push(BackendCommand::DeleteRecentRecipient(recipient_id.clone()));
+                })
+                .build(kit)
+                .key(format!("remove-recent-{}", recipient.id)),
         )
         .child(compose_button(
             kit,
@@ -3132,6 +3321,20 @@ fn contacts_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             .child(heading("Saved contacts", theme))
             .child(neutral_badge(contacts.len().to_string(), theme)),
     );
+    saved = saved.child(contact_edit_form(state, theme, kit, &mut modal_layer));
+    if state.contact_edit.is_none() {
+        saved = saved.child(
+            row().key("add-contact-row").justify_end().child(
+                Button::new("Add contact")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(state.accounts.is_empty())
+                    .on_press(|s: &mut AppState| s.open_new_contact())
+                    .build(kit)
+                    .key("add-contact-button"),
+            ),
+        );
+    }
     if contacts.is_empty() {
         saved = saved.child(muted("No saved contacts match this filter.", theme));
     } else {
@@ -3603,6 +3806,84 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "missing {key}");
         }
+    }
+
+    #[test]
+    fn contacts_add_edit_delete_and_recent_removal_queue_commands() {
+        let mut rt = runtime_for(WorkView::Contacts);
+        rt.frame(0.0);
+        assert!(rt.find("add-contact-button").is_some());
+        let (x, y) = rt.find("add-contact-button").expect("add contact");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("contact-edit-form").is_some());
+        rt.update(|state, _| {
+            let edit = state.contact_edit.as_mut().expect("contact edit");
+            edit.name.replace_text("New Person");
+            edit.email.replace_text("new@example.com");
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("save-contact-button").expect("save contact");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::CreateContact { name, email, .. }
+                if name == "New Person" && email == "new@example.com"
+        )));
+
+        rt.update(|state, _| state.pending_commands.clear());
+        rt.frame(0.0);
+        let (x, y) = rt.find("edit-contact-ct-1").expect("edit contact");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("contact-edit-form").is_some());
+        rt.update(|state, _| {
+            state
+                .contact_edit
+                .as_mut()
+                .expect("contact edit")
+                .name
+                .replace_text("Renamed Person");
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("save-contact-button").expect("save contact");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SaveContact(contact)
+                if contact.id == "ct-1" && contact.name == "Renamed Person"
+        )));
+
+        rt.update(|state, _| state.pending_commands.clear());
+        rt.frame(0.0);
+        let (x, y) = rt.find("delete-contact-ct-1").expect("delete contact");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.dialog,
+            Some(crate::state::DialogKind::DeleteContact(ref id)) if id == "ct-1"
+        ));
+        rt.update(|state, _| state.dialog = None);
+        rt.frame(0.0);
+        let recipient = rt.state.recent_recipients[0].id.clone();
+        rt.wheel(550.0, 500.0, -500.0);
+        rt.frame(1.0 / 60.0);
+        let key = format!("remove-recent-{recipient}");
+        let (x, y) = rt.find(&key).expect("remove recent");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::DeleteRecentRecipient(id) if id == &recipient
+        )));
     }
 
     #[test]

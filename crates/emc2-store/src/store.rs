@@ -1501,6 +1501,10 @@ impl MailStore {
         self.delete_record(KIND_CONTACT, id)
     }
 
+    pub fn delete_recent_recipient(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_record(KIND_RECENT_RECIPIENT, id)
+    }
+
     pub fn record_recent_recipient(
         &self,
         account_id: &str,

@@ -2675,6 +2675,10 @@ pub fn available_slots(
 pub const MAX_SAVED_CONTACTS_PER_ACCOUNT: usize = 1000;
 pub const MAX_RECENT_RECIPIENTS_PER_ACCOUNT: usize = 200;
 
+pub fn valid_contact_input(name: &str, email: &str) -> bool {
+    valid_contact_name(name.trim()) && valid_email(email.trim())
+}
+
 pub fn validate_contact_fields(name: &str, email: &str) -> Result<(String, String), String> {
     let name = name.trim();
     let email = email.trim();

@@ -3556,6 +3556,54 @@ fn saved_view_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     dialog_frame("saved-view-dialog", title, 430.0, theme, kit, body)
 }
 
+fn delete_contact_dialog(contact_id: &str, theme: &Emc2Theme, kit: &Kit) -> El {
+    let id = contact_id.to_string();
+    dialog_frame(
+        "delete-contact-dialog",
+        "Delete contact",
+        400.0,
+        theme,
+        kit,
+        col()
+            .key("delete-contact-body")
+            .w_full()
+            .padding(16.0)
+            .gap(12.0)
+            .child(
+                text("Delete this contact from this device?")
+                    .font(kit.ty.ui)
+                    .color(theme.text_secondary)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Regular)
+                            .on_press(close_dialog)
+                            .build(kit)
+                            .key("cancel-delete-contact"),
+                    )
+                    .child(
+                        Button::new("Delete")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |s: &mut AppState| {
+                                s.pending_commands
+                                    .push(BackendCommand::DeleteContact(id.clone()));
+                                close_dialog(s);
+                            })
+                            .build(kit)
+                            .key("confirm-delete-contact"),
+                    ),
+            ),
+    )
+}
+
 fn close_close_confirmation(s: &mut AppState) {
     s.close_confirmation_open = false;
 }
@@ -3634,6 +3682,7 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
             DialogKind::ReaderMoreMenu(mail_id) => reader_more_menu(mail_id, state, theme, kit),
             DialogKind::GmailLabels(mail_id) => gmail_labels_dialog(mail_id, state, theme, kit),
             DialogKind::SavedViewEditor => saved_view_dialog(state, theme, kit),
+            DialogKind::DeleteContact(contact_id) => delete_contact_dialog(contact_id, theme, kit),
         };
         overlays.push(element);
         overlays.extend(dialog_layer);
@@ -3773,6 +3822,20 @@ mod tests {
             assert!(has_key(&rt, &format!("command-saved-rename-{}", view.id)));
             assert!(has_key(&rt, &format!("command-saved-delete-{}", view.id)));
         }
+    }
+
+    #[test]
+    fn delete_contact_dialog_confirms_with_revisionless_delete_command() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::DeleteContact("ct-1".into()));
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "delete-contact-dialog"));
+        click(&mut rt, "confirm-delete-contact");
+        assert!(rt.state.dialog.is_none());
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::DeleteContact(id) if id == "ct-1"
+        )));
     }
 
     #[test]
