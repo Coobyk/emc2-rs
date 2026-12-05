@@ -136,6 +136,9 @@ still require current test receipts before being claimed for a change:
   stores one private copy per profile, replaces the platform sound, plays once
   per arrival batch and stops after 30 seconds; removal and notification-reset
   restore the system sound.
+  Favicons use bounded positive and negative memory, coalesced bounded
+  network work, strict image types, private disk cache entries and expired-disk
+  fallback after refresh failure.
 - Search is exact-first, supports phrases/fields/exclusions, folds Latin
   diacritics and uses the one-Damerau typo fallback only for eligible plain
   words after exact matching fails.
@@ -166,10 +169,10 @@ pretending parity:
 - Rich compose formatting is implemented through the native rich text editor,
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.
-- BIMI DNS logo lookup and the registry+BIMI unknown-domain negative cache
-  are implemented. Favicon fallback loading has the original five-minute miss cache, but
-  still lacks some of the original in-memory positive caching, request
-  coalescing and concurrency caps.
+- BIMI DNS logo lookup, registry+BIMI unknown-domain negative caching and the
+  Electron favicon memory/coalescing/concurrency contract are implemented.
+  Exact renderer cache timing and any remaining multi-request scheduling
+  interactions are still not proven pixel- or timing-exact.
 - Custom notification audio import, private storage, playback and reset are
   implemented. Desktop notification clicks can open locally cached mail, but
   platform window activation/focus behavior is not yet exact.

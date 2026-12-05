@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -88,43 +89,121 @@ fn known_missing_logo(dir: &Path, domain: &str) -> bool {
     misses.contains_key(domain)
 }
 
-fn favicon_miss_memory() -> &'static MissMemory {
-    static MEMORY: OnceLock<MissMemory> = OnceLock::new();
-    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Clone)]
+struct CacheEntry<T> {
+    value: T,
+    bytes: usize,
+    expires: Instant,
+    used: u64,
 }
 
-fn missing_favicon(memory: &MissMemory, dir: &Path, domain: &str) -> bool {
-    let Ok(mut memory) = memory.lock() else {
-        return false;
-    };
-    let Some(misses) = memory.get_mut(dir) else {
-        return false;
-    };
-    misses.retain(|_, at| at.elapsed() < REGISTRY_RETRY);
-    misses.contains_key(domain)
+struct ByteCache<T> {
+    entries: HashMap<PathBuf, CacheEntry<T>>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    ttl: Duration,
+    clock: u64,
 }
 
-fn record_missing_favicon(memory: &MissMemory, dir: &Path, domain: &str) {
-    let Ok(mut memory) = memory.lock() else {
-        return;
-    };
-    if memory.len() >= 4
-        && !memory.contains_key(dir)
-        && let Some(oldest) = memory.keys().next().cloned()
-    {
-        memory.remove(&oldest);
+impl<T: Clone> ByteCache<T> {
+    fn new(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            ttl,
+            clock: 0,
+        }
     }
-    let misses = memory.entry(dir.to_path_buf()).or_default();
-    misses.retain(|_, at| at.elapsed() < REGISTRY_RETRY);
-    if misses.len() >= 256
-        && let Some(oldest) = misses
-            .iter()
-            .max_by_key(|(_, at)| at.elapsed())
-            .map(|(domain, _)| domain.clone())
-    {
-        misses.remove(&oldest);
+
+    fn get(&mut self, key: &Path) -> Option<T> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.expires <= Instant::now());
+        if expired && let Some(entry) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+        }
+        self.clock += 1;
+        let used = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.used = used;
+        Some(entry.value.clone())
     }
-    misses.insert(domain.into(), Instant::now());
+
+    fn set(&mut self, key: PathBuf, value: T, bytes: usize) {
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.clock += 1;
+        self.entries.insert(
+            key,
+            CacheEntry {
+                value,
+                bytes,
+                expires: Instant::now() + self.ttl,
+                used: self.clock,
+            },
+        );
+        self.bytes += bytes;
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
+}
+
+fn favicon_memory() -> &'static Mutex<ByteCache<LogoImage>> {
+    static MEMORY: OnceLock<Mutex<ByteCache<LogoImage>>> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(ByteCache::new(128, 8 * 1024 * 1024, REGISTRY_RETRY)))
+}
+
+fn favicon_misses() -> &'static Mutex<ByteCache<bool>> {
+    static MEMORY: OnceLock<Mutex<ByteCache<bool>>> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(ByteCache::new(256, 256, REGISTRY_RETRY)))
+}
+
+type PendingFavicons = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+
+fn pending_favicons() -> &'static PendingFavicons {
+    static PENDING: OnceLock<PendingFavicons> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static WAITING_FAVICON_WORK: AtomicUsize = AtomicUsize::new(0);
+
+fn favicon_work() -> &'static tokio::sync::Semaphore {
+    static WORK: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    WORK.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
+async fn acquire_favicon_work() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    let work = favicon_work();
+    if let Ok(permit) = work.try_acquire() {
+        return Some(permit);
+    }
+    let waiting = WAITING_FAVICON_WORK.fetch_add(1, Ordering::AcqRel) + 1;
+    if waiting > 32 {
+        WAITING_FAVICON_WORK.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    let permit = work.acquire().await.ok();
+    WAITING_FAVICON_WORK.fetch_sub(1, Ordering::AcqRel);
+    permit
 }
 
 fn record_missing_logo(dir: &Path, domain: &str) {
@@ -430,10 +509,22 @@ fn read_file_capped(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
 fn write_atomic(path: &Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let temporary = path.with_extension("tmp");
     if std::fs::write(&temporary, bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+        }
         let _ = std::fs::rename(temporary, path);
+    } else {
+        let _ = std::fs::remove_file(temporary);
     }
 }
 
@@ -569,7 +660,7 @@ fn read_fallback_cache(file: &Path) -> Option<(LogoImage, bool)> {
     let (bytes, fresh) = read_file_capped(file, 700_000)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let content_type = value.get("type")?.as_str()?;
-    if !content_type.starts_with("image/") {
+    if !valid_image_type(content_type) {
         return None;
     }
     let encoded = value.get("body")?.as_str()?;
@@ -598,37 +689,118 @@ fn write_fallback_cache(file: &Path, image: &LogoImage) {
     }
 }
 
-async fn download_favicon(dir: &Path, domain: &str) -> Option<LogoImage> {
-    let memory = favicon_miss_memory();
-    if missing_favicon(memory, dir, domain) {
+fn valid_image_type(value: &str) -> bool {
+    let Some(kind) = value.strip_prefix("image/") else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'-'))
+}
+
+async fn download_favicon(domain: &str) -> Option<LogoImage> {
+    let response = client(REQUEST_TIMEOUT)
+        .ok()?
+        .get(format!("{FAVICON_URL}/{domain}.ico"))
+        .send()
+        .await
+        .ok()?;
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .map(str::to_string)?;
+    if !response.status().is_success() || !valid_image_type(&content_type) {
         return None;
     }
-    let image = async {
-        let response = client(REQUEST_TIMEOUT)
-            .ok()?
-            .get(format!("{FAVICON_URL}/{domain}.ico"))
-            .send()
-            .await
-            .ok()?;
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .map(str::trim)
-            .map(str::to_string)?;
-        if !response.status().is_success() || !content_type.starts_with("image/") {
+    let bytes = response_bytes(response, MAX_IMAGE_BYTES).await.ok()?;
+    (!bytes.is_empty()).then_some(LogoImage {
+        content_type,
+        bytes,
+    })
+}
+
+fn cached_favicon(memory: &Mutex<ByteCache<LogoImage>>, file: &Path) -> Option<LogoImage> {
+    memory.lock().ok()?.get(file)
+}
+
+fn cached_favicon_miss(memory: &Mutex<ByteCache<bool>>, file: &Path) -> bool {
+    memory
+        .lock()
+        .ok()
+        .and_then(|mut memory| memory.get(file))
+        .unwrap_or(false)
+}
+
+struct PendingFavicon {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    file: PathBuf,
+}
+
+impl Drop for PendingFavicon {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.lock) == 2
+            && let Ok(mut pending) = pending_favicons().lock()
+        {
+            pending.remove(&self.file);
+        }
+    }
+}
+
+async fn favicon_image(dir: &Path, domain: &str) -> Option<LogoImage> {
+    let file = dir.join("logos").join(format!("{domain}.json"));
+    let memory = favicon_memory();
+    if let Some(image) = cached_favicon(memory, &file) {
+        return Some(image);
+    }
+    let misses = favicon_misses();
+    if cached_favicon_miss(misses, &file) {
+        return None;
+    }
+    let lock = {
+        let mut pending = pending_favicons().lock().ok()?;
+        if pending.len() >= 36 && !pending.contains_key(&file) {
             return None;
         }
-        let bytes = response_bytes(response, MAX_IMAGE_BYTES).await.ok()?;
-        (!bytes.is_empty()).then_some(LogoImage {
-            content_type,
-            bytes,
-        })
+        pending
+            .entry(file.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _pending_entry = PendingFavicon {
+        lock,
+        file: file.clone(),
+    };
+    let guard_lock = _pending_entry.lock.clone();
+    let _guard = guard_lock.lock_owned().await;
+    if let Some(image) = cached_favicon(memory, &file) {
+        return Some(image);
     }
-    .await;
-    if image.is_none() {
-        record_missing_favicon(memory, dir, domain);
+    if cached_favicon_miss(misses, &file) {
+        return None;
+    }
+    let _permit = acquire_favicon_work().await?;
+    let on_disk = read_fallback_cache(&file);
+    let fetched = if on_disk.as_ref().is_some_and(|(_, fresh)| *fresh) {
+        None
+    } else {
+        download_favicon(domain).await
+    };
+    if let Some(image) = fetched.as_ref() {
+        write_fallback_cache(&file, image);
+        trim_image_cache(&dir.join("logos"));
+    }
+    let image = fetched.or_else(|| on_disk.map(|(image, _)| image));
+    if let Some(image) = image.clone() {
+        let bytes = image.bytes.len();
+        if let Ok(mut memory) = memory.lock() {
+            memory.set(file, image, bytes);
+        }
+    } else if let Ok(mut misses) = misses.lock() {
+        misses.set(file, true, 1);
     }
     image
 }
@@ -652,13 +824,6 @@ async fn resolve_with_registry(
             }),
         );
     }
-    let fallback_file = cache_dir.join(format!("{domain}.json"));
-    if let Some((image, fresh)) = read_fallback_cache(&fallback_file)
-        && fresh
-    {
-        return (LogoStatus::Found, Some(image));
-    }
-
     let stale_logo = || {
         read_svg_cache(&svg_file).map(|(bytes, _)| LogoImage {
             content_type: "image/svg+xml".into(),
@@ -670,9 +835,7 @@ async fn resolve_with_registry(
         if let Some(image) = stale_logo() {
             return (LogoStatus::Found, Some(image));
         }
-        if favicon_fallback && let Some(image) = download_favicon(dir, domain).await {
-            write_fallback_cache(&fallback_file, &image);
-            trim_image_cache(&cache_dir);
+        if favicon_fallback && let Some(image) = favicon_image(dir, domain).await {
             return (LogoStatus::Found, Some(image));
         }
         return (LogoStatus::Missing, None);
@@ -714,9 +877,7 @@ async fn resolve_with_registry(
     if let Some(image) = stale_logo() {
         return (LogoStatus::Found, Some(image));
     }
-    if favicon_fallback && let Some(image) = download_favicon(dir, domain).await {
-        write_fallback_cache(&fallback_file, &image);
-        trim_image_cache(&cache_dir);
+    if favicon_fallback && let Some(image) = favicon_image(dir, domain).await {
         return (LogoStatus::Found, Some(image));
     }
 
@@ -787,6 +948,29 @@ pub fn logo_domain_for_address(address: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_cache_refreshes_expires_and_evicts_by_bytes() {
+        let mut cache = ByteCache::new(2, 3, Duration::from_secs(60));
+        cache.set(PathBuf::from("a"), "aa".to_string(), 2);
+        cache.set(PathBuf::from("b"), "b".to_string(), 1);
+        assert_eq!(cache.get(Path::new("a")).as_deref(), Some("aa"));
+        cache.set(PathBuf::from("c"), "c".to_string(), 1);
+        assert!(cache.get(Path::new("b")).is_none());
+        assert_eq!(cache.get(Path::new("a")).as_deref(), Some("aa"));
+        assert_eq!(cache.get(Path::new("c")).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn favicon_content_type_validation_matches_reference_contract() {
+        assert!(valid_image_type("image/x-icon"));
+        assert!(valid_image_type("image/vnd.microsoft.icon"));
+        assert!(valid_image_type("image/svg+xml"));
+        assert!(!valid_image_type("text/html"));
+        assert!(!valid_image_type("image/"));
+        assert!(!valid_image_type("image/x icon"));
+        assert!(!valid_image_type("image/../x"));
+    }
 
     #[test]
     fn domain_normalization_and_registrable_rules_match_reference_contract() {
