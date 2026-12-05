@@ -1070,19 +1070,21 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         }
         BackendEvent::ProviderSearchFinished {
             key,
+            run_id,
             cancelled,
             result,
         } => {
             let matches = state
                 .provider_search
                 .as_ref()
-                .is_some_and(|run| run.key == key);
+                .is_some_and(|run| run.key == key && run.run_id == run_id);
             if matches {
                 if cancelled {
                     state.provider_search = None;
                 } else {
                     state.provider_search = Some(crate::state::ProviderSearchState {
                         key,
+                        run_id,
                         phase: match result {
                             Ok(result) => crate::state::ProviderSearchPhase::Done(result),
                             Err(message) => {

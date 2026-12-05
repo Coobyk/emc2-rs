@@ -2311,6 +2311,45 @@ mod tests {
     }
 
     #[test]
+    fn filter_popover_starts_and_cancels_provider_history_search() {
+        fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            crate::view(state, cx)
+        }
+
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.account_filter = Some("acct-work".into());
+        state.search_applied = "invoice".into();
+        state.search_edit.replace_text("invoice");
+        state.search_options_open = true;
+        let mut rt = mount_with_state(state, app_view, (1100.0, 720.0));
+        assert_node(&rt.accessibility_json(), "provider-search-start");
+        assert!(rt.accessibility_action("provider-search-start", Action::Click, None));
+        settle(&mut rt);
+        let run_id = rt
+            .state
+            .provider_search
+            .as_ref()
+            .expect("provider search running")
+            .run_id;
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SearchProvider { account_id, query, run_id: id }
+                if account_id == "acct-work" && query == "invoice" && *id == run_id
+        )));
+        assert_node(&rt.accessibility_json(), "provider-search-cancel");
+        assert!(rt.accessibility_action("provider-search-cancel", Action::Click, None));
+        settle(&mut rt);
+        assert!(rt.state.provider_search.is_none());
+        assert!(
+            rt.state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(command, BackendCommand::CancelProviderSearch))
+        );
+    }
+
+    #[test]
     fn filter_popover_resets_list_controls_and_closes_outside() {
         fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             crate::view(state, cx)

@@ -298,6 +298,7 @@ pub enum BackendEvent {
     UpdateCheckFinished(emc2_core::updates::UpdateCheckStatus),
     ProviderSearchFinished {
         key: String,
+        run_id: u64,
         cancelled: bool,
         result: Result<ProviderSearchResult, String>,
     },
@@ -1692,7 +1693,7 @@ struct BackendWorker {
     key_source: Option<KeySource>,
     commands: tokio_mpsc::UnboundedSender<BackendCommand>,
     attachment_downloads: BTreeMap<String, watch::Sender<bool>>,
-    provider_search_cancel: Option<Arc<AtomicBool>>,
+    provider_search_cancel: Option<(u64, Arc<AtomicBool>)>,
 }
 
 impl BackendWorker {
@@ -1738,17 +1739,25 @@ impl BackendWorker {
                 }
                 Ok(())
             }
-            BackendCommand::SearchProvider { account_id, query } => {
-                self.start_provider_search(account_id, query)
-            }
+            BackendCommand::SearchProvider {
+                account_id,
+                query,
+                run_id,
+            } => self.start_provider_search(account_id, query, run_id),
             BackendCommand::CancelProviderSearch => {
-                if let Some(cancel) = &self.provider_search_cancel {
+                if let Some((_, cancel)) = &self.provider_search_cancel {
                     cancel.store(true, Ordering::Relaxed);
                 }
                 Ok(())
             }
-            BackendCommand::ProviderSearchTaskSettled => {
-                self.provider_search_cancel = None;
+            BackendCommand::ProviderSearchTaskSettled { run_id } => {
+                if self
+                    .provider_search_cancel
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == run_id)
+                {
+                    self.provider_search_cancel = None;
+                }
                 return;
             }
             BackendCommand::AttachmentDownloadTaskSettled { key } => {
@@ -2227,6 +2236,7 @@ impl BackendWorker {
         &mut self,
         account_id: String,
         query: String,
+        run_id: u64,
     ) -> Result<(), BackendError> {
         let plan = emc2_core::provider_search_plan(&query).map_err(BackendError::new)?;
         let account = self
@@ -2236,11 +2246,11 @@ impl BackendWorker {
             .into_iter()
             .find(|account| account.account.id == account_id)
             .ok_or_else(|| BackendError::new("Choose an account to search older mail."))?;
-        if let Some(cancel) = self.provider_search_cancel.take() {
+        if let Some((_, cancel)) = self.provider_search_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.provider_search_cancel = Some(Arc::clone(&cancel));
+        self.provider_search_cancel = Some((run_id, Arc::clone(&cancel)));
         let key = format!(
             "{account_id}
 {query}"
@@ -2267,9 +2277,10 @@ impl BackendWorker {
                     .err()
                     .is_some_and(|error| error.to_string() == "cancelled");
             publish_state_snapshot(&store, &snapshots);
-            let _ = commands.send(BackendCommand::ProviderSearchTaskSettled);
+            let _ = commands.send(BackendCommand::ProviderSearchTaskSettled { run_id });
             sink.emit(BackendEvent::ProviderSearchFinished {
                 key: key_for_task,
+                run_id,
                 cancelled,
                 result: result.map_err(|error| error.to_string()),
             });
@@ -8429,5 +8440,84 @@ mod tests {
                 .expect("valid invitation");
         assert_eq!(invitation.method, emc2_core::InvitationMethod::Cancel);
         assert_eq!(invitation.sequence, 1);
+    }
+
+    #[test]
+    fn provider_search_imports_uncached_mail_and_reports_coverage() {
+        let dir = test_profile("provider-search");
+        let (key, _) = resolve_data_key(&dir, None).expect("create test key");
+        let store = Arc::new(MailStore::open_with_key(&dir, key).expect("open test store"));
+        let dataset = SyntheticDataset::demo();
+        store
+            .seed_dataset(&dataset)
+            .expect("seed synthetic dataset");
+        let transport = Arc::new(MockTransport::new());
+        let mut found = Mail::new(
+            "acct-work:provider-search-1",
+            "acct-work",
+            "provider-search-1",
+            "Sender",
+            "sender@example.com",
+            "owner@example.com",
+            "Invoice",
+            "Invoice preview",
+            "Invoice body",
+            1_700_000_000_000,
+        );
+        found.message_id = Some("provider-search-1@example.com".into());
+        transport.set_provider_search_fetch(emc2_mail::provider::ProviderSearchFetch {
+            messages: vec![found],
+            examined: 3,
+            complete: true,
+            narrowed: vec!["is:pinned"],
+            mailboxes: vec![emc2_core::ProviderSearchMailbox::Archive],
+        });
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        bridge
+            .send(BackendCommand::SearchProvider {
+                account_id: "acct-work".into(),
+                query: "invoice is:pinned".into(),
+                run_id: 77,
+            })
+            .expect("provider search command accepted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "provider search did not finish");
+            let Some(event) = bridge.recv_event(remaining) else {
+                continue;
+            };
+            if let BackendEvent::ProviderSearchFinished {
+                key,
+                run_id,
+                cancelled,
+                result,
+            } = event
+            {
+                assert_eq!(
+                    key,
+                    "acct-work
+invoice is:pinned"
+                );
+                assert_eq!(run_id, 77);
+                assert!(!cancelled);
+                let result = result.expect("provider search succeeds");
+                assert_eq!(result.examined, 3);
+                assert_eq!(result.imported, 1);
+                assert!(result.complete);
+                assert_eq!(
+                    result.mailboxes,
+                    vec![emc2_core::ProviderSearchMailbox::Archive]
+                );
+                assert_eq!(result.narrowed, vec!["is:pinned"]);
+                break;
+            }
+        }
+        let imported = store
+            .get_mail("acct-work:provider-search-1")
+            .expect("read imported mail")
+            .expect("provider result imported");
+        assert!(imported.archived);
+        assert_eq!(imported.snoozed_until, None);
     }
 }

@@ -1468,9 +1468,12 @@ pub enum BackendCommand {
     SearchProvider {
         account_id: String,
         query: String,
+        run_id: u64,
     },
     CancelProviderSearch,
-    ProviderSearchTaskSettled,
+    ProviderSearchTaskSettled {
+        run_id: u64,
+    },
     SaveComposePreferences(ComposePreferences),
     SaveConnectionSettings {
         client_id: Option<String>,
@@ -1604,6 +1607,7 @@ pub enum ProviderSearchPhase {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderSearchState {
     pub key: String,
+    pub run_id: u64,
     pub phase: ProviderSearchPhase,
 }
 
@@ -2487,14 +2491,18 @@ impl AppState {
         if query.trim().is_empty() {
             return;
         }
+        static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let run_id = NEXT_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let key = Self::provider_search_key(account_id, &query);
         self.provider_search = Some(ProviderSearchState {
             key,
+            run_id,
             phase: ProviderSearchPhase::Running,
         });
         self.pending_commands.push(BackendCommand::SearchProvider {
             account_id: account_id.into(),
             query,
+            run_id,
         });
     }
 
