@@ -190,6 +190,7 @@ pub fn post_desktop_mail(
     preferences: &NotificationPreferences,
     mail: &Mail,
     privacy: bool,
+    silent: bool,
 ) -> bool {
     if !preferences.desktop {
         return false;
@@ -198,7 +199,7 @@ pub fn post_desktop_mail(
     let notification = rune_notify::Notification::new(format!("mail-{}", mail.id), "Emc²")
         .body(body)
         .info("mail", mail.id.clone())
-        .sound(preferences.sound == NotificationSound::System);
+        .sound(!silent && preferences.sound == NotificationSound::System);
     rune_notify::post(&notification)
 }
 
@@ -208,12 +209,12 @@ pub fn notify_new_mail_batch(state: &mut AppState, mails: &[Mail]) {
     }
     play_notification_sound(state);
     let privacy = state.privacy_mode;
-    for mail in mails {
+    for (index, mail) in mails.iter().enumerate() {
         if state.notifications.new_mail {
             state.push_mail_toast(mail, privacy);
         }
         if state.notifications.desktop {
-            let _ = post_desktop_mail(&state.notifications, mail, privacy);
+            let _ = post_desktop_mail(&state.notifications, mail, privacy, index > 0);
         }
     }
 }

@@ -30,6 +30,7 @@ unversioned history without treating it as a release record.
 - Duplicating a custom theme now opens a review editor instead of saving immediately, and deleting the active custom theme restores the Graphite fallback like the Electron client.
 - Appearance controls now use the Electron ordering and labels for mode, transparency, viewport edges, reading layout and reader-toolbar choices.
 - Interaction settings now use the Electron labels and gesture guidance for opening mail and phone mail gestures.
+- Desktop new-mail notifications now play the system sound only for the first message in each batch, matching the Electron notification batching contract.
 - Notification settings now import and store custom WAV, MP3 or Ogg new-mail audio up to 2 MB with the original magic-byte validation, private per-profile storage, one playback per arrival batch, 30-second playback cutoff, remove/reset behavior and system-sound substitution semantics.
 - Notification audio removal and reset now wait for backend confirmation before changing preferences, preserving the configured sound when removal fails and restoring defaults only after the custom file is removed.
 - Sender-logo resolution now includes the domain’s own BIMI SVG between the curated theSVG registry and the favicon fallback. BIMI lookups use bounded TXT and address resolution, require public HTTPS hosts and image/svg+xml bytes, and unknown corporate domains are remembered briefly only after both the registry and BIMI produce no logo, matching the Electron retry contract.
