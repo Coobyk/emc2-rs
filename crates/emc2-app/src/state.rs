@@ -1408,6 +1408,11 @@ pub enum BackendCommand {
         mail_id: String,
         attachment_id: String,
     },
+    DownloadAttachment {
+        mail_id: String,
+        attachment_id: String,
+        path: PathBuf,
+    },
     CancelAttachmentDownload {
         mail_id: String,
         attachment_id: String,

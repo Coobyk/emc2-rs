@@ -1796,6 +1796,11 @@ fn attachment_list(
         } else if attachment.unavailable == Some(true) {
             let mail_id = mail.id.clone();
             let attachment_id = attachment.id.clone();
+            let filename = if attachment.filename.trim().is_empty() {
+                "attachment".to_string()
+            } else {
+                attachment.filename.clone()
+            };
             row()
                 .key(key.clone())
                 .role("button")
@@ -1806,16 +1811,28 @@ fn attachment_list(
                 .center()
                 .radius(6.0)
                 .hover(theme.hover)
-                .on_press(move |state: &mut AppState| {
-                    state
-                        .attachment_downloads_busy
-                        .insert(format!("{mail_id}:{attachment_id}"));
-                    state
-                        .pending_commands
-                        .push(BackendCommand::RetrieveAttachment {
-                            mail_id: mail_id.clone(),
-                            attachment_id: attachment_id.clone(),
-                        });
+                .on_press_tx(move |_state: &mut AppState, tx: &mut rune::Tx| {
+                    let mail_id = mail_id.clone();
+                    let attachment_id = attachment_id.clone();
+                    let options = FileDialogOptions {
+                        title: "Save attachment".into(),
+                        file_name: Some(filename.clone()),
+                        ..Default::default()
+                    };
+                    tx.save_file::<AppState>(options, move |state, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            state
+                                .attachment_downloads_busy
+                                .insert(format!("{mail_id}:{attachment_id}"));
+                            state
+                                .pending_commands
+                                .push(BackendCommand::DownloadAttachment {
+                                    mail_id: mail_id.clone(),
+                                    attachment_id: attachment_id.clone(),
+                                    path,
+                                });
+                        }
+                    });
                 })
                 .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
                 .child(
@@ -3740,7 +3757,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_attachment_download_shows_loading_and_cancel() {
+    fn busy_attachment_download_shows_and_sends_cancel() {
         let mut state = AppState::demo();
         {
             let mail = state
@@ -3763,28 +3780,12 @@ mod tests {
             }]);
         }
         state.open_mail("personal-005");
+        state
+            .attachment_downloads_busy
+            .insert("personal-005:download-1".into());
         state.pending_commands.clear();
         let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let (x, y) = runtime
-            .find("attachment-download-download-1")
-            .expect("download button");
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 60.0);
-        assert!(runtime.find("attachment-cancel-download-1").is_some());
-        assert!(
-            runtime
-                .state
-                .pending_commands
-                .iter()
-                .any(|command| matches!(
-                    command,
-                    BackendCommand::RetrieveAttachment { mail_id, attachment_id }
-                        if mail_id == "personal-005" && attachment_id == "download-1"
-                ))
-        );
-        runtime.state.pending_commands.clear();
         let (x, y) = runtime
             .find("attachment-cancel-download-1")
             .expect("cancel control");
