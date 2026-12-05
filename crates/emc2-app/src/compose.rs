@@ -2810,32 +2810,62 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         .on_focus_within_change(|s: &mut AppState, within, _| {
             if let Some(compose) = &mut s.compose {
                 compose.body_revealed = within;
+                if within {
+                    compose.link_veiled = false;
+                }
             }
         })
         .child(format_bar);
     if compose.link_open {
-        let link_input = TextInput::new(&compose.link_edit)
-            .label("Link address")
-            .placeholder("https://example.com")
-            .width(Some(240.0))
-            .on_edit(|s: &mut AppState| {
-                &mut s.compose.as_mut().expect("composer is open").link_edit
-            })
-            .on_key(|s: &mut AppState, event, _| {
-                if event.key == rune::Key::Escape {
-                    cancel_body_link(s);
-                    true
-                } else {
-                    false
-                }
-            })
-            .on_submit(|s: &mut AppState, _| apply_body_link(s));
+        let link_hidden = state.privacy_mode
+            && !compose.link_edit.text.is_empty()
+            && (!compose.body_revealed || compose.link_veiled);
+        let link_input = if link_hidden {
+            TextInput::new(&compose.link_hidden_edit)
+                .label("Link address")
+                .placeholder("Hidden. Focus to edit.")
+                .width(Some(240.0))
+                .on_edit(|s: &mut AppState| {
+                    &mut s
+                        .compose
+                        .as_mut()
+                        .expect("composer is open")
+                        .link_hidden_edit
+                })
+        } else {
+            TextInput::new(&compose.link_edit)
+                .label("Link address")
+                .placeholder("https://example.com")
+                .width(Some(240.0))
+                .on_edit(|s: &mut AppState| {
+                    &mut s.compose.as_mut().expect("composer is open").link_edit
+                })
+        }
+        .on_key(|s: &mut AppState, event, _| {
+            if event.key == rune::Key::Escape {
+                cancel_body_link(s);
+                true
+            } else {
+                false
+            }
+        })
+        .on_submit(|s: &mut AppState, _| apply_body_link(s));
         editor_scope = editor_scope.child(
             row()
                 .key("compose-link-controls")
                 .center_y()
                 .gap(6.0)
-                .child(link_input.build(kit).key("compose-link-input"))
+                .child(
+                    link_input
+                        .build(kit)
+                        .key("compose-link-input")
+                        .on_focus_change(|s: &mut AppState, focused, _| {
+                            if focused && let Some(compose) = &mut s.compose {
+                                compose.link_veiled = false;
+                                compose.link_hidden_edit.replace_text("");
+                            }
+                        }),
+                )
                 .child(text_button_disabled(
                     "Add link",
                     "compose-add-link",
@@ -3867,6 +3897,18 @@ mod tests {
         rune_kit::root(view_scheduled_page(s, &theme, &kit), std::iter::empty())
     }
 
+    fn visible_text(runtime: &Runtime<AppState>) -> String {
+        runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref().or(element.label.as_deref()))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    }
+
     fn click<S: 'static>(rt: &mut Runtime<S>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing key {key}"));
         rt.pointer_down(x, y);
@@ -4347,6 +4389,68 @@ subject",
         assert!(rt.find("compose-body").is_some());
         assert!(rt.find("compose-body-veil").is_none());
         assert!(rt.state.compose.as_ref().expect("composer").body_revealed);
+    }
+
+    #[test]
+    fn empty_private_body_stays_editable_until_focus_leaves() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        state.compose.as_mut().expect("composer").body_revealed = true;
+        state.toggle_privacy_mode();
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("compose-body").is_some());
+        assert!(rt.find("compose-body-veil").is_none());
+        rt.update(|state, _| {
+            state
+                .compose
+                .as_mut()
+                .expect("composer")
+                .body
+                .replace_text("Q");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("compose-body").is_some());
+        rt.update(|state, _| {
+            state.compose.as_mut().expect("composer").body_revealed = false;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("compose-body-veil").is_some());
+    }
+
+    #[test]
+    fn private_link_address_is_masked_and_revealed_on_focus() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        {
+            let compose = state.compose.as_mut().expect("composer");
+            compose.body.replace_text("Draft body");
+            compose.link_open = true;
+            compose
+                .link_edit
+                .replace_text("https://private-host.example.test/x");
+        }
+        state.toggle_privacy_mode();
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let hidden_text = visible_text(&rt);
+        assert!(
+            hidden_text.contains("Hidden. Focus to edit."),
+            "{hidden_text}"
+        );
+        assert!(!hidden_text.contains("private-host"), "{hidden_text}");
+        let (x, y) = rt.find("compose-link-input").expect("link input");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let compose = rt.state.compose.as_ref().expect("composer");
+        assert!(!compose.link_veiled);
+        assert!(compose.link_hidden_edit.text.is_empty());
+        assert_eq!(
+            compose.link_edit.text,
+            "https://private-host.example.test/x"
+        );
     }
 
     #[test]

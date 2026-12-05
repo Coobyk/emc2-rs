@@ -824,6 +824,8 @@ pub struct ComposeState {
     pub rich_body: bool,
     pub link_open: bool,
     pub link_edit: TextEdit,
+    pub link_hidden_edit: TextEdit,
+    pub link_veiled: bool,
     pub body_revealed: bool,
     pub minimized: bool,
     pub expanded: bool,
@@ -874,6 +876,8 @@ impl ComposeState {
             rich_body: false,
             link_open: false,
             link_edit: TextEdit::new(""),
+            link_hidden_edit: TextEdit::new(""),
+            link_veiled: false,
             body_revealed: false,
             minimized: false,
             expanded: false,
@@ -2437,10 +2441,15 @@ impl AppState {
     pub fn toggle_privacy_mode(&mut self) {
         self.privacy_mode = !self.privacy_mode;
         self.privacy_session_show_images = false;
-        if self.privacy_mode
-            && let Some(compose) = &mut self.compose
-        {
-            compose.body_revealed = false;
+        if let Some(compose) = &mut self.compose {
+            if self.privacy_mode {
+                if !compose.body.text.is_empty() {
+                    compose.body_revealed = false;
+                }
+                compose.link_veiled = !compose.link_edit.text.is_empty();
+            } else {
+                compose.link_veiled = false;
+            }
         }
         for key in self.attachment_previews.iter().cloned().collect::<Vec<_>>() {
             self.remote_images.remove(&key);

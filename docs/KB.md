@@ -195,8 +195,11 @@ pretending parity:
 - Provider-backed inbox restoration is now implemented for Gmail and IMAP. The IMAP path uses the recorded archive mailbox and atomic MOVE support, but the Electron implementation’s deepest message-identity rechecks and copy-confirmed fallback behavior are not yet fully mirrored.
 - Rich compose formatting is implemented through the native rich text editor.
   Inline link controls now use the original ordering, labels, validation copy,
-  Enter submission and Escape/cancel semantics, but paste/caret restoration and
-  privacy-veil link masking/focus details are not yet pixel- or interaction-exact with Electron. Non-empty compose bodies now veil and reveal through the native focus scope.
+  Enter submission and Escape/cancel semantics. Non-empty compose bodies veil
+  and reveal through the native focus scope, empty focused editors remain
+  editable while typing, and entered link addresses are masked/restored without
+  being discarded. Paste/caret restoration and the finest privacy-focus timing
+  are not yet pixel- or interaction-exact with Electron.
 - BIMI DNS logo lookup, registry+BIMI unknown-domain negative caching and the
   Electron favicon memory/coalescing/concurrency contracts and bounded
   per-domain registry/BIMI resolution are implemented, including shared in-flight registry downloads, stored-fetch-time freshness and stale offline fallback.
