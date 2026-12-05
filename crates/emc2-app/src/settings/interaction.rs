@@ -250,7 +250,7 @@ pub(crate) fn interaction_section(state: &AppState, theme: &Emc2Theme, kit: &Kit
                 setting_row(
                     "open-message-row",
                     theme,
-                    "Open message",
+                    "Open email",
                     "Choose whether one click opens a message or selects it first.",
                     segmented(
                         kit,
@@ -293,8 +293,8 @@ pub(crate) fn interaction_section(state: &AppState, theme: &Emc2Theme, kit: &Kit
                 setting_row(
                     "mail-gestures-row",
                     theme,
-                    "Mail gestures",
-                    "Enable swipe gestures for mail actions on touch platforms.",
+                    "Phone mail gestures",
+                    "Swipe left to archive, right to mark read or unread. Hold to select. Swipes pause while messages are selected.",
                     switch_control(
                         kit,
                         "mail-gestures-switch",
