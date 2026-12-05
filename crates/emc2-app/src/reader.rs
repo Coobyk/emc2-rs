@@ -869,6 +869,94 @@ fn expanded_message(
     article.child(indented_message_content(details, indent_content))
 }
 
+fn offer_coverage_lines(
+    state: &AppState,
+    mail: &Mail,
+    selections: &[emc2_core::BusySelection],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for selection in selections {
+        let account = state
+            .accounts
+            .iter()
+            .find(|account| account.id == selection.account_id)
+            .map(|account| state.display_text(&account.email, Some(mail)))
+            .unwrap_or_else(|| "Unavailable account".into());
+        let connection = state
+            .google_calendars
+            .iter()
+            .find(|connection| connection.account_id == selection.account_id);
+        for calendar_id in &selection.calendar_ids {
+            let calendar = connection
+                .and_then(|connection| {
+                    connection
+                        .calendars
+                        .iter()
+                        .find(|calendar| &calendar.id == calendar_id)
+                })
+                .map(|calendar| state.display_text(&calendar.name, Some(mail)))
+                .unwrap_or_else(|| "Unavailable calendar".into());
+            lines.push(format!("{account} · {calendar}"));
+        }
+    }
+    lines
+}
+
+fn offer_coverage_list(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    selections: &[emc2_core::BusySelection],
+    key: String,
+) -> El {
+    let mut list = col().key(key).w_full().gap(2.0);
+    for line in offer_coverage_lines(state, mail, selections) {
+        list = list.child(
+            text(format!("• {line}"))
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_secondary)
+                .wrap(),
+        );
+    }
+    list
+}
+
+fn offer_snapshot_line(offer: &emc2_core::CalendarOffer) -> String {
+    let zone = offer
+        .settings
+        .time_zone
+        .parse::<chrono_tz::Tz>()
+        .unwrap_or(chrono_tz::UTC);
+    let created = chrono::DateTime::from_timestamp_millis(offer.created_at)
+        .map(|value| {
+            value
+                .with_timezone(&zone)
+                .format("%a, %b %-d, %Y, %I:%M %p")
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown time".into());
+    let end = chrono::DateTime::parse_from_rfc3339(&offer.to)
+        .ok()
+        .and_then(|value| chrono::DateTime::from_timestamp_millis(value.timestamp_millis() - 1))
+        .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| offer.to.clone());
+    let range = emc2_core::offered_time(
+        &emc2_core::BusyPeriod {
+            start: offer.from.clone(),
+            end,
+        },
+        &offer.settings.time_zone,
+    );
+    format!(
+        "Checked snapshot · {created} · {range}. {} Times are not reserved.",
+        if offer.google.is_empty() {
+            "Local-only; every Google calendar excluded."
+        } else {
+            "Selected Google calendars and all Emc² events across accounts."
+        }
+    )
+}
+
 fn offer_input(
     edit: &rune::TextEdit,
     label: &'static str,
@@ -994,6 +1082,15 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                     .font(TextStyle::new(12.0, 400.0))
                     .color(theme.text_secondary),
                 )
+                .children((!offer.google.is_empty()).then(|| {
+                    offer_coverage_list(
+                        state,
+                        theme,
+                        mail,
+                        &offer.google,
+                        format!("offer-saved-coverage-{}", offer.id),
+                    )
+                }))
                 .child(offer_action(
                     theme,
                     kit,
@@ -1072,7 +1169,16 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                     .font(TextStyle::new(12.0, 500.0))
                     .color(theme.text)
                     .wrap(),
-            );
+            )
+            .children((!offer.google.is_empty()).then(|| {
+                offer_coverage_list(
+                    state,
+                    theme,
+                    mail,
+                    &offer.google,
+                    format!("offer-prepared-coverage-{}", offer.id),
+                )
+            }));
         if let Some(selected) = &offer.selected {
             for slot_index in selected {
                 if let Some(slot) = offer.slots.get(*slot_index) {
@@ -1343,8 +1449,10 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         .child(
             text(if state.offer_times.local_only {
                 "Local-only: availability excludes every Google calendar."
+            } else if state.offer_times.included.is_empty() {
+                "No Google calendars selected. All Emc² events across accounts are still checked."
             } else {
-                "Google free/busy selection is not available in the native port yet. Choose local-only mode before checking."
+                "Selected Google calendars and all Emc² events across accounts are checked."
             })
             .key("offer-coverage-status")
             .font(TextStyle::new(11.5, 400.0))
@@ -1402,15 +1510,24 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                 catalogs = catalogs.child(account_block);
             }
             catalogs
-        })
-        .child(offer_input(
-            &state.offer_times.recipient_zone,
-            "Recipient IANA time zone (display only, optional)",
-            "Europe/London",
-            "offer-recipient-zone",
-            kit,
-            |s| &mut s.offer_times.recipient_zone,
+        });
+    if !state.offer_times.included.is_empty() {
+        form = form.child(offer_coverage_list(
+            state,
+            theme,
+            mail,
+            &state.offer_times.included,
+            "offer-selected-coverage".into(),
         ));
+    }
+    form = form.child(offer_input(
+        &state.offer_times.recipient_zone,
+        "Recipient IANA time zone (display only, optional)",
+        "Europe/London",
+        "offer-recipient-zone",
+        kit,
+        |s| &mut s.offer_times.recipient_zone,
+    ));
     let recipient_zone = state.offer_times.recipient_zone.text.trim();
     if !recipient_zone.is_empty() && recipient_zone.parse::<chrono_tz::Tz>().is_err() {
         form = form.child(
@@ -1479,19 +1596,20 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
             .w_full()
             .gap(6.0)
             .child(
-                text(format!(
-                    "Checked snapshot · {} · {}. Times are not reserved.",
-                    offer.settings.time_zone,
-                    if offer.google.is_empty() {
-                        "Local-only; every Google calendar excluded"
-                    } else {
-                        "Selected Google calendars and all Emc² events across accounts"
-                    }
-                ))
-                .font(TextStyle::new(11.5, 400.0))
-                .color(theme.text_secondary)
-                .wrap(),
-            );
+                text(offer_snapshot_line(offer))
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(theme.text_secondary)
+                    .wrap(),
+            )
+            .children((!offer.google.is_empty()).then(|| {
+                offer_coverage_list(
+                    state,
+                    theme,
+                    mail,
+                    &offer.google,
+                    format!("offer-result-coverage-{}", offer.id),
+                )
+            }));
         if offer.slots.is_empty() {
             results = results.child(
                 text("No free slots in this range.")
@@ -4975,7 +5093,9 @@ mod tests {
             .expect("offer toggle");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
         assert!(runtime.find("offer-times-form").is_some());
 
         let (x, y) = runtime
@@ -4983,7 +5103,9 @@ mod tests {
             .expect("local-only checkbox");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
         assert!(runtime.state.offer_times.local_only);
         let rect = runtime
             .elements()
@@ -5161,8 +5283,16 @@ mod tests {
             .rect;
         runtime.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
         runtime.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-        runtime.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
         assert_eq!(runtime.state.offer_times.included.len(), 1);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("offer-selected-coverage"))
+        );
         let rect = runtime
             .elements()
             .iter()

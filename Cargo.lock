@@ -1214,6 +1214,7 @@ name = "emc2-app"
 version = "0.3.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "dirs",
  "embed-resource",
  "emc2-core",
