@@ -591,6 +591,7 @@ pub struct Emc2Theme {
     pub reason_ink: Color,
     pub veil: Color,
     pub veil_hover: Color,
+    pub lights_off: Color,
     pub danger: Color,
     pub danger_soft: Color,
     pub success: Color,
@@ -948,6 +949,13 @@ impl Emc2Theme {
             reason_ink,
             veil,
             veil_hover,
+            lights_off: if is_dark {
+                hex("#38222f")
+            } else if custom.is_none() && cfg.preset == ThemePreset::Graphite {
+                hex("#d8d8dc")
+            } else {
+                hex("#ded2d5")
+            },
             danger,
             danger_soft: mix_oklab(danger, surface, status_fill),
             success,
@@ -1718,6 +1726,7 @@ mod tests {
         assert_eq!(hex6(theme.row_read_ink), "#c8c8ce");
         assert_eq!(hex6(theme.row_read_preview), "#919193");
         assert_eq!(hex6(theme.disabled_ink), "#646466");
+        assert_eq!(hex6(theme.lights_off), "#38222f");
         assert_eq!(hex6(theme.nav_ink), "#d6d6d8");
         assert_eq!(hex6(theme.skeleton), "#45454b");
         assert!((theme.hover.a - 0.06).abs() < 0.001);
@@ -1755,6 +1764,7 @@ mod tests {
         assert_eq!(hex6(theme.nav_ink), "#111113");
         assert_eq!(hex6(theme.sidebar_bg), "#f4f4f5");
         assert_eq!(hex6(theme.frame), "#f5f5f6");
+        assert_eq!(hex6(theme.lights_off), "#d8d8dc");
     }
 
     #[test]
@@ -2332,6 +2342,19 @@ Forest|false|Graphite|#636366|#57575a|#636366|#ffffff|#e3e4e3|#4b444a|#ebeceb|#8
         assert_eq!(kit.radius.lg, RADIUS_DIALOG);
         assert!((kit.ty.ui.size - 13.0 * 1.25).abs() < 0.001);
         assert!(kit.motion.control.duration > 0.01);
+    }
+
+    #[test]
+    fn light_non_graphite_uses_the_shared_inactive_window_control_token() {
+        let theme = Emc2Theme::resolve(
+            &cfg(
+                AppearanceMode::Light,
+                ThemePreset::Forest,
+                AccentChoice::Blue,
+            ),
+            false,
+        );
+        assert_eq!(hex6(theme.lights_off), "#ded2d5");
     }
 
     #[test]

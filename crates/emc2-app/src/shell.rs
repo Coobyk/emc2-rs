@@ -234,7 +234,7 @@ fn custom_window_controls(state: &AppState, theme: &Emc2Theme, right: bool, maxi
         },
         "Close window",
         hex("#ff5f57"),
-        theme.veil_hover,
+        theme.lights_off,
         inactive,
         |tx| tx.close_window(),
     );
@@ -246,7 +246,7 @@ fn custom_window_controls(state: &AppState, theme: &Emc2Theme, right: bool, maxi
         },
         "Minimize window",
         hex("#febc2e"),
-        theme.veil_hover,
+        theme.lights_off,
         inactive,
         |tx| tx.minimize(),
     );
@@ -262,7 +262,7 @@ fn custom_window_controls(state: &AppState, theme: &Emc2Theme, right: bool, maxi
             "Maximize window"
         },
         hex("#28c840"),
-        theme.veil_hover,
+        theme.lights_off,
         inactive,
         |tx| tx.toggle_maximized(),
     );
