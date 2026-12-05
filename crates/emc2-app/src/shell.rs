@@ -29,7 +29,7 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
         .pl(20.0)
         .pr(12.0)
         .center_y()
-        .gap(10.0)
+        .gap(6.0)
         .window_drag();
     if !state.window_controls_right {
         header = header.child(custom_window_controls(state, theme, false, maximized));
@@ -280,6 +280,8 @@ fn custom_window_controls(state: &AppState, theme: &Emc2Theme, right: bool, maxi
         })
         .center_y()
         .gap(8.0)
+        .pr(if right { 0.0 } else { 4.0 })
+        .pl(if right { 12.0 } else { 0.0 })
         .role("group")
         .label("Window controls")
 }
@@ -295,7 +297,7 @@ pub fn view_toolbar(
         .key("toolbar-left")
         .h_full()
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .min_w(0.0)
         .child(shell_icon_button(
             "sidebar-toggle",
