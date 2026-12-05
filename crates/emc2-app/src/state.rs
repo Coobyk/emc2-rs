@@ -1282,6 +1282,10 @@ pub enum BackendCommand {
         from: String,
         to: String,
     },
+    UpdateGoogleCalendarSelection {
+        account_id: String,
+        selected_ids: Vec<String>,
+    },
     ConnectAccount {
         provider: Provider,
         email: String,

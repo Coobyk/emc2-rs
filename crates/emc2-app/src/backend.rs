@@ -1707,6 +1707,12 @@ impl BackendWorker {
                 self.sync_google_calendar(&account_id, &from, &to).await;
                 return;
             }
+            BackendCommand::UpdateGoogleCalendarSelection {
+                account_id,
+                selected_ids,
+            } => self
+                .update_google_calendar_selection(&account_id, selected_ids)
+                .map_err(BackendError::from),
             BackendCommand::CancelGmailOAuth => {
                 self.cancel_gmail_oauth();
                 Ok(())
@@ -2610,6 +2616,66 @@ impl BackendWorker {
         }
         stored.account.name = normalized.map(str::to_string);
         self.store.save_account(&stored).map_err(BackendError::from)
+    }
+
+    fn update_google_calendar_selection(
+        &mut self,
+        account_id: &str,
+        selected_ids: Vec<String>,
+    ) -> MailResult<()> {
+        let account = self
+            .store
+            .get_account(account_id)?
+            .ok_or_else(|| MailError::rejected("Choose a Gmail account."))?;
+        if account.account.provider != emc2_core::Provider::Gmail {
+            return Err(MailError::rejected("Choose a Gmail account."));
+        }
+        let mut connection = self
+            .store
+            .get_record::<emc2_core::GoogleCalendarConnection>("googleCalendar", account_id)?
+            .filter(|connection| connection.access)
+            .ok_or_else(|| MailError::rejected("Connect Google Calendar first."))?;
+        if selected_ids.len() > 20
+            || selected_ids
+                .iter()
+                .any(|id| id.trim().is_empty() || id.chars().count() > 1024)
+        {
+            return Err(MailError::rejected("Choose up to 20 calendars."));
+        }
+        if selected_ids.iter().any(|selected| {
+            !connection
+                .calendars
+                .iter()
+                .any(|calendar| calendar.id == *selected)
+        }) {
+            return Err(MailError::rejected("Choose calendars from this account."));
+        }
+        let mut unique = Vec::new();
+        for id in selected_ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        connection.selected_ids = Some(unique);
+        connection.generation = uuid::Uuid::new_v4().to_string();
+        self.store.with_transaction(|session| {
+            session.put_record("googleCalendar", account_id, &connection)?;
+            for window_id in session.list_record_ids("googleCalendarWindow")? {
+                if let Some(window) = session.get_record::<emc2_core::GoogleCalendarWindow>(
+                    "googleCalendarWindow",
+                    &window_id,
+                )? && window.account_id == account_id
+                {
+                    session.delete_record("googleCalendarWindow", &window_id)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.sink.notice(
+            ToastKind::Success,
+            "Google calendar selection saved. Sync the month again.",
+        );
+        Ok(())
     }
 
     async fn sync_google_calendar(&mut self, account_id: &str, from: &str, to: &str) {

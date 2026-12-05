@@ -1763,7 +1763,7 @@ fn google_calendar_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
         .border(1.0, theme.line)
         .child(heading("Google Calendar", theme))
         .child(faint(
-            "Optional read sync. First Sync uses up to 20 Google-selected calendars. Choose Sync for each month. Synced events are read-only. Access connection is implemented; calendar synchronization is not yet implemented.",
+            "Optional read sync. First Sync uses up to 20 Google-selected calendars. Choose Sync for each month. Synced events are read-only.",
             theme,
         ));
     for (index, account) in accounts {
@@ -1855,6 +1855,88 @@ fn google_calendar_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
                 "Reconnect and grant both calendar permissions. Gmail reconnect can remove calendar access.",
                 theme,
             ));
+        }
+        if let Some(connection) =
+            connection.filter(|value| value.access && !value.calendars.is_empty())
+        {
+            let selected_ids: Vec<String> = connection.selected_ids.clone().unwrap_or_else(|| {
+                connection
+                    .calendars
+                    .iter()
+                    .filter(|calendar| calendar.selected)
+                    .map(|calendar| calendar.id.clone())
+                    .collect()
+            });
+            let mut choices = col()
+                .key(format!("google-calendar-choices-{}", account.id))
+                .w_full()
+                .gap(4.0)
+                .child(faint("Calendars to sync (up to 20)", theme));
+            for calendar in &connection.calendars {
+                let checked = selected_ids.contains(&calendar.id);
+                let choice_account = account.id.clone();
+                let choice_id = calendar.id.clone();
+                let choice_selected = selected_ids.clone();
+                choices = choices.child(
+                    row()
+                        .key(format!(
+                            "google-calendar-choice-{}-{}",
+                            account.id, calendar.id
+                        ))
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            Checkbox::new(checked)
+                                .label(state.display_text(&calendar.name, None))
+                                .on_toggle(move |s: &mut AppState| {
+                                    let mut ids = s
+                                        .google_calendars
+                                        .iter()
+                                        .find(|connection| connection.account_id == choice_account)
+                                        .map(|connection| {
+                                            connection.selected_ids.clone().unwrap_or_else(|| {
+                                                connection
+                                                    .calendars
+                                                    .iter()
+                                                    .filter(|calendar| calendar.selected)
+                                                    .map(|calendar| calendar.id.clone())
+                                                    .collect()
+                                            })
+                                        })
+                                        .unwrap_or_else(|| choice_selected.clone());
+                                    if let Some(position) =
+                                        ids.iter().position(|id| id == &choice_id)
+                                    {
+                                        ids.remove(position);
+                                    } else if ids.len() < 20 {
+                                        ids.push(choice_id.clone());
+                                    } else {
+                                        s.status_note = Some("Choose at most 20 calendars.".into());
+                                        return;
+                                    }
+                                    s.pending_commands.push(
+                                        BackendCommand::UpdateGoogleCalendarSelection {
+                                            account_id: choice_account.clone(),
+                                            selected_ids: ids.clone(),
+                                        },
+                                    );
+                                    if let Some(connection) = s
+                                        .google_calendars
+                                        .iter_mut()
+                                        .find(|connection| connection.account_id == choice_account)
+                                    {
+                                        connection.selected_ids = Some(ids);
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!(
+                                    "google-calendar-checkbox-{}-{}",
+                                    account.id, calendar.id
+                                )),
+                        ),
+                );
+            }
+            section = section.child(choices);
         }
         let (from, to) = google_month_range(state.calendar_month_year);
         if let Some(window) = state.google_calendar_windows.iter().find(|window| {
@@ -2614,7 +2696,18 @@ mod tests {
                     access: true,
                     free_busy_access: true,
                     generation: "synthetic".into(),
-                    calendars: Vec::new(),
+                    calendars: vec![
+                        emc2_core::GoogleCalendarInfo {
+                            id: "primary".into(),
+                            name: "Primary".into(),
+                            selected: true,
+                        },
+                        emc2_core::GoogleCalendarInfo {
+                            id: "team".into(),
+                            name: "Team".into(),
+                            selected: false,
+                        },
+                    ],
                     selected_ids: None,
                     error: None,
                 });
@@ -2628,6 +2721,17 @@ mod tests {
         assert!(rt.state.pending_commands.iter().any(|command| matches!(
             command,
             BackendCommand::SyncGoogleCalendar { account_id: id, .. } if id == &account
+        )));
+
+        let checkbox_key = format!("google-calendar-checkbox-{account}-team");
+        let (x, y) = rt.find(&checkbox_key).expect("calendar choice");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::UpdateGoogleCalendarSelection { account_id: id, selected_ids }
+                if id == &account && selected_ids == &vec!["primary".to_string(), "team".to_string()]
         )));
     }
 
