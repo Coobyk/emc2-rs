@@ -634,6 +634,18 @@ impl MailTransport for SerializingTransport {
         })
     }
 
+    fn retrieve_attachment<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a emc2_core::MailAttachment,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<Vec<u8>>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.retrieve_attachment(account, mail, file).await
+        })
+    }
+
     fn send_message<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1634,6 +1646,15 @@ impl BackendWorker {
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
             BackendCommand::SaveMail(mail) => self.save_mail_provider_backed(mail).await,
+            BackendCommand::RetrieveAttachment {
+                mail_id,
+                attachment_id,
+            } => self.retrieve_attachment(&mail_id, &attachment_id).await,
+            BackendCommand::SaveAttachment {
+                mail_id,
+                attachment_id,
+                path,
+            } => self.save_attachment(&mail_id, &attachment_id, &path),
             BackendCommand::DeleteMail(id) => self.trash_mail_provider_backed(&id).await,
             BackendCommand::SaveRule(rule) => {
                 self.store.save_rule(&rule).map_err(BackendError::from)
@@ -1978,6 +1999,120 @@ impl BackendWorker {
         // Canonical snapshots are the correction mechanism for optimistic UI
         // state, including after a provider action is refused or fails.
         self.publish_snapshot();
+    }
+
+    async fn retrieve_attachment(
+        &self,
+        mail_id: &str,
+        attachment_id: &str,
+    ) -> Result<(), BackendError> {
+        let before = self
+            .store
+            .get_mail(mail_id)?
+            .ok_or_else(|| BackendError("This email is unavailable.".into()))?;
+        let file = before
+            .attachments
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|file| file.id == attachment_id)
+            .cloned()
+            .ok_or_else(|| {
+                BackendError(
+                    "Attachment metadata unavailable. The message may not have been parsed.".into(),
+                )
+            })?;
+        if file.unavailable != Some(true) {
+            return Ok(());
+        }
+        let account = self
+            .store
+            .get_account(&before.account_id)?
+            .ok_or_else(|| BackendError("Account not found.".into()))?;
+        let bytes = self
+            .service
+            .transport()
+            .retrieve_attachment(&account, &before, &file)
+            .await?;
+        let saved = self.store.store_upload_bytes(
+            &account.account.id,
+            &file.filename,
+            &file.content_type,
+            vec![bytes],
+            25 * 1024 * 1024,
+        )?;
+        let upload_id = match saved {
+            DraftAttachment::Stored { id, .. } => id,
+            DraftAttachment::Inline { .. } => unreachable!("store_upload_bytes returns stored"),
+        };
+        let finish = || -> Result<(), BackendError> {
+            let current = self
+                .store
+                .get_mail(mail_id)?
+                .ok_or_else(|| BackendError("This email is unavailable.".into()))?;
+            let current_file = current
+                .attachments
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|candidate| candidate.id == attachment_id);
+            let current_account = self.store.get_account(&account.account.id)?;
+            if current.account_id != before.account_id
+                || current.remote_id != before.remote_id
+                || current.message_id != before.message_id
+                || current.mailbox != before.mailbox
+                || current_file != Some(&file)
+                || current_account.as_ref() != Some(&account)
+            {
+                return Err(BackendError(
+                    "Account or attachment identity changed. Download was not cached.".into(),
+                ));
+            }
+            self.store
+                .rebind_downloaded_attachment(mail_id, attachment_id, &upload_id)?;
+            Ok(())
+        };
+        if let Err(error) = finish() {
+            let _ = self.store.erase_upload(&upload_id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn save_attachment(
+        &self,
+        mail_id: &str,
+        attachment_id: &str,
+        path: &std::path::Path,
+    ) -> Result<(), BackendError> {
+        let mail = self
+            .store
+            .get_mail(mail_id)?
+            .ok_or_else(|| BackendError("This email is unavailable.".into()))?;
+        let file = mail
+            .attachments
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|file| file.id == attachment_id)
+            .ok_or_else(|| BackendError("Attachment not found.".into()))?;
+        if file.unavailable == Some(true) {
+            return Err(BackendError(
+                "Attachment must be retrieved before download.".into(),
+            ));
+        }
+        let bytes = if let Some(upload_id) = &file.upload_id {
+            self.store.upload_bytes(upload_id)?
+        } else {
+            self.store
+                .get_attachment_bytes(mail_id, attachment_id)?
+                .ok_or_else(|| BackendError("Attachment bytes are unavailable.".into()))?
+        };
+        if bytes.len() as u64 != file.size && file.size_is_estimate != Some(true) {
+            return Err(BackendError("Attachment bytes are incomplete.".into()));
+        }
+        std::fs::write(path, bytes)?;
+        Ok(())
     }
 
     async fn save_mail_provider_backed(&self, requested: Mail) -> Result<(), BackendError> {
@@ -7057,6 +7192,71 @@ mod tests {
                     })
             },
             "label update did not commit",
+        );
+    }
+
+    #[test]
+    fn attachment_retrieval_rebinds_encrypted_upload_bytes() {
+        let (store, dir) = synthetic_store("attachment-retrieval");
+        let transport = Arc::new(MockTransport::new());
+        let bytes = b"synthetic retrieved attachment".to_vec();
+        transport.set_attachment_bytes(bytes.clone());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .next()
+            .expect("mail exists");
+        mail.attachments = Some(vec![emc2_core::MailAttachment {
+            id: "attachment-1".into(),
+            filename: "report.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: bytes.len() as u64,
+            unavailable: Some(true),
+            content_id: None,
+            upload_id: None,
+            source_index: None,
+            remote_part: Some("remote-part".into()),
+            size_is_estimate: None,
+            content: None,
+        }]);
+        store.save_mail(&mail).expect("save mail");
+        bridge
+            .send(BackendCommand::RetrieveAttachment {
+                mail_id: mail.id.clone(),
+                attachment_id: "attachment-1".into(),
+            })
+            .expect("retrieve command accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mail.id)
+                    .expect("read mail")
+                    .expect("mail exists")
+                    .attachments
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|file| file.id == "attachment-1" && file.upload_id.is_some())
+            },
+            "attachment retrieval did not commit",
+        );
+        let current = store.get_mail(&mail.id).unwrap().unwrap();
+        let file = current
+            .attachments
+            .as_deref()
+            .unwrap()
+            .iter()
+            .find(|file| file.id == "attachment-1")
+            .unwrap();
+        assert_eq!(file.unavailable, Some(false));
+        assert_eq!(file.size_is_estimate, Some(false));
+        assert_eq!(
+            store
+                .upload_bytes(file.upload_id.as_deref().unwrap())
+                .expect("upload bytes"),
+            bytes
         );
     }
 

@@ -25,7 +25,9 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use crate::error::{MailError, MailResult};
-use crate::mime::{GMAIL_RESPONSE_LIMIT, decode_gmail_source, parse_raw_message};
+use crate::mime::{
+    GMAIL_RESPONSE_LIMIT, canonical_base64_size, decode_gmail_source, parse_raw_message,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -624,6 +626,18 @@ pub trait MailTransport: Send + Sync {
         Box::pin(async move {
             Err(MailError::Unavailable(
                 "Custom Gmail label mutation requires a Gmail provider.".into(),
+            ))
+        })
+    }
+    fn retrieve_attachment<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _mail: &'a Mail,
+        _file: &'a MailAttachment,
+    ) -> BoxFuture<'a, MailResult<Vec<u8>>> {
+        Box::pin(async move {
+            Err(MailError::Unavailable(
+                "This provider cannot retrieve message attachments.".into(),
             ))
         })
     }
@@ -1616,6 +1630,40 @@ fn metadata_body_source(headers: &[GmailHeader]) -> String {
     format!("{source}Content-Type: text/plain; charset=utf-8\r\n\r\n{BODY}")
 }
 
+#[derive(Deserialize)]
+struct GmailAttachmentResponse {
+    size: u64,
+    data: String,
+}
+
+fn decode_gmail_attachment_data(encoded: &str) -> MailResult<Vec<u8>> {
+    const ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+    if encoded.len() > ATTACHMENT_BYTES.div_ceil(3) * 4 + 65_536
+        || !encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
+        || encoded.len() % 4 == 1
+    {
+        return Err(MailError::Parse);
+    }
+    let normalized: String = encoded
+        .chars()
+        .map(|ch| match ch {
+            '-' => '+',
+            '_' => '/',
+            _ => ch,
+        })
+        .collect();
+    let padding = (4 - normalized.len() % 4) % 4;
+    let padded = format!("{normalized}{}", "=".repeat(padding));
+    if canonical_base64_size(&padded).is_none_or(|size| size > ATTACHMENT_BYTES) {
+        return Err(MailError::ParseLimit);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(padded)
+        .map_err(|_| MailError::Parse)
+}
+
 fn gmail_send_body(draft: &DraftContent, raw: &[u8]) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     body.insert(
@@ -1729,9 +1777,19 @@ impl GmailTransport {
     }
     async fn recover_metadata(&self, account: &StoredAccount, remote_id: &str) -> MailResult<Mail> {
         let token = self.access_token(account).await?;
+        self.recover_metadata_with_token(&token, account, remote_id)
+            .await
+    }
+
+    async fn recover_metadata_with_token(
+        &self,
+        token: &str,
+        account: &StoredAccount,
+        remote_id: &str,
+    ) -> MailResult<Mail> {
         let metadata: GmailMetadata = self
             .get_json_limited(
-                &token,
+                token,
                 format!(
                     "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=full&fields={}",
                     remote_id,
@@ -1914,6 +1972,80 @@ impl MailTransport for GmailTransport {
                     })
                 })
                 .collect())
+        })
+    }
+
+    fn retrieve_attachment<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a MailAttachment,
+    ) -> BoxFuture<'a, MailResult<Vec<u8>>> {
+        Box::pin(async move {
+            const ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+            if file.size_is_estimate != Some(true) && file.size > ATTACHMENT_BYTES {
+                return Err(MailError::InvalidInput(
+                    "Download supports attachments up to 25 MiB.".into(),
+                ));
+            }
+            let token = self.access_token(account).await?;
+            let current = self
+                .recover_metadata_with_token(&token, account, &mail.remote_id)
+                .await?;
+            if mail.message_id.is_some() && current.message_id != mail.message_id {
+                return Err(MailError::rejected("Email identity changed."));
+            }
+            let matches: Vec<_> = current
+                .attachments
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|part| {
+                    part.filename == file.filename
+                        && part.size == file.size
+                        && file
+                            .remote_part
+                            .as_ref()
+                            .is_none_or(|remote| Some(remote) == part.remote_part.as_ref())
+                })
+                .collect();
+            if matches.len() != 1 {
+                return Err(MailError::rejected(
+                    "Attachment part identity is ambiguous. Sync before downloading.",
+                ));
+            }
+            let attachment_id = matches[0]
+                .remote_part
+                .clone()
+                .ok_or_else(|| MailError::rejected("Attachment part is unavailable."))?;
+            let response: GmailAttachmentResponse = self
+                .get_json_limited(
+                    &token,
+                    format!(
+                        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/attachments/{}",
+                        mail.remote_id, attachment_id
+                    ),
+                    (ATTACHMENT_BYTES as usize).div_ceil(3) * 4 + 65_536,
+                )
+                .await?;
+            let bytes = decode_gmail_attachment_data(&response.data)?;
+            if response.size != bytes.len() as u64 {
+                return Err(MailError::rejected("Invalid attachment response."));
+            }
+            if file.size_is_estimate != Some(true) && bytes.len() as u64 != file.size {
+                return Err(MailError::rejected("Attachment size changed."));
+            }
+            if let Some(index) = file.source_index {
+                let mut digest = Sha256::new();
+                digest.update(
+                    format!("{}:{}:{index}:", account.account.id, mail.remote_id).as_bytes(),
+                );
+                digest.update(&bytes);
+                if format!("{:x}", digest.finalize()) != file.id {
+                    return Err(MailError::rejected("Attachment identity changed."));
+                }
+            }
+            Ok(bytes)
         })
     }
 
@@ -2200,6 +2332,7 @@ struct MockState {
     send_results: Vec<MailResult<SendResult>>,
     sync_error: Option<String>,
     archive_error: Option<String>,
+    attachment_bytes: Vec<u8>,
 }
 impl MockTransport {
     pub fn new() -> Self {
@@ -2210,6 +2343,7 @@ impl MockTransport {
                 send_results: Vec::new(),
                 sync_error: None,
                 archive_error: None,
+                attachment_bytes: b"synthetic attachment".to_vec(),
             }),
         }
     }
@@ -2234,6 +2368,13 @@ impl MockTransport {
             .expect("mock transport lock")
             .archive_error = error;
     }
+    pub fn set_attachment_bytes(&self, bytes: Vec<u8>) {
+        self.inner
+            .lock()
+            .expect("mock transport lock")
+            .attachment_bytes = bytes;
+    }
+
     pub fn calls(&self) -> Vec<MockCall> {
         self.inner
             .lock()
@@ -2275,6 +2416,15 @@ impl MailTransport for MockTransport {
                 .collect())
         })
     }
+    fn retrieve_attachment<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _mail: &'a Mail,
+        _file: &'a MailAttachment,
+    ) -> BoxFuture<'a, MailResult<Vec<u8>>> {
+        Box::pin(async move { Ok(self.state().attachment_bytes.clone()) })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         _account: &'a StoredAccount,

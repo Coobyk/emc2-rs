@@ -1404,6 +1404,15 @@ pub enum BackendCommand {
         id: String,
     },
     CheckForUpdates,
+    RetrieveAttachment {
+        mail_id: String,
+        attachment_id: String,
+    },
+    SaveAttachment {
+        mail_id: String,
+        attachment_id: String,
+        path: PathBuf,
+    },
     LoadRemoteImage {
         mail_id: String,
         src: String,

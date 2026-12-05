@@ -834,12 +834,28 @@ fn expanded_message(
     if let Some(notices) = mail_notices(state, theme, mail, selected) {
         details = details.child(notices);
     }
+    if mail.body_unavailable == Some(true) {
+        details = details.child(
+            row()
+                .key(format!("body-unavailable-{}", mail.id))
+                .w_full()
+                .child(
+                    text(state.display_text(
+                        "Message body could not be parsed within the import limit. Downloadable attachment metadata is shown separately.",
+                        Some(mail),
+                    ))
+                    .font(TextStyle::new(12.5, 400.0))
+                    .color(theme.text_secondary)
+                    .wrap(),
+                ),
+        );
+    }
     details = details.child(mail_body(state, theme, mail));
     if let Some(invitation) = invitation_panel(state, theme, mail) {
         details = details.child(invitation);
     }
     if let Some(attachments) = mail.attachments.as_ref().filter(|items| !items.is_empty()) {
-        details = details.child(attachment_list(theme, attachments));
+        details = details.child(attachment_list(theme, mail, attachments));
     }
     if selected && let Some(labels) = provider_label_chips(state, theme, kit, mail) {
         details = details.child(labels);
@@ -1720,7 +1736,11 @@ fn provider_label_chips(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &M
     Some(chips)
 }
 
-fn attachment_list(theme: &Emc2Theme, attachments: &[emc2_core::MailAttachment]) -> El {
+fn attachment_list(
+    theme: &Emc2Theme,
+    mail: &Mail,
+    attachments: &[emc2_core::MailAttachment],
+) -> El {
     let mut list = col().key("reader-attachments").w_full().gap(4.0);
     for attachment in attachments {
         let key = format!("attachment-download-{}", attachment.id);
@@ -1732,9 +1752,32 @@ fn attachment_list(theme: &Emc2Theme, attachments: &[emc2_core::MailAttachment])
                 .font(TextStyle::new(11.5, 400.0))
                 .color(theme.text_muted)
         } else if attachment.unavailable == Some(true) {
-            text("Attachment must be retrieved before download")
-                .font(TextStyle::new(11.5, 400.0))
-                .color(theme.text_muted)
+            let mail_id = mail.id.clone();
+            let attachment_id = attachment.id.clone();
+            row()
+                .key(key.clone())
+                .role("button")
+                .label(format!("Download {}", attachment.filename))
+                .focusable(true)
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .hover(theme.hover)
+                .on_press(move |state: &mut AppState| {
+                    state
+                        .pending_commands
+                        .push(BackendCommand::RetrieveAttachment {
+                            mail_id: mail_id.clone(),
+                            attachment_id: attachment_id.clone(),
+                        });
+                })
+                .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
+                .child(
+                    text("Download")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.link),
+                )
         } else if let Some(bytes) = attachment.content.clone() {
             let filename = if attachment.filename.trim().is_empty() {
                 "attachment".to_string()
@@ -1771,9 +1814,47 @@ fn attachment_list(theme: &Emc2Theme, attachments: &[emc2_core::MailAttachment])
                         .color(theme.link),
                 )
         } else {
-            text("Download requires backend retrieval")
-                .font(TextStyle::new(11.5, 400.0))
-                .color(theme.text_muted)
+            let mail_id = mail.id.clone();
+            let attachment_id = attachment.id.clone();
+            let filename = if attachment.filename.trim().is_empty() {
+                "attachment".to_string()
+            } else {
+                attachment.filename.clone()
+            };
+            row()
+                .key(key)
+                .role("button")
+                .label(format!("Download {}", attachment.filename))
+                .focusable(true)
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .hover(theme.hover)
+                .on_press_tx(move |_s: &mut AppState, tx: &mut rune::Tx| {
+                    let mail_id = mail_id.clone();
+                    let attachment_id = attachment_id.clone();
+                    let options = FileDialogOptions {
+                        title: "Save attachment".into(),
+                        file_name: Some(filename.clone()),
+                        ..Default::default()
+                    };
+                    tx.save_file::<AppState>(options, move |state, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            state.pending_commands.push(BackendCommand::SaveAttachment {
+                                mail_id: mail_id.clone(),
+                                attachment_id: attachment_id.clone(),
+                                path,
+                            });
+                        }
+                    });
+                })
+                .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
+                .child(
+                    text("Download")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.link),
+                )
         };
         list = list.child(
             row()
