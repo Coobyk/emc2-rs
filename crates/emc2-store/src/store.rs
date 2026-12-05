@@ -2008,7 +2008,8 @@ impl MailStore {
                         invitation.title
                     ),
                     body: format!(
-                        "{}: {}\n{} to {}\n\nSent from Emc²",
+                        "{}: {}\n{}\n{} to {}",
+                        account.account.email,
                         emc2_core::invitation_response_name(answer),
                         invitation.title,
                         invitation.start,

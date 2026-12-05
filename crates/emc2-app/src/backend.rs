@@ -5776,6 +5776,10 @@ mod tests {
             .expect("prepare reply");
         assert_eq!(draft.subject, "ACCEPTED: Planning");
         assert_eq!(draft.to, vec!["organizer@example.com"]);
+        assert_eq!(
+            draft.body,
+            "owner@gmail.com: ACCEPTED\nPlanning\n2026-12-10T10:00:00Z to 2026-12-10T11:00:00Z"
+        );
         assert!(draft.calendar_context.is_some());
         let repeated = store
             .prepare_invitation_reply(
