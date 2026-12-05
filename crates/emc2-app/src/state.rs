@@ -1405,6 +1405,10 @@ pub enum BackendCommand {
     CopyOpenCodeConfig {
         id: String,
     },
+    SetupOpenCode {
+        id: String,
+        replace_confirmed: bool,
+    },
     CreateAgentGrant {
         name: String,
         account_ids: Vec<String>,
@@ -1588,6 +1592,7 @@ pub struct AppState {
     pub reader_toolbar_mode: ReaderToolbarMode,
     pub dialog: Option<DialogKind>,
     pub close_confirmation_open: bool,
+    pub opencode_replace_confirmation: Option<String>,
     pub today_filter: TodayFilter,
     pub selected_commitment_id: Option<String>,
     pub selected_project_id: Option<String>,
@@ -1788,6 +1793,7 @@ impl AppState {
             reader_toolbar_mode: ReaderToolbarMode::CompactOneRow,
             dialog: None,
             close_confirmation_open: false,
+            opencode_replace_confirmation: None,
             today_filter: TodayFilter::Open,
             selected_commitment_id: None,
             selected_project_id: None,

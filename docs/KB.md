@@ -216,8 +216,9 @@ pretending parity:
 - Workspace backup export and import are manual in the original app too, and
   backup contents now sit behind the original disclosure; the wired UI flow is
   covered by synthetic tests rather than an installed or real-account verification.
-- Manual scoped OpenCode client configuration is implemented, but native
-  one-click external client installation has no backend/UI contract. Google
+- Manual and guarded one-click scoped OpenCode client configuration are
+  implemented. The one-click flow has synthetic filesystem coverage, but not an
+  installed-application proof on every desktop platform. Google
   OAuth credentials and decision-model provider keys share the Settings →
   Google and connections form like the Electron client. The native OAuth
   loopback setup text and exact icon/spacing details still differ from the

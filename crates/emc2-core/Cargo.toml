@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true
+dirs.workspace = true
+jsonc-parser.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

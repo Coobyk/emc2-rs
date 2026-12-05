@@ -286,6 +286,10 @@ pub enum BackendEvent {
         secret: String,
     },
     AgentGrantNotice(Result<String, String>),
+    OpenCodeSetupFinished {
+        grant_id: String,
+        result: emc2_core::OpenCodeSetupResult,
+    },
     UpdateCheckFinished(emc2_core::updates::UpdateCheckStatus),
     Notice {
         kind: ToastKind,
@@ -1987,6 +1991,10 @@ impl BackendWorker {
             }
             BackendCommand::CopyMcpToken => self.copy_mcp_token(),
             BackendCommand::CopyOpenCodeConfig { id } => self.copy_open_code_config(&id),
+            BackendCommand::SetupOpenCode {
+                id,
+                replace_confirmed,
+            } => self.setup_open_code(&id, replace_confirmed),
             BackendCommand::CreateAgentGrant {
                 name,
                 account_ids,
@@ -4689,6 +4697,21 @@ impl BackendWorker {
         Ok(())
     }
 
+    fn setup_open_code(&mut self, id: &str, replace_confirmed: bool) -> Result<(), BackendError> {
+        let grant = self
+            .store
+            .list_agent_grants()?
+            .into_iter()
+            .find(|grant| grant.id == id)
+            .ok_or_else(|| BackendError("Agent grant not found.".into()))?;
+        let result = emc2_core::setup_open_code_config(&grant.token, replace_confirmed);
+        self.sink.emit(BackendEvent::OpenCodeSetupFinished {
+            grant_id: id.into(),
+            result,
+        });
+        Ok(())
+    }
+
     fn copy_open_code_config(&mut self, id: &str) -> Result<(), BackendError> {
         let grant = self
             .store
@@ -5444,6 +5467,7 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::OpenCodeSetupFinished { .. }
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
@@ -5575,6 +5599,7 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::OpenCodeSetupFinished { .. }
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
@@ -5854,6 +5879,7 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::OpenCodeSetupFinished { .. }
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
@@ -5933,6 +5959,7 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::OpenCodeSetupFinished { .. }
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
@@ -6351,6 +6378,7 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
+                | BackendEvent::OpenCodeSetupFinished { .. }
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }

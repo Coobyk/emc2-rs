@@ -216,6 +216,9 @@ fn grant_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, grant: &AgentGrantS
     let setup_open = settings_ui(|ui| ui.agent_grant.open_setup_id.as_deref() == Some(id.as_str()));
     let setup_toggle_id = id.clone();
     let copy_setup_id = id.clone();
+    let setup_id = id.clone();
+    let replace_setup_id = id.clone();
+    let cancel_replace_id = id.clone();
     let tools = if grant.tools.is_empty() {
         "No tools".into()
     } else {
@@ -326,9 +329,74 @@ fn grant_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, grant: &AgentGrantS
                 .radius(8.0)
                 .fill(theme.raised)
                 .border(1.0, theme.line)
+                .child(description_text(
+                    "Connects OpenCode to this assistant and its selected permissions. One-button setup edits only the user-level mcp.emc2 entry, keeps other settings and comments, and saves a private backup before replacing an entry. Never use a project config. Keep the app running, restart OpenCode and run opencode mcp list.",
+                    theme,
+                ))
+                .child(
+                    Button::new("Set up OpenCode")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            s.pending_commands.push(BackendCommand::SetupOpenCode {
+                                id: setup_id.clone(),
+                                replace_confirmed: false,
+                            });
+                        })
+                        .build(kit)
+                        .key(format!("setup-opencode-{id}")),
+                )
+                .child(if state.opencode_replace_confirmation.as_deref() == Some(id.as_str()) {
+                    col()
+                        .key(format!("opencode-replace-confirm-{id}"))
+                        .w_full()
+                        .gap(6.0)
+                        .padding(8.0)
+                        .radius(8.0)
+                        .fill(theme.warning_soft)
+                        .border(1.0, theme.warning)
+                        .child(label_text("Replace the existing emc2 entry?", theme))
+                        .child(description_text(
+                            "OpenCode already has a different mcp.emc2 entry. Continuing replaces only that entry after keeping a private backup.",
+                            theme,
+                        ))
+                        .child(
+                            row()
+                                .key("opencode-replace-actions")
+                                .gap(8.0)
+                                .child(
+                                    Button::new("Replace entry")
+                                        .variant(ButtonVariant::Danger)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut AppState| {
+                                            s.pending_commands.push(BackendCommand::SetupOpenCode {
+                                                id: replace_setup_id.clone(),
+                                                replace_confirmed: true,
+                                            });
+                                            s.opencode_replace_confirmation = None;
+                                        })
+                                        .build(kit)
+                                        .key("opencode-confirm-replace"),
+                                )
+                                .child(
+                                    Button::new("Use manual setup")
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut AppState| {
+                                            if s.opencode_replace_confirmation.as_deref() == Some(cancel_replace_id.as_str()) {
+                                                s.opencode_replace_confirmation = None;
+                                            }
+                                        })
+                                        .build(kit)
+                                        .key("opencode-cancel-replace"),
+                                ),
+                        )
+                } else {
+                    el().key(format!("opencode-replace-empty-{id}")).h(0.0).w(0.0).a11y_hidden()
+                })
                 .child(label_text("Advanced: manual setup", theme))
                 .child(description_text(
-                    "Connects OpenCode to this assistant and its selected permissions. Copy this config if one-button setup is unavailable. If you have no user config yet, save the copied JSON as one (~/.config/opencode/opencode.json, or an existing opencode.jsonc). If you already have one, add only the copied mcp.emc2 entry to its mcp object, never the whole root. Never use a project config. Keep the app running, restart OpenCode and run opencode mcp list.",
+                    "If one-button setup is unavailable and you have no user config yet, save the copied JSON as one (~/.config/opencode/opencode.json, or an existing opencode.jsonc). If you already have one, add only the copied mcp.emc2 entry to its mcp object, never the whole root.",
                     theme,
                 ))
                 .child(description_text(open_code_config_preview(), theme))
@@ -626,7 +694,7 @@ pub(crate) fn agents_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> 
                 integration_note(
                     "ai-management-gap",
                     theme,
-                    "Agent grant creation, editing, revocation, token rotation and manual OpenCode client configuration are wired here. External AI provider keys, automation scheduling and native one-click client installation are not yet modeled in the current backend contract, so they are not rendered as fake editable controls.",
+                    "Agent grant creation, editing, revocation, token rotation and manual and one-click OpenCode client configuration are wired here. External AI provider keys and automation scheduling are not yet modeled in the current backend contract, so they are not rendered as fake editable controls.",
                 ),
             ],
         ))
@@ -799,6 +867,34 @@ mod tests {
             command,
             BackendCommand::CopyOpenCodeConfig { id } if id == "grant-1"
         )));
+    }
+
+    #[test]
+    fn opencode_one_click_setup_queues_command_and_replacement_confirmation() {
+        let mut rt = runtime();
+        let grant = demo_grant(&rt.state);
+        rt.state.agent_grants.push(grant);
+        rt.frame(0.0);
+
+        click_key(&mut rt, "toggle-opencode-setup-grant-1");
+        click_key(&mut rt, "setup-opencode-grant-1");
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SetupOpenCode { id, replace_confirmed: false } if id == "grant-1"
+        )));
+
+        rt.update(|state, _| {
+            state.pending_commands.clear();
+            state.opencode_replace_confirmation = Some("grant-1".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("opencode-replace-confirm-grant-1").is_some());
+        click_key(&mut rt, "opencode-confirm-replace");
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SetupOpenCode { id, replace_confirmed: true } if id == "grant-1"
+        )));
+        assert!(rt.state.opencode_replace_confirmation.is_none());
     }
 
     #[test]

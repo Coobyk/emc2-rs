@@ -96,13 +96,15 @@ Copy token / Regenerate token actions; the bearer token goes to the clipboard
 for 90 seconds and is never rendered as text. Settings → AI and agents manages
 grant create, edit and revoke with a name, exact account scopes and the 15 tool
 scopes; creating a grant or rotating its token hands the new bearer token to
-the clipboard through the same secure-copy path. Manual OpenCode client
-configuration is implemented per grant with the scoped `mcp.emc2` JSON shape.
-Automation scheduling and native one-click client installation remain
-unimplemented.
+the clipboard through the same secure-copy path. OpenCode client configuration
+is implemented per grant in both guarded one-click and manual forms. One-click
+setup uses only the user-level config, refuses custom or ambiguous locations,
+preserves JSONC comments and unrelated settings, asks before replacing a
+different `mcp.emc2` entry and leaves a private backup. Automation scheduling
+remains unimplemented.
 
 Consequently, setup instructions that mention a Node CLI, `npm run cli`,
-OpenCode one-click installation, or Electron Settings grant creation are historical.
+Electron Settings grant creation are historical.
 They do not describe active user-facing functionality. Tests can seed grants in
 an encrypted test store, as `crates/emc2-mail/tests/mcp.rs` does, but seeded
 synthetic access is not proof of a complete user setup flow.

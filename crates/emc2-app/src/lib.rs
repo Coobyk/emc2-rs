@@ -1010,9 +1010,52 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         }
         BackendEvent::SecretReadyForClipboard { .. } => {}
         BackendEvent::AgentGrantNotice(result) => {
-            let (kind, message) = match result {
+            let (kind, message): (ToastKind, String) = match result {
                 Ok(message) => (ToastKind::Success, message),
                 Err(message) => (ToastKind::Error, message),
+            };
+            state.status_note = Some(message.clone());
+            push_backend_toast(state, kind, message);
+        }
+        BackendEvent::OpenCodeSetupFinished { grant_id, result } => {
+            use emc2_core::OpenCodeSetupResult;
+            let (kind, message): (ToastKind, String) = match result {
+                OpenCodeSetupResult::Saved => {
+                    if state.opencode_replace_confirmation.as_deref() == Some(grant_id.as_str()) {
+                        state.opencode_replace_confirmation = None;
+                    }
+                    (
+                        ToastKind::Success,
+                        "OpenCode config saved. Restart OpenCode and run `opencode mcp list`."
+                            .into(),
+                    )
+                }
+                OpenCodeSetupResult::ConfirmReplace => {
+                    state.opencode_replace_confirmation = Some(grant_id.clone());
+                    (
+                        ToastKind::Warning,
+                        "OpenCode already has a different emc2 entry. Review replacement before continuing.".into(),
+                    )
+                }
+                OpenCodeSetupResult::Cancelled => {
+                    state.opencode_replace_confirmation = None;
+                    (ToastKind::Info, "OpenCode setup cancelled.".into())
+                }
+                OpenCodeSetupResult::Manual => {
+                    state.opencode_replace_confirmation = None;
+                    (
+                        ToastKind::Warning,
+                        "OpenCode automatic setup is unavailable for this config location; use manual setup.".into(),
+                    )
+                }
+                OpenCodeSetupResult::Failed => {
+                    state.opencode_replace_confirmation = None;
+                    (
+                        ToastKind::Error,
+                        "OpenCode config was not changed. Use manual setup or fix the config file."
+                            .into(),
+                    )
+                }
             };
             state.status_note = Some(message.clone());
             push_backend_toast(state, kind, message);
