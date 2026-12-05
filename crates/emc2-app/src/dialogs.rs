@@ -1228,6 +1228,7 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
                         .unwrap_or_else(|| next_day_at(s.now_ms(), 1, 9));
                     s.command_palette_edit
                         .replace_text(format_local_datetime_input(initial));
+                    s.command_palette_edit.focused = true;
                     SNOOZE_UI.with(|ui| {
                         let mut ui = ui.borrow_mut();
                         ui.custom_open = true;
