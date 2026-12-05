@@ -170,7 +170,8 @@ pretending parity:
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.
 - BIMI DNS logo lookup, registry+BIMI unknown-domain negative caching and the
-  Electron favicon memory/coalescing/concurrency contract are implemented.
+  Electron favicon memory/coalescing/concurrency contracts and bounded
+  per-domain registry/BIMI resolution are implemented.
   Exact renderer cache timing and any remaining multi-request scheduling
   interactions are still not proven pixel- or timing-exact.
 - Custom notification audio import, private storage, playback and reset are

@@ -894,6 +894,74 @@ async fn resolve_with_registry(
     (LogoStatus::Failed, None)
 }
 
+type LogoOutcome = (LogoStatus, Option<LogoImage>);
+type PendingLogoKey = (PathBuf, String);
+type PendingLogos = Mutex<HashMap<PendingLogoKey, Arc<tokio::sync::OnceCell<LogoOutcome>>>>;
+
+fn pending_logos() -> &'static PendingLogos {
+    static PENDING: OnceLock<PendingLogos> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static WAITING_LOGO_WORK: AtomicUsize = AtomicUsize::new(0);
+
+fn logo_work() -> &'static tokio::sync::Semaphore {
+    static WORK: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    WORK.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
+async fn acquire_logo_work() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    let work = logo_work();
+    if let Ok(permit) = work.try_acquire() {
+        return Some(permit);
+    }
+    let waiting = WAITING_LOGO_WORK.fetch_add(1, Ordering::AcqRel) + 1;
+    if waiting > 32 {
+        WAITING_LOGO_WORK.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    let permit = work.acquire().await.ok();
+    WAITING_LOGO_WORK.fetch_sub(1, Ordering::AcqRel);
+    permit
+}
+
+async fn resolve_registry_logo(
+    dir: &Path,
+    domain: &str,
+    index: Option<Arc<RegistryIndex>>,
+    favicon_fallback: bool,
+) -> LogoOutcome {
+    let key = (dir.to_path_buf(), domain.to_string());
+    let (cell, owner) = {
+        let Ok(mut pending) = pending_logos().lock() else {
+            return (LogoStatus::Failed, None);
+        };
+        if let Some(cell) = pending.get(&key) {
+            (cell.clone(), false)
+        } else {
+            if pending.len() >= 36 {
+                return (LogoStatus::Failed, None);
+            }
+            let cell = Arc::new(tokio::sync::OnceCell::new());
+            pending.insert(key.clone(), cell.clone());
+            (cell, true)
+        }
+    };
+    let outcome = cell
+        .get_or_init(|| async {
+            let Some(_permit) = acquire_logo_work().await else {
+                return (LogoStatus::Failed, None);
+            };
+            resolve_with_registry(dir, domain, index, favicon_fallback).await
+        })
+        .await
+        .clone();
+    if owner && let Ok(mut pending) = pending_logos().lock() {
+        pending.remove(&key);
+    }
+    outcome
+}
+
 pub async fn resolve_logo(dir: &Path, value: &str) -> (LogoStatus, Option<LogoImage>) {
     let Some(domain) = normalize_domain(value) else {
         return (LogoStatus::Missing, None);
@@ -902,7 +970,7 @@ pub async fn resolve_logo(dir: &Path, value: &str) -> (LogoStatus, Option<LogoIm
         return (LogoStatus::Missing, None);
     }
     let index = registry(dir).await;
-    resolve_with_registry(dir, &domain, index, true).await
+    resolve_registry_logo(dir, &domain, index, true).await
 }
 
 pub async fn sync_logos(dir: &Path, domains: &[String]) -> LogoSummary {
@@ -927,7 +995,7 @@ pub async fn sync_logos(dir: &Path, domains: &[String]) -> LogoSummary {
         let semaphore = Arc::clone(&semaphore);
         tasks.push(tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok()?;
-            Some(resolve_with_registry(&dir, &domain, index, false).await.0)
+            Some(resolve_registry_logo(&dir, &domain, index, false).await.0)
         }));
     }
     for task in tasks {
