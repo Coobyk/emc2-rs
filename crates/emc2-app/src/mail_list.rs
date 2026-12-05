@@ -1294,6 +1294,20 @@ fn full_width_mail_row(
                 open_mail_exact(state, &key_for_double);
             }
         })
+        .on_secondary_press({
+            let key = key.clone();
+            move |state: &mut AppState, point, _tx| {
+                state.cursor_mail_id = Some(key.clone());
+                state.open_reader_menu(
+                    &split_mail_key(&key).1,
+                    crate::state::MenuAnchor::Pointer {
+                        x: point.x,
+                        y: point.y,
+                        return_key: row_element_key(&key),
+                    },
+                );
+            }
+        })
         .child(selection_checkbox(state, theme, mail))
         .child(sender_avatar(state, theme, mail, geometry.avatar_size))
         .child(sender_column(state, theme, mail, font_size));
@@ -1503,9 +1517,13 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
                 } else {
                     // DialogKind currently carries only a bare id; this is the remaining exactness
                     // integration seam. Collision-free composite keys are used once the result returns.
-                    state.dialog = Some(crate::state::DialogKind::Snooze(
-                        split_mail_key(&snooze_key).1,
-                    ));
+                    state.open_snooze_menu(
+                        &split_mail_key(&snooze_key).1,
+                        crate::state::MenuAnchor::Trigger(format!(
+                            "mail-snooze-{}",
+                            row_element_key(&snooze_key)
+                        )),
+                    );
                 }
             },
         ));
@@ -1574,9 +1592,13 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
             format!("mail-more-{}", row_element_key(&key)),
             "More actions",
             move |state: &mut AppState| {
-                state.dialog = Some(crate::state::DialogKind::ReaderMoreMenu(
-                    split_mail_key(&more_key).1,
-                ));
+                state.open_reader_menu(
+                    &split_mail_key(&more_key).1,
+                    crate::state::MenuAnchor::Trigger(format!(
+                        "mail-more-{}",
+                        row_element_key(&more_key)
+                    )),
+                );
             },
         ));
     actions
@@ -1727,6 +1749,20 @@ fn card_mail_row(
         .on_double_press(move |state: &mut AppState| {
             if !state.single_click_open {
                 open_mail_exact(state, &key_for_double);
+            }
+        })
+        .on_secondary_press({
+            let key = key.clone();
+            move |state: &mut AppState, point, _tx| {
+                state.cursor_mail_id = Some(key.clone());
+                state.open_reader_menu(
+                    &split_mail_key(&key).1,
+                    crate::state::MenuAnchor::Pointer {
+                        x: point.x,
+                        y: point.y,
+                        return_key: row_element_key(&key),
+                    },
+                );
             }
         })
         .child(selection_checkbox(state, theme, mail))
@@ -2160,6 +2196,163 @@ mod tests {
         );
         runtime.frame(0.0);
         runtime
+    }
+
+    fn app_runtime(mut state: AppState, height: f32) -> Runtime<AppState> {
+        fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            crate::view(state, cx)
+        }
+        state.route = NavRoute::Mail(MailView::Inbox);
+        let mut runtime = Runtime::new(state, app_view, (1800.0, height), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn first_row_key(runtime: &Runtime<AppState>) -> String {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("mail-row-"))
+            })
+            .and_then(|element| element.key)
+            .expect("mail row")
+    }
+
+    #[test]
+    fn row_secondary_click_opens_context_menu_at_pointer() {
+        let mut runtime = app_runtime(AppState::demo(), 1000.0);
+        let row_key = first_row_key(&runtime);
+        let row_rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(row_key.as_str()))
+            .expect("row element")
+            .rect;
+        let x = row_rect[0] + 24.0;
+        let y = row_rect[1] + 4.0;
+        runtime.secondary_down(x, y);
+        runtime.secondary_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(matches!(
+            runtime.state.dialog,
+            Some(crate::state::DialogKind::ReaderMoreMenu(_))
+        ));
+        let menu_mail = match &runtime.state.dialog {
+            Some(crate::state::DialogKind::ReaderMoreMenu(id)) => id.clone(),
+            other => panic!("expected mail menu, got {other:?}"),
+        };
+        let cursor = runtime.state.cursor_mail_id.as_deref().expect("cursor");
+        assert_eq!(split_mail_key(cursor).1, menu_mail);
+        match &runtime.state.menu_anchor {
+            Some(crate::state::MenuAnchor::Pointer {
+                x: ax,
+                y: ay,
+                return_key,
+            }) => {
+                assert_eq!((*ax, *ay), (x, y));
+                assert_eq!(return_key, &row_key);
+            }
+            other => panic!("expected pointer menu anchor, got {other:?}"),
+        }
+        let menu_rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("reader-more-menu"))
+            .expect("context menu")
+            .rect;
+        assert_eq!(menu_rect[0], x.round());
+        assert_eq!(menu_rect[1], y.round());
+    }
+
+    #[test]
+    fn context_menu_key_on_focused_row_uses_bottom_left() {
+        let mut runtime = app_runtime(AppState::demo(), 1000.0);
+        let row_key = first_row_key(&runtime);
+        let row_rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(row_key.as_str()))
+            .expect("row element")
+            .rect;
+        let (x, y) = runtime.find(&row_key).expect("row");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        runtime.key(KeyEvent {
+            key: Key::ContextMenu,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        match &runtime.state.menu_anchor {
+            Some(crate::state::MenuAnchor::Pointer { x, y, return_key }) => {
+                assert_eq!(*x, row_rect[0]);
+                assert_eq!(*y, row_rect[1] + row_rect[3]);
+                assert_eq!(return_key, &row_key);
+            }
+            other => panic!("expected keyboard menu anchor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trigger_context_menu_anchors_to_trigger_bottom_left() {
+        let mut state = AppState::demo();
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == "work-001")
+            .expect("demo mail")
+            .clone();
+        state.open_mail(&mail.id);
+        let trigger = "reader-more".to_string();
+        state.open_reader_menu(&mail.id, crate::state::MenuAnchor::Trigger(trigger.clone()));
+        let mut runtime = app_runtime(state, 1000.0);
+        runtime.frame(1.0 / 60.0);
+        let elements = runtime.elements();
+        let trigger_rect = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(trigger.as_str()))
+            .expect("trigger")
+            .rect;
+        let menu_rect = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("reader-more-menu"))
+            .expect("context menu")
+            .rect;
+        assert_eq!(menu_rect[0], trigger_rect[0].round());
+        assert_eq!(menu_rect[1], (trigger_rect[1] + trigger_rect[3]).round());
+    }
+
+    #[test]
+    fn context_menu_keyboard_cycles_enabled_items_and_tab_closes() {
+        let mut runtime = app_runtime(AppState::demo(), 1000.0);
+        let row_key = first_row_key(&runtime);
+        let (x, y) = runtime.find(&row_key).expect("row");
+        runtime.secondary_down(x, y);
+        runtime.secondary_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.menu_focus_key.as_deref(), Some("menu-open"));
+        for key in [Key::End, Key::Up, Key::Down, Key::Down, Key::Home] {
+            runtime.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(runtime.state.menu_focus_key.as_deref(), Some("menu-open"));
+        runtime.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.dialog.is_none());
+        assert!(runtime.state.menu_anchor.is_none());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(row_key.as_str()) && element.focused
+        }));
     }
 
     #[test]

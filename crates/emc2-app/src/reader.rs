@@ -318,7 +318,12 @@ fn reader_action_groups(
             "reader-snooze",
             "Snooze",
             labelled,
-            move |s: &mut AppState| s.dialog = Some(DialogKind::Snooze(action_id.clone())),
+            move |s: &mut AppState| {
+                s.open_snooze_menu(
+                    &action_id,
+                    crate::state::MenuAnchor::Trigger("reader-snooze".into()),
+                )
+            },
         ));
     }
 
@@ -353,7 +358,12 @@ fn reader_action_groups(
         "reader-more",
         "More email actions",
         labelled,
-        move |s: &mut AppState| s.dialog = Some(DialogKind::ReaderMoreMenu(more_id.clone())),
+        move |s: &mut AppState| {
+            s.open_reader_menu(
+                &more_id,
+                crate::state::MenuAnchor::Trigger("reader-more".into()),
+            )
+        },
     ));
 
     let mut right = row().center_y().gap(3.0);
@@ -2381,8 +2391,12 @@ fn message_header(
                         "More message actions",
                         {
                             let id = id.clone();
+                            let anchor = format!("reader-message-more-{id}");
                             move |s: &mut AppState| {
-                                s.dialog = Some(DialogKind::ReaderMoreMenu(id.clone()))
+                                s.open_reader_menu(
+                                    &id,
+                                    crate::state::MenuAnchor::Trigger(anchor.clone()),
+                                )
                             }
                         },
                     )),
@@ -2523,7 +2537,10 @@ fn snoozed_notice(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bo
             theme,
             format!("snooze-change-{change_id}"),
             "Change time",
-            move |s: &mut AppState| s.dialog = Some(DialogKind::Snooze(change_id.clone())),
+            move |s: &mut AppState| {
+                let anchor = format!("snooze-change-{change_id}");
+                s.open_snooze_menu(&change_id, crate::state::MenuAnchor::Trigger(anchor))
+            },
         ));
     }
     Some(line)

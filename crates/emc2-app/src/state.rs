@@ -1218,6 +1218,12 @@ pub struct SavedViewEditState {
     pub definition: Option<SavedViewDefinition>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuAnchor {
+    Trigger(String),
+    Pointer { x: f32, y: f32, return_key: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogKind {
     CommandPalette,
@@ -1820,6 +1826,8 @@ pub struct AppState {
     pub undo_send_delay_secs: u64,
     pub reader_toolbar_mode: ReaderToolbarMode,
     pub dialog: Option<DialogKind>,
+    pub menu_anchor: Option<MenuAnchor>,
+    pub menu_focus_key: Option<String>,
     pub close_confirmation_open: bool,
     pub opencode_replace_confirmation: Option<String>,
     pub opencode_setup_saved_id: Option<String>,
@@ -2033,6 +2041,8 @@ impl AppState {
             undo_send_delay_secs: 10,
             reader_toolbar_mode: ReaderToolbarMode::CompactOneRow,
             dialog: None,
+            menu_anchor: None,
+            menu_focus_key: None,
             close_confirmation_open: false,
             opencode_replace_confirmation: None,
             opencode_setup_saved_id: None,
@@ -2554,6 +2564,8 @@ impl AppState {
 
     pub fn open_snooze_dialog(&mut self, mail_id: &str) {
         self.dialog = Some(DialogKind::Snooze(mail_id.to_string()));
+        self.menu_anchor = None;
+        self.menu_focus_key = None;
         let now = self.now_ms();
         if let Some(until) = self
             .messages
@@ -2567,6 +2579,32 @@ impl AppState {
                 .replace_text(local.format("%Y-%m-%dT%H:%M").to_string());
             self.command_palette_edit.focused = true;
         }
+    }
+
+    pub fn open_snooze_menu(&mut self, mail_id: &str, anchor: MenuAnchor) {
+        self.open_snooze_dialog(mail_id);
+        self.menu_anchor = Some(anchor);
+    }
+
+    pub fn open_reader_menu(&mut self, mail_id: &str, anchor: MenuAnchor) {
+        self.dialog = Some(DialogKind::ReaderMoreMenu(mail_id.to_string()));
+        self.menu_anchor = Some(anchor);
+        self.menu_focus_key = None;
+    }
+
+    pub fn menu_trigger_anchor(&self) -> Option<MenuAnchor> {
+        match &self.menu_anchor {
+            Some(MenuAnchor::Trigger(key)) => Some(MenuAnchor::Trigger(key.clone())),
+            Some(MenuAnchor::Pointer { return_key, .. }) => {
+                Some(MenuAnchor::Trigger(return_key.clone()))
+            }
+            None => None,
+        }
+    }
+
+    pub fn clear_menu_state(&mut self) {
+        self.menu_anchor = None;
+        self.menu_focus_key = None;
     }
 
     pub fn close_search_options(&mut self) {
