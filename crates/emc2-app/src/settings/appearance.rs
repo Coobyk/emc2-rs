@@ -73,7 +73,7 @@ fn theme_preview(
 ) -> El {
     el().key("theme-preview")
         .w_full()
-        .h(56.0)
+        .h(46.0)
         .radius(10.0)
         .fill(canvas)
         .border(
@@ -87,23 +87,23 @@ fn theme_preview(
         .child(
             el().key("theme-preview-sidebar")
                 .absolute(8.0, 8.0)
-                .size(24.0, 40.0)
+                .size(21.0, 30.0)
                 .radius(5.0)
                 .fill(raised)
                 .a11y_hidden(),
         )
         .child(
             el().key("theme-preview-content")
-                .absolute(38.0, 8.0)
-                .size(66.0, 40.0)
+                .absolute(35.0, 8.0)
+                .size(53.0, 30.0)
                 .radius(5.0)
                 .fill(surface)
                 .a11y_hidden(),
         )
         .child(if let Some(accent) = accent {
             el().key("theme-preview-accent")
-                .absolute(38.0, 8.0)
-                .size(2.0, 40.0)
+                .absolute(35.0, 8.0)
+                .size(2.0, 30.0)
                 .fill(accent)
                 .a11y_hidden()
         } else {
@@ -130,8 +130,14 @@ fn theme_choice(
         .w(112.0)
         .items_center()
         .gap(8.0)
-        .padding(2.0)
+        .padding(8.0)
         .radius(10.0)
+        .fill(if selected {
+            theme.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.0, if selected { theme.accent } else { theme.line })
         .focusable(true)
         .focus_selected(selected)
         .role("radio")
@@ -153,7 +159,7 @@ fn theme_choice(
                 .font(TextStyle::new(12.0, 400.0).lh(15.0))
                 .align(rune::Align::Center)
                 .color(if selected {
-                    theme.text
+                    theme.accent_ink
                 } else {
                     theme.text_secondary
                 })
@@ -169,7 +175,7 @@ fn theme_chooser(state: &AppState, theme: &Emc2Theme) -> El {
         .key("theme-choices")
         .w_full()
         .flex_wrap()
-        .gap(12.0)
+        .gap(8.0)
         .role("radiogroup")
         .label("Theme")
         .focus_group();

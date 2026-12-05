@@ -32,6 +32,7 @@ unversioned history without treating it as a release record.
 - Desktop new-mail notifications now play the system sound only for the first message in each batch, matching the Electron notification batching contract.
 - Starting the default encrypted profile now performs the one-time legacy “Aggregate Mail” data migration before opening storage, carrying only the original mail store, settings environment and local state entries with the existing no-overwrite safeguards.
 - Appearance settings now present built-in and custom themes in the Electron-style preview radio grid, including custom palette previews and wrapping arrow/Home/End keyboard selection.
+- Theme choice cards now use the settings-specific compact preview dimensions, eight-point spacing, padded radio frames and accent-soft selected treatment from the Electron settings stylesheet.
 - Theme-library editing, duplication, export and deletion now operate on the selected custom theme instead of duplicating every saved theme in a separate list.
 - Notification sanitization now applies the original UTF-16 code-unit truncation limits, including astral-character edge behavior.
 - Custom theme creation, editing, import and deletion now use modal dialogs with selected-theme actions inside the main theme group, matching the Electron interaction structure.
