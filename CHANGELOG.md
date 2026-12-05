@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Account connection detail dialogs now use fixed provider-specific titles/forms like Electron instead of switching provider pills mid-entry.
 - Account connection forms now use the Electron provider guidance copy, expose official app-password help as an external link, and show the credential-storage footer in the dialog actions.
 - Custom IMAP connection now carries the optional “IMAP username (if different)” through encrypted account credentials, uses password labeling like Electron, and disables duplicate/back navigation while the connection check is pending.
 - IMAP archive, trash, read-state and inbox restoration now follow the Electron identity contract more closely: declared unique special-use folders, safe Archive creation, atomic MOVE/IMAP4rev2 checks, archived-message mailbox bindings, Message-ID validation, UIDPLUS requirements and native COPYUID destination identity instead of post-move Message-ID searches.

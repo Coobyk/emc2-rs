@@ -2124,35 +2124,6 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .w_full()
         .padding(14.0)
         .gap(10.0)
-        .child(
-            row()
-                .key("connect-provider-pills")
-                .w_full()
-                .gap(5.0)
-                .flex_wrap()
-                .children(providers.into_iter().map(|provider| {
-                    text_button(
-                        connect_provider_label(provider),
-                        format!(
-                            "connect-provider-{}",
-                            connect_provider_label(provider)
-                                .replace(' ', "-")
-                                .replace(['(', ')'], "")
-                                .to_lowercase()
-                        ),
-                        kit,
-                        if form.provider == provider {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::GhostMuted
-                        },
-                        move |s: &mut AppState| {
-                            s.connect_form.provider = provider;
-                            s.connect_form.error = None;
-                        },
-                    )
-                })),
-        )
         .child(input_field(
             &form.email,
             if form.provider == Provider::Gmail {
@@ -2406,7 +2377,14 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             stick_bottom: false,
         }))
         .child(actions);
-    dialog_frame("connect-dialog", "Connect account", 520.0, theme, kit, body)
+    dialog_frame(
+        "connect-dialog",
+        provider_name(form.provider),
+        520.0,
+        theme,
+        kit,
+        body,
+    )
 }
 
 fn parse_port(value: &str) -> Result<Option<u16>, String> {
