@@ -57,6 +57,8 @@ struct SettingsUiState {
     renaming_account: Option<String>,
     rename_revealed: bool,
     phone_help_open: bool,
+    notification_audio_help_open: bool,
+    notification_audio_error: Option<String>,
     selected_template: Option<String>,
     selected_signature_account: Option<String>,
     compose_feedback: Option<String>,
@@ -98,6 +100,10 @@ fn settings_ui<R>(f: impl FnOnce(&SettingsUiState) -> R) -> R {
 
 fn settings_ui_mut<R>(f: impl FnOnce(&mut SettingsUiState) -> R) -> R {
     SETTINGS_UI.with(|ui| f(&mut ui.borrow_mut()))
+}
+
+pub(crate) fn set_notification_audio_error(error: Option<String>) {
+    settings_ui_mut(|ui| ui.notification_audio_error = error);
 }
 
 pub fn view_settings(
@@ -670,7 +676,7 @@ mod tests {
         rune::Runtime::new(
             state,
             settings_test_view,
-            (1120.0, 760.0),
+            (1120.0, 1200.0),
             rune::Env::new(true, 1.0),
         )
     }
@@ -865,6 +871,29 @@ mod tests {
     }
 
     #[test]
+    fn custom_notification_audio_remove_is_conditional_and_queues_removal() {
+        let mut rt = runtime_for(SettingsSection::Notifications);
+        rt.update(|state, _| {
+            state.custom_notification_sound = true;
+            state.notifications.sound = emc2_core::NotificationSound::Custom;
+        });
+        rt.frame(0.0);
+        assert_key(&mut rt, "remove-notification-audio-button");
+        click_key(&mut rt, "remove-notification-audio-button");
+        assert!(rt.state.notification_audio_busy);
+        assert_eq!(
+            rt.state.notifications.sound,
+            emc2_core::NotificationSound::System
+        );
+        assert!(
+            rt.state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(command, BackendCommand::RemoveNotificationSound))
+        );
+    }
+
+    #[test]
     fn notification_preferences_gate_mail_toasts_and_capture_expiry() {
         let mut state = AppState::demo();
         let mail = state.messages[0].clone();
@@ -956,7 +985,10 @@ mod tests {
                     "notification-preview-switch",
                     "notification-open-mail-switch",
                     "notification-sound",
-                    "notifications-custom-audio-gap",
+                    "notification-audio-file-row",
+                    "choose-notification-audio-button",
+                    "remove-notification-audio-absent",
+                    "notification-audio-requirements",
                     "preview-notification-button",
                     "reset-notification-defaults-button",
                 ],

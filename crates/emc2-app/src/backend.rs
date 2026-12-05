@@ -250,6 +250,10 @@ pub enum BackendEvent {
         result: Result<Arc<[u8]>, String>,
     },
     LogoSyncFinished(emc2_mail::LogoSummary),
+    NotificationSoundFinished {
+        imported: bool,
+        result: Result<bool, String>,
+    },
     DraftSaveFinished {
         client_draft_id: String,
         result: Result<Draft, String>,
@@ -1708,6 +1712,10 @@ impl BackendWorker {
                 self.load_embedded_image(mail_id, attachment_id, key);
                 return;
             }
+            BackendCommand::ImportNotificationSound { path } => {
+                self.import_notification_sound(&path)
+            }
+            BackendCommand::RemoveNotificationSound => self.remove_notification_sound(),
             BackendCommand::LoadLogo { domain } => {
                 self.load_logo(domain);
                 return;
@@ -2801,6 +2809,29 @@ impl BackendWorker {
         self.sink.emit(BackendEvent::AiSortStatusUpdated(status));
     }
 
+    fn import_notification_sound(&mut self, path: &std::path::Path) -> Result<(), BackendError> {
+        let result = crate::notifications::import_notification_sound(&self.profile_dir, path)
+            .map(|_| true)
+            .map_err(|_| {
+                "Could not use this audio file. Choose a readable WAV, MP3 or Ogg file up to 2 MB."
+                    .to_string()
+            });
+        self.sink.emit(BackendEvent::NotificationSoundFinished {
+            imported: true,
+            result,
+        });
+        Ok(())
+    }
+
+    fn remove_notification_sound(&mut self) -> Result<(), BackendError> {
+        crate::notifications::remove_notification_sound(&self.profile_dir);
+        self.sink.emit(BackendEvent::NotificationSoundFinished {
+            imported: false,
+            result: Ok(false),
+        });
+        Ok(())
+    }
+
     fn export_backup(
         &mut self,
         passphrase: &str,
@@ -3595,7 +3626,8 @@ mod tests {
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
-                | BackendEvent::LogoSyncFinished(_) => {}
+                | BackendEvent::LogoSyncFinished(_)
+                | BackendEvent::NotificationSoundFinished { .. } => {}
             }
         }
         assert!(saw_connect);
@@ -3721,7 +3753,8 @@ mod tests {
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
-                | BackendEvent::LogoSyncFinished(_) => {}
+                | BackendEvent::LogoSyncFinished(_)
+                | BackendEvent::NotificationSoundFinished { .. } => {}
             }
         }
 
@@ -3983,7 +4016,8 @@ mod tests {
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
-                | BackendEvent::LogoSyncFinished(_) => {}
+                | BackendEvent::LogoSyncFinished(_)
+                | BackendEvent::NotificationSoundFinished { .. } => {}
             }
         }
 
@@ -4057,7 +4091,8 @@ mod tests {
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
-                | BackendEvent::LogoSyncFinished(_) => {}
+                | BackendEvent::LogoSyncFinished(_)
+                | BackendEvent::NotificationSoundFinished { .. } => {}
             }
         }
 
@@ -4306,7 +4341,8 @@ mod tests {
                 | BackendEvent::UpdateCheckFinished(_)
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
-                | BackendEvent::LogoSyncFinished(_) => {}
+                | BackendEvent::LogoSyncFinished(_)
+                | BackendEvent::NotificationSoundFinished { .. } => {}
             }
         }
 

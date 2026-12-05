@@ -1,8 +1,154 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use emc2_core::{Mail, NotificationPreferences, NotificationSound};
 
 use crate::state::AppState;
+
+pub const MAX_NOTIFICATION_AUDIO_BYTES: u64 = 2 * 1024 * 1024;
+const NOTIFICATION_AUDIO_LIMIT_ERROR: &str = "Choose a WAV, MP3 or Ogg audio file up to 2 MB.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationAudioKind {
+    Wav,
+    Mp3,
+    Ogg,
+}
+
+impl NotificationAudioKind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Mp3 => "mp3",
+            Self::Ogg => "ogg",
+        }
+    }
+}
+
+pub fn notification_audio_kind(bytes: &[u8]) -> Option<NotificationAudioKind> {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        Some(NotificationAudioKind::Wav)
+    } else if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
+        Some(NotificationAudioKind::Ogg)
+    } else if bytes.len() >= 3 && &bytes[..3] == b"ID3"
+        || bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0
+    {
+        Some(NotificationAudioKind::Mp3)
+    } else {
+        None
+    }
+}
+
+fn sound_path(profile_dir: &Path, kind: NotificationAudioKind) -> PathBuf {
+    profile_dir.join(format!("notification-sound.{}", kind.extension()))
+}
+
+pub fn existing_notification_sound(profile_dir: &Path) -> Option<PathBuf> {
+    [
+        NotificationAudioKind::Wav,
+        NotificationAudioKind::Mp3,
+        NotificationAudioKind::Ogg,
+    ]
+    .into_iter()
+    .map(|kind| sound_path(profile_dir, kind))
+    .filter(|path| path.is_file())
+    .max_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    })
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension("tmp");
+    let result = std::fs::write(&temporary, bytes).map_err(|error| error.to_string());
+    if result.is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let result =
+        result.and_then(|_| std::fs::rename(&temporary, path).map_err(|error| error.to_string()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub fn import_notification_sound(profile_dir: &Path, source: &Path) -> Result<PathBuf, String> {
+    let metadata =
+        std::fs::metadata(source).map_err(|_| NOTIFICATION_AUDIO_LIMIT_ERROR.to_string())?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_NOTIFICATION_AUDIO_BYTES {
+        return Err(NOTIFICATION_AUDIO_LIMIT_ERROR.into());
+    }
+    let file =
+        std::fs::File::open(source).map_err(|_| NOTIFICATION_AUDIO_LIMIT_ERROR.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_NOTIFICATION_AUDIO_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| NOTIFICATION_AUDIO_LIMIT_ERROR.to_string())?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_NOTIFICATION_AUDIO_BYTES {
+        return Err(NOTIFICATION_AUDIO_LIMIT_ERROR.into());
+    }
+    let Some(kind) = notification_audio_kind(&bytes) else {
+        return Err(NOTIFICATION_AUDIO_LIMIT_ERROR.into());
+    };
+    let target = sound_path(profile_dir, kind);
+    write_private_atomic(&target, &bytes)
+        .map_err(|_| "Could not store the notification audio file.".to_string())?;
+    for other in [
+        NotificationAudioKind::Wav,
+        NotificationAudioKind::Mp3,
+        NotificationAudioKind::Ogg,
+    ] {
+        if other != kind {
+            let _ = std::fs::remove_file(sound_path(profile_dir, other));
+        }
+    }
+    Ok(target)
+}
+
+pub fn remove_notification_sound(profile_dir: &Path) {
+    for kind in [
+        NotificationAudioKind::Wav,
+        NotificationAudioKind::Mp3,
+        NotificationAudioKind::Ogg,
+    ] {
+        let _ = std::fs::remove_file(sound_path(profile_dir, kind));
+    }
+}
+
+fn play_custom_notification_sound(state: &mut AppState) {
+    if state.notifications.sound != NotificationSound::Custom || !state.custom_notification_sound {
+        return;
+    }
+    let Some(profile) = crate::active_profile_dir() else {
+        return;
+    };
+    let Some(path) = existing_notification_sound(&profile) else {
+        state.custom_notification_sound = false;
+        return;
+    };
+    if let Some(player) = state.notification_sound_player.take() {
+        player.pause();
+    }
+    let player = rune::Player::audio(path);
+    player.play();
+    state.notification_sound_player = Some(player);
+    state.notification_sound_started_at = Some(Instant::now());
+}
+
+fn play_notification_sound(state: &mut AppState) {
+    if state.notifications.sound == NotificationSound::Custom
+        && (state.notifications.new_mail || state.notifications.desktop)
+    {
+        play_custom_notification_sound(state);
+    }
+}
 
 fn click_queue() -> &'static Mutex<Vec<String>> {
     static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -42,17 +188,29 @@ pub fn post_desktop_mail(
     let notification = rune_notify::Notification::new(format!("mail-{}", mail.id), "Emc²")
         .body(body)
         .info("mail", mail.id.clone())
-        .sound(preferences.sound != NotificationSound::Off);
+        .sound(preferences.sound == NotificationSound::System);
     rune_notify::post(&notification)
 }
 
-pub fn notify_new_mail(state: &mut AppState, mail: &Mail) {
-    let privacy = state.privacy_mode;
-    if state.notifications.new_mail {
-        state.push_mail_toast(mail, privacy);
+pub fn notify_new_mail_batch(state: &mut AppState, mails: &[Mail]) {
+    if mails.is_empty() {
+        return;
     }
+    play_notification_sound(state);
+    let privacy = state.privacy_mode;
+    for mail in mails {
+        if state.notifications.new_mail {
+            state.push_mail_toast(mail, privacy);
+        }
+        if state.notifications.desktop {
+            let _ = post_desktop_mail(&state.notifications, mail, privacy);
+        }
+    }
+}
+
+pub fn play_missed_schedule_sound(state: &mut AppState) {
     if state.notifications.desktop {
-        let _ = post_desktop_mail(&state.notifications, mail, privacy);
+        play_notification_sound(state);
     }
 }
 
@@ -62,7 +220,7 @@ pub fn post_missed_schedule(preferences: &NotificationPreferences, count: usize)
     }
     let notification = rune_notify::Notification::new("missed-scheduled-sends", "Emc²")
         .body(emc2_core::missed_schedule_notice(count))
-        .sound(preferences.sound != NotificationSound::Off);
+        .sound(preferences.sound == NotificationSound::System);
     rune_notify::post(&notification)
 }
 
@@ -100,12 +258,12 @@ pub fn preview_notification(state: &mut AppState) {
         "",
         0,
     );
-    notify_new_mail(state, &mail);
+    notify_new_mail_batch(state, std::slice::from_ref(&mail));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::track_newly_missed_schedules;
+    use super::{notification_audio_kind, track_newly_missed_schedules};
     use emc2_core::{OutboxState, OutboxStatus};
     use std::collections::BTreeSet;
 
@@ -123,6 +281,34 @@ mod tests {
             review,
             warning: None,
         }
+    }
+
+    #[test]
+    fn import_notification_sound_validates_and_replaces_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "emc2-notification-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create test dir");
+        let source = root.join("source.bin");
+        std::fs::write(&source, b"RIFFxxxxWAVEpayload").expect("write source");
+        let imported = super::import_notification_sound(&root, &source).expect("import wav");
+        assert_eq!(
+            imported.file_name().and_then(|name| name.to_str()),
+            Some("notification-sound.wav")
+        );
+        assert_eq!(
+            std::fs::read(&imported).expect("read imported"),
+            b"RIFFxxxxWAVEpayload"
+        );
+        std::fs::write(&source, b"plain text").expect("write invalid");
+        assert!(super::import_notification_sound(&root, &source).is_err());
+        super::remove_notification_sound(&root);
+        assert!(super::existing_notification_sound(&root).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -146,6 +332,27 @@ mod tests {
             track_newly_missed_schedules(&[rescheduled], 20, &mut notified),
             1
         );
+    }
+
+    #[test]
+    fn notification_audio_magic_matches_original_contract() {
+        assert_eq!(
+            notification_audio_kind(b"RIFFxxxxWAVEpayload"),
+            Some(super::NotificationAudioKind::Wav)
+        );
+        assert_eq!(
+            notification_audio_kind(b"OggSpayload"),
+            Some(super::NotificationAudioKind::Ogg)
+        );
+        assert_eq!(
+            notification_audio_kind(b"ID3payload"),
+            Some(super::NotificationAudioKind::Mp3)
+        );
+        assert_eq!(
+            notification_audio_kind(&[0xff, 0xfb, 0x00]),
+            Some(super::NotificationAudioKind::Mp3)
+        );
+        assert_eq!(notification_audio_kind(b"plain text"), None);
     }
 
     #[test]

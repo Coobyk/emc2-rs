@@ -33,6 +33,13 @@ static TRAY: Mutex<Option<rune::Tray>> = Mutex::new(None);
 static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static PROFILE_ORIGIN: OnceLock<ProfileOrigin> = OnceLock::new();
 
+pub(crate) fn active_profile_dir() -> Option<PathBuf> {
+    match PROFILE.get() {
+        Some(ProfileConfig::IsolatedProfile(path)) => Some(path.clone()),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProfileOrigin {
     /// Safe synthetic startup used unless a real profile is explicitly selected.
@@ -435,6 +442,15 @@ fn init_app_state() -> AppState {
 
 fn finalize_app_state(mut state: AppState) -> AppState {
     state.install_shell_preferences(ShellPreferenceStore::open("dev.emc2.mail"));
+    state.custom_notification_sound = active_profile_dir()
+        .as_deref()
+        .and_then(notifications::existing_notification_sound)
+        .is_some();
+    if !state.custom_notification_sound
+        && state.notifications.sound == emc2_core::NotificationSound::Custom
+    {
+        state.notifications.sound = emc2_core::NotificationSound::System;
+    }
     state
 }
 
@@ -539,6 +555,18 @@ fn gmail_oauth_browser_open_failed(state: &mut AppState, error: impl std::fmt::D
 
 fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
     let mut shell_changed = state.poll_shell(time as f32);
+    let custom_sound_inactive = state.notifications.sound != emc2_core::NotificationSound::Custom
+        || !state.custom_notification_sound;
+    let sound_expired = state
+        .notification_sound_started_at
+        .is_some_and(|started| started.elapsed() >= std::time::Duration::from_secs(30));
+    if state.notification_sound_player.is_some() && (custom_sound_inactive || sound_expired) {
+        if let Some(player) = state.notification_sound_player.take() {
+            player.pause();
+        }
+        state.notification_sound_started_at = None;
+        shell_changed = true;
+    }
     for id in notifications::drain_notification_clicks() {
         if state.notifications.open_mail && state.messages.iter().any(|mail| mail.id == id) {
             state.open_mail(&id);
@@ -668,8 +696,34 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             state.status_note = Some("Syncing mail…".into());
         }
         BackendEvent::NewMailArrived(mails) => {
-            for mail in &mails {
-                notifications::notify_new_mail(state, mail);
+            notifications::notify_new_mail_batch(state, &mails);
+        }
+        BackendEvent::NotificationSoundFinished { imported, result } => {
+            state.notification_audio_busy = false;
+            match result {
+                Ok(present) => {
+                    state.custom_notification_sound = present;
+                    settings::set_notification_audio_error(None);
+                    if imported {
+                        if let Some(player) = state.notification_sound_player.take() {
+                            player.pause();
+                        }
+                        state.notification_sound_started_at = None;
+                    }
+                    if imported && present {
+                        state.notifications.sound = emc2_core::NotificationSound::Custom;
+                        state.status_note = Some("Custom notification audio selected.".into());
+                    } else if !present
+                        && state.notifications.sound == emc2_core::NotificationSound::Custom
+                    {
+                        state.notifications.sound = emc2_core::NotificationSound::System;
+                    }
+                }
+                Err(error) => {
+                    settings::set_notification_audio_error(Some(error.clone()));
+                    state.status_note = Some("Notification audio could not be changed.".into());
+                    push_backend_toast(state, ToastKind::Error, error);
+                }
             }
         }
         BackendEvent::SyncFinished {
@@ -739,6 +793,7 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 &mut state.notified_missed_schedule_keys,
             );
             if newly_missed > 0 {
+                notifications::play_missed_schedule_sound(state);
                 let _ = notifications::post_missed_schedule(&state.notifications, newly_missed);
             }
             if state.outbox != outbox {

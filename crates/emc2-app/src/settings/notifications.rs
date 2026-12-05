@@ -1,9 +1,60 @@
-use rune::{El, TextStyle, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, State};
+use rune::{El, FileDialogOptions, TextStyle, col, row, text};
+use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, Kit, SegmentedControl, State};
 
-use super::{card, integration_note, segmented, setting_row, switch_control};
+use super::{
+    card, description_text, error_text, segmented, setting_row, settings_ui, settings_ui_mut,
+    switch_control,
+};
 use crate::state::AppState;
+use crate::state::BackendCommand;
 use crate::theme::Emc2Theme;
+
+fn choose_notification_audio(state: &mut AppState, tx: &mut rune::Tx) {
+    if state.notification_audio_busy {
+        return;
+    }
+    state.notification_audio_busy = true;
+    settings_ui_mut(|ui| ui.notification_audio_error = None);
+    let options = FileDialogOptions {
+        title: "Choose notification audio".into(),
+        ..Default::default()
+    }
+    .filter("Audio", &["wav", "mp3", "ogg"]);
+    tx.open_files(options, |state: &mut AppState, result, _| match result {
+        Ok(Some(paths)) => {
+            if let Some(path) = paths.first() {
+                state
+                    .pending_commands
+                    .push(BackendCommand::ImportNotificationSound { path: path.clone() });
+                state.status_note = Some("Importing notification audio…".into());
+            } else {
+                state.notification_audio_busy = false;
+            }
+        }
+        Ok(None) => {
+            state.notification_audio_busy = false;
+        }
+        Err(error) => {
+            state.notification_audio_busy = false;
+            let message = format!("Could not open the audio file dialog: {error}");
+            settings_ui_mut(|ui| ui.notification_audio_error = Some(message.clone()));
+            state.status_note = Some(message);
+        }
+    });
+}
+
+fn remove_notification_audio(state: &mut AppState) {
+    if state.notification_audio_busy {
+        return;
+    }
+    state.notification_audio_busy = true;
+    settings_ui_mut(|ui| ui.notification_audio_error = None);
+    state
+        .pending_commands
+        .push(BackendCommand::RemoveNotificationSound);
+    state.notifications.sound = emc2_core::NotificationSound::System;
+    state.status_note = Some("Removing custom notification audio…".into());
+}
 
 pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let prefs = &state.notifications;
@@ -178,30 +229,99 @@ pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &K
                     theme,
                     "New-mail sound",
                     "Use the system notification sound or silence notifications.",
-                    SegmentedControl::new(
-                        &["System default", "Off", "Custom audio"],
-                        Some(sound_index),
-                    )
-                    .label("New-mail sound")
-                    .fit()
-                    .segment_state(2, State::Disabled)
-                    .on_pick(|s: &mut AppState, index, _| {
-                        s.notifications.sound = if index == 1 {
-                            emc2_core::NotificationSound::Off
+                    {
+                        let control = SegmentedControl::new(
+                            &["System default", "Off", "Custom audio"],
+                            Some(sound_index),
+                        )
+                        .label("New-mail sound")
+                        .fit()
+                        .on_pick(|s: &mut AppState, index, _| {
+                            if index == 2 && !s.custom_notification_sound {
+                                return;
+                            }
+                            s.notifications.sound = match index {
+                                1 => emc2_core::NotificationSound::Off,
+                                2 => emc2_core::NotificationSound::Custom,
+                                _ => emc2_core::NotificationSound::System,
+                            };
+                        });
+                        if state.notification_audio_busy {
+                            control
+                                .segment_state(0, State::Disabled)
+                                .segment_state(1, State::Disabled)
+                                .segment_state(2, State::Disabled)
+                                .build(kit)
+                                .key("notification-sound")
+                        } else if state.custom_notification_sound {
+                            control.build(kit).key("notification-sound")
                         } else {
-                            emc2_core::NotificationSound::System
-                        };
-                    })
-                    .build(kit)
-                    .key("notification-sound"),
+                            control
+                                .segment_state(2, State::Disabled)
+                                .build(kit)
+                                .key("notification-sound")
+                        }
+                    }
+                ),
+                setting_row(
+                    "notification-audio-file-row",
+                    theme,
+                    if state.custom_notification_sound {
+                        "Custom audio selected"
+                    } else {
+                        "Local audio file"
+                    },
+                    "WAV, MP3 or Ogg up to 2 MB; playback stops after 30 seconds.",
+                    row()
+                        .key("notification-audio-actions")
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Button::new("Choose audio file")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .disabled(state.notification_audio_busy)
+                                .on_press_tx(choose_notification_audio)
+                                .build(kit)
+                                .key("choose-notification-audio-button"),
+                        )
+                        .child(if state.custom_notification_sound {
+                            Button::new("Remove audio")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .disabled(state.notification_audio_busy)
+                                .on_press(remove_notification_audio)
+                                .build(kit)
+                                .key("remove-notification-audio-button")
+                        } else {
+                            col().key("remove-notification-audio-absent")
+                        }),
                 ),
             ],
         ))
-        .child(integration_note(
-            "notifications-custom-audio-gap",
-            theme,
-            "Custom notification audio files are not implemented in the native shell, so Custom audio is disabled rather than pretending it can play.",
-        ))
+        .child(
+            Collapsible::new(
+                "Audio file requirements",
+                settings_ui(|ui| ui.notification_audio_help_open),
+            )
+            .arrow_always()
+            .on_toggle(|_: &mut AppState| {
+                settings_ui_mut(|ui| {
+                    ui.notification_audio_help_open = !ui.notification_audio_help_open;
+                });
+            })
+            .child(description_text(
+                "Choose a WAV, MP3 or Ogg file up to 2 MB. Playback stops after 30 seconds. Custom audio replaces the system sound, including while the window is hidden.",
+                theme,
+            ))
+            .build(kit)
+            .key("notification-audio-requirements"),
+        )
+        .child(
+            settings_ui(|ui| ui.notification_audio_error.clone())
+                .map(|message| error_text(message, theme).key("notification-audio-error"))
+                .unwrap_or_else(|| col().key("notification-audio-error-absent")),
+        )
         .child(card(
             "notifications-preview-card",
             theme,
@@ -229,8 +349,14 @@ pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &K
                             Button::new("Reset notification defaults")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
+                                .disabled(state.notification_audio_busy)
                                 .on_press(|s: &mut AppState| {
                                     s.notifications = emc2_core::NotificationPreferences::default();
+                                    if s.custom_notification_sound {
+                                        s.notification_audio_busy = true;
+                                        settings_ui_mut(|ui| ui.notification_audio_error = None);
+                                        s.pending_commands.push(BackendCommand::RemoveNotificationSound);
+                                    }
                                 })
                                 .build(kit)
                                 .key("reset-notification-defaults-button"),
@@ -245,7 +371,7 @@ pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &K
                             match prefs.sound {
                                 emc2_core::NotificationSound::System => "system default",
                                 emc2_core::NotificationSound::Off => "off",
-                                emc2_core::NotificationSound::Custom => "custom (not implemented)",
+                                emc2_core::NotificationSound::Custom => "custom audio",
                             },
                             if state.privacy_mode {
                                 "hidden by privacy mode".to_string()

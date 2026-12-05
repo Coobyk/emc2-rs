@@ -132,6 +132,10 @@ still require current test receipts before being claimed for a change:
   non-archived mail after the first import, click-to-open selects locally
   cached mail when enabled, and newly missed held schedules emit one grouped
   content-free desktop notice per missed occurrence batch.
+  Custom notification audio accepts WAV, MP3 or Ogg files up to 2 MiB,
+  stores one private copy per profile, replaces the platform sound, plays once
+  per arrival batch and stops after 30 seconds; removal and notification-reset
+  restore the system sound.
 - Search is exact-first, supports phrases/fields/exclusions, folds Latin
   diacritics and uses the one-Damerau typo fallback only for eligible plain
   words after exact matching fails.
@@ -166,11 +170,9 @@ pretending parity:
   are implemented. Favicon fallback loading has the original five-minute miss cache, but
   still lacks some of the original in-memory positive caching, request
   coalescing and concurrency caps.
-- Custom notification audio files and in-app sound playback are not
-  implemented in the native shell. The original Custom audio choice is
-  disabled; System default and Off are implemented. Desktop notification clicks
-  can open locally cached mail, but platform window activation/focus behavior
-  is not yet exact.
+- Custom notification audio import, private storage, playback and reset are
+  implemented. Desktop notification clicks can open locally cached mail, but
+  platform window activation/focus behavior is not yet exact.
 - Workspace backup export and import are manual in the original app too;
   the wired UI flow is covered by synthetic tests rather than an installed
   or real-account verification.

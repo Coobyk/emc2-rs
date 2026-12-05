@@ -1268,6 +1268,10 @@ pub enum BackendCommand {
     LoadLogo {
         domain: String,
     },
+    ImportNotificationSound {
+        path: PathBuf,
+    },
+    RemoveNotificationSound,
     SyncLogos,
     LoadEmbeddedImage {
         mail_id: String,
@@ -1343,6 +1347,10 @@ pub struct AppState {
 
     pub theme: ThemeConfig,
     pub notifications: emc2_core::NotificationPreferences,
+    pub custom_notification_sound: bool,
+    pub notification_audio_busy: bool,
+    pub notification_sound_player: Option<rune::Player>,
+    pub notification_sound_started_at: Option<std::time::Instant>,
     pub custom_theme_editor: Option<CustomThemeEditorState>,
     pub custom_theme_feedback: Option<String>,
     pub custom_theme_delete: Option<String>,
@@ -1524,6 +1532,10 @@ impl AppState {
             keep_running_in_tray: false,
             theme: ThemeConfig::default(),
             notifications: emc2_core::NotificationPreferences::default(),
+            custom_notification_sound: false,
+            notification_audio_busy: false,
+            notification_sound_player: None,
+            notification_sound_started_at: None,
             custom_theme_editor: None,
             custom_theme_feedback: None,
             custom_theme_delete: None,
