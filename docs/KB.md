@@ -196,7 +196,7 @@ pretending parity:
 - Rich compose formatting is implemented through the native rich text editor.
   Inline link controls now use the original ordering, labels, validation copy,
   Enter submission and Escape/cancel semantics, but paste/caret restoration and
-  privacy-veil focus behavior are not yet pixel- or interaction-exact with Electron.
+  privacy-veil link masking/focus details are not yet pixel- or interaction-exact with Electron. Non-empty compose bodies now veil and reveal through the native focus scope.
 - BIMI DNS logo lookup, registry+BIMI unknown-domain negative caching and the
   Electron favicon memory/coalescing/concurrency contracts and bounded
   per-domain registry/BIMI resolution are implemented, including shared in-flight registry downloads, stored-fetch-time freshness and stale offline fallback.

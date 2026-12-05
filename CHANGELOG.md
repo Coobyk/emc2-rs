@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Privacy mode now veils a non-empty compose body until the editor scope is focused, disables formatting while veiled, restores the same editor/caret state on reveal, and blocks veiled link insertion.
 - The rich compose format bar now includes the Electron separators before link and list controls.
 - Rich compose link controls now use the Electron ordering and Add link/Cancel link semantics, validate with the original error copy, submit with Enter and close with Escape without altering the body.
 - Attachment rows now use the original attachment numbering/fallback names, ceil-KB sizes, estimate markers, unavailable explanations and 25 MiB provider-limit copy.

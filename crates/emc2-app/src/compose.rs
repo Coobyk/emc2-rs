@@ -266,6 +266,11 @@ fn toggle_body_format(s: &mut AppState, format: BodyFormat) {
 }
 
 fn apply_body_link(s: &mut AppState) {
+    if s.compose.as_ref().is_some_and(|compose| {
+        s.privacy_mode && !compose.body.text.is_empty() && !compose.body_revealed
+    }) {
+        return;
+    }
     let value = s
         .compose
         .as_ref()
@@ -2732,6 +2737,8 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
     }
     body_column = body_column.child(attachment_list);
 
+    let body_hidden = state.privacy_mode && !compose.body.text.is_empty() && !compose.body_revealed;
+    let format_disabled = frozen || body_hidden;
     let mut format_bar = row().key("compose-format-bar").center_y().gap(4.0);
     for (label, key, format) in [
         ("B", "compose-format-bold", BodyFormat::Bold),
@@ -2743,7 +2750,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             key,
             kit,
             ButtonVariant::GhostMuted,
-            frozen,
+            format_disabled,
             move |s: &mut AppState| toggle_body_format(s, format),
         ));
     }
@@ -2758,7 +2765,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         "compose-format-link",
         kit,
         ButtonVariant::GhostMuted,
-        frozen,
+        format_disabled,
         |s: &mut AppState| {
             if let Some(compose) = &mut s.compose {
                 compose.link_open = !compose.link_open;
@@ -2792,11 +2799,20 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             key,
             kit,
             ButtonVariant::GhostMuted,
-            frozen,
+            format_disabled,
             move |s: &mut AppState| toggle_body_format(s, format),
         ));
     }
-    body_column = body_column.child(format_bar);
+    let mut editor_scope = col()
+        .key("compose-body-scope")
+        .w_full()
+        .gap(6.0)
+        .on_focus_within_change(|s: &mut AppState, within, _| {
+            if let Some(compose) = &mut s.compose {
+                compose.body_revealed = within;
+            }
+        })
+        .child(format_bar);
     if compose.link_open {
         let link_input = TextInput::new(&compose.link_edit)
             .label("Link address")
@@ -2814,7 +2830,7 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
                 }
             })
             .on_submit(|s: &mut AppState, _| apply_body_link(s));
-        body_column = body_column.child(
+        editor_scope = editor_scope.child(
             row()
                 .key("compose-link-controls")
                 .center_y()
@@ -2839,21 +2855,60 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         );
     }
 
-    body_column = body_column.child(
-        TextArea::new(&compose.body)
-            .width(None)
-            .rows(8)
-            .label("Message body")
-            .placeholder("Write your message")
-            .read_only(frozen)
-            .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").body)
-            .on_change(|s: &mut AppState, _| mark_unsaved(s))
-            .build(kit)
-            .key("compose-body")
-            .grow(1.0)
-            .shrink()
-            .min_h(160.0),
-    );
+    if body_hidden {
+        editor_scope = editor_scope.child(
+            row()
+                .key("compose-body-veil")
+                .role("textbox")
+                .label("Message body")
+                .focusable(!frozen)
+                .w_full()
+                .min_h(160.0)
+                .px(10.0)
+                .center_y()
+                .radius(8.0)
+                .fill(theme.veil)
+                .on_press_tx(|s: &mut AppState, tx: &mut rune::Tx| {
+                    if let Some(compose) = &mut s.compose {
+                        compose.body_revealed = true;
+                    }
+                    tx.focus_when_shown("compose-body", false);
+                })
+                .on_key(|s: &mut AppState, event, tx: &mut rune::Tx| {
+                    let activate =
+                        event.key == rune::Key::Enter || event.key == rune::Key::Text(" ".into());
+                    if activate {
+                        if let Some(compose) = &mut s.compose {
+                            compose.body_revealed = true;
+                        }
+                        tx.focus_when_shown("compose-body", false);
+                    }
+                    activate
+                })
+                .child(
+                    text("Hidden. Focus to edit.")
+                        .font(kit.ty.body)
+                        .color(theme.text_muted),
+                ),
+        );
+    } else {
+        editor_scope = editor_scope.child(
+            TextArea::new(&compose.body)
+                .width(None)
+                .rows(8)
+                .label("Message body")
+                .placeholder("Write your message")
+                .read_only(frozen)
+                .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("composer is open").body)
+                .on_change(|s: &mut AppState, _| mark_unsaved(s))
+                .build(kit)
+                .key("compose-body")
+                .grow(1.0)
+                .shrink()
+                .min_h(160.0),
+        );
+    }
+    body_column = body_column.child(editor_scope);
 
     body_column = body_column.child(
         row()
@@ -4271,6 +4326,27 @@ subject",
                 Some(r#"<p>Hello <a href="https://example.com/">world</a></p>"#)
             );
         });
+    }
+
+    #[test]
+    fn privacy_veil_hides_nonempty_body_and_reveal_restores_editor() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .body
+            .replace_text("Private draft body");
+        state.privacy_mode = true;
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("compose-body-veil").is_some());
+        assert!(rt.find("compose-body").is_none());
+        click(&mut rt, "compose-body-veil");
+        assert!(rt.find("compose-body").is_some());
+        assert!(rt.find("compose-body-veil").is_none());
+        assert!(rt.state.compose.as_ref().expect("composer").body_revealed);
     }
 
     #[test]
