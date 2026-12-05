@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- The rich compose format bar now includes the Electron separators before link and list controls.
 - Rich compose link controls now use the Electron ordering and Add link/Cancel link semantics, validate with the original error copy, submit with Enter and close with Escape without altering the body.
 - Attachment rows now use the original attachment numbering/fallback names, ceil-KB sizes, estimate markers, unavailable explanations and 25 MiB provider-limit copy.
 - Clicking Download for a provider-held attachment now chooses the native destination once, retrieves the provider bytes, rebinds the encrypted cache copy and writes the selected file without a second click.

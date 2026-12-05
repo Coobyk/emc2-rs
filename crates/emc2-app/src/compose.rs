@@ -2747,6 +2747,12 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             move |s: &mut AppState| toggle_body_format(s, format),
         ));
     }
+    format_bar = format_bar.child(
+        el().key("compose-format-divider-link")
+            .w(1.0)
+            .h(18.0)
+            .fill(theme.line_subtle),
+    );
     format_bar = format_bar.child(text_button_disabled(
         "Link",
         "compose-format-link",
@@ -2762,6 +2768,12 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             }
         },
     ));
+    format_bar = format_bar.child(
+        el().key("compose-format-divider-list")
+            .w(1.0)
+            .h(18.0)
+            .fill(theme.line_subtle),
+    );
     for (label, key, format) in [
         (
             "• List",
