@@ -883,7 +883,7 @@ mod tests {
         assert!(rt.state.notification_audio_busy);
         assert_eq!(
             rt.state.notifications.sound,
-            emc2_core::NotificationSound::System
+            emc2_core::NotificationSound::Custom
         );
         assert!(
             rt.state

@@ -135,7 +135,7 @@ still require current test receipts before being claimed for a change:
   Custom notification audio accepts WAV, MP3 or Ogg files up to 2 MiB,
   stores one private copy per profile, replaces the platform sound, plays once
   per arrival batch and stops after 30 seconds; removal and notification-reset
-  restore the system sound.
+  restore the system sound only after confirmed removal.
   Favicons use bounded positive and negative memory, coalesced bounded
   network work, strict image types, private disk cache entries and expired-disk
   fallback after refresh failure.

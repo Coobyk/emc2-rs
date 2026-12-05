@@ -112,13 +112,23 @@ pub fn import_notification_sound(profile_dir: &Path, source: &Path) -> Result<Pa
     Ok(target)
 }
 
-pub fn remove_notification_sound(profile_dir: &Path) {
+pub fn remove_notification_sound(profile_dir: &Path) -> Result<(), String> {
+    let mut failed = false;
     for kind in [
         NotificationAudioKind::Wav,
         NotificationAudioKind::Mp3,
         NotificationAudioKind::Ogg,
     ] {
-        let _ = std::fs::remove_file(sound_path(profile_dir, kind));
+        match std::fs::remove_file(sound_path(profile_dir, kind)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        Err("Could not remove the notification audio file.".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -306,7 +316,7 @@ mod tests {
         );
         std::fs::write(&source, b"plain text").expect("write invalid");
         assert!(super::import_notification_sound(&root, &source).is_err());
-        super::remove_notification_sound(&root);
+        super::remove_notification_sound(&root).expect("remove sound");
         assert!(super::existing_notification_sound(&root).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1272,6 +1272,7 @@ pub enum BackendCommand {
         path: PathBuf,
     },
     RemoveNotificationSound,
+    ResetNotificationSound,
     SyncLogos,
     LoadEmbeddedImage {
         mail_id: String,

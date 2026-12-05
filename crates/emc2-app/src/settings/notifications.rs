@@ -52,7 +52,6 @@ fn remove_notification_audio(state: &mut AppState) {
     state
         .pending_commands
         .push(BackendCommand::RemoveNotificationSound);
-    state.notifications.sound = emc2_core::NotificationSound::System;
     state.status_note = Some("Removing custom notification audio…".into());
 }
 
@@ -351,11 +350,12 @@ pub(crate) fn notifications_section(state: &AppState, theme: &Emc2Theme, kit: &K
                                 .control_size(ControlSize::Small)
                                 .disabled(state.notification_audio_busy)
                                 .on_press(|s: &mut AppState| {
-                                    s.notifications = emc2_core::NotificationPreferences::default();
                                     if s.custom_notification_sound {
                                         s.notification_audio_busy = true;
                                         settings_ui_mut(|ui| ui.notification_audio_error = None);
-                                        s.pending_commands.push(BackendCommand::RemoveNotificationSound);
+                                        s.pending_commands.push(BackendCommand::ResetNotificationSound);
+                                    } else {
+                                        s.notifications = emc2_core::NotificationPreferences::default();
                                     }
                                 })
                                 .build(kit)

@@ -252,6 +252,7 @@ pub enum BackendEvent {
     LogoSyncFinished(emc2_mail::LogoSummary),
     NotificationSoundFinished {
         imported: bool,
+        reset: bool,
         result: Result<bool, String>,
     },
     DraftSaveFinished {
@@ -1715,7 +1716,8 @@ impl BackendWorker {
             BackendCommand::ImportNotificationSound { path } => {
                 self.import_notification_sound(&path)
             }
-            BackendCommand::RemoveNotificationSound => self.remove_notification_sound(),
+            BackendCommand::RemoveNotificationSound => self.remove_notification_sound(false),
+            BackendCommand::ResetNotificationSound => self.remove_notification_sound(true),
             BackendCommand::LoadLogo { domain } => {
                 self.load_logo(domain);
                 return;
@@ -2818,16 +2820,23 @@ impl BackendWorker {
             });
         self.sink.emit(BackendEvent::NotificationSoundFinished {
             imported: true,
+            reset: false,
             result,
         });
         Ok(())
     }
 
-    fn remove_notification_sound(&mut self) -> Result<(), BackendError> {
-        crate::notifications::remove_notification_sound(&self.profile_dir);
+    fn remove_notification_sound(&mut self, reset: bool) -> Result<(), BackendError> {
+        let result = crate::notifications::remove_notification_sound(&self.profile_dir)
+            .map(|_| false)
+            .map_err(|_| {
+                "Could not use this audio file. Choose a readable WAV, MP3 or Ogg file up to 2 MB."
+                    .to_string()
+            });
         self.sink.emit(BackendEvent::NotificationSoundFinished {
             imported: false,
-            result: Ok(false),
+            reset,
+            result,
         });
         Ok(())
     }

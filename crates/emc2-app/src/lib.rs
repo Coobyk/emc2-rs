@@ -698,7 +698,11 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         BackendEvent::NewMailArrived(mails) => {
             notifications::notify_new_mail_batch(state, &mails);
         }
-        BackendEvent::NotificationSoundFinished { imported, result } => {
+        BackendEvent::NotificationSoundFinished {
+            imported,
+            reset,
+            result,
+        } => {
             state.notification_audio_busy = false;
             match result {
                 Ok(present) => {
@@ -713,6 +717,8 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     if imported && present {
                         state.notifications.sound = emc2_core::NotificationSound::Custom;
                         state.status_note = Some("Custom notification audio selected.".into());
+                    } else if !present && reset {
+                        state.notifications = emc2_core::NotificationPreferences::default();
                     } else if !present
                         && state.notifications.sound == emc2_core::NotificationSound::Custom
                     {
