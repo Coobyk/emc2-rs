@@ -39,6 +39,7 @@ hickory-resolver = "0.26.4"
 image = { version = "0.25.10", default-features = false }
 dirs = "6.0.0"
 imap = "2.4.1"
+imap-proto = "0.10.2"
 keyring = "3.6.2"
 lettre = { version = "0.11.15", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 mail-parser = "0.10.1"

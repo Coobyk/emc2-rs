@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- IMAP attachments can now be retrieved through mailbox/UID/envelope/bodystructure validation and MIME transfer decoding, then pass the same size/source-hash checks and encrypted rebind flow as Gmail. Retrieval remains memory-buffered rather than stream/cancel-exact.
+- Oversized IMAP messages are now synchronized from bounded envelope/bodystructure metadata instead of being downloaded wholesale and then dropped: unavailable bodies are explicit, and MIME part locators preserve estimated size, sanitized names and stable account/remote/part identities for later retrieval.
 - The Gmail label filter is now available in the ordinary inbox rail beside the inbox category tabs, so it no longer disappears whenever the Electron-style inbox tabs replace the generic mail summary controls.
 - Gmail attachments whose bytes were not imported can now be retrieved through provider-validated identity checks, stored as encrypted upload chunks and rebound to the exact unchanged cached message before download. The reader exposes retrieval for unavailable attachments and saves cached/uploaded attachment bytes through the native save dialog; IMAP retrieval, previewing, busy cancellation and the exact browser download interaction remain incomplete.
 - Oversized Gmail messages now fall back to bounded metadata recovery instead of disappearing from sync: headers, dates, labels and exact Google attachment locators are preserved, the oversized body is explicitly marked unavailable, and attachment metadata remains encrypted for later retrieval. IMAP oversized-message recovery and attachment download retrieval remain unavailable.

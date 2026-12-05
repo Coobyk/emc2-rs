@@ -26,7 +26,8 @@ use url::Url;
 
 use crate::error::{MailError, MailResult};
 use crate::mime::{
-    GMAIL_RESPONSE_LIMIT, canonical_base64_size, decode_gmail_source, parse_raw_message,
+    GMAIL_RESPONSE_LIMIT, RAW_MAIL_LIMIT, canonical_base64_size, decode_gmail_source,
+    parse_raw_message,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1237,9 +1238,12 @@ impl MailTransport for ImapSmtpTransport {
                     return Ok(Vec::new());
                 }
                 let metadata = session
-                    .uid_fetch("1:*", "(UID FLAGS)")
+                    .uid_fetch("1:*", "(UID FLAGS RFC822.SIZE)")
                     .map_err(MailError::transport)?;
-                let mut rows: Vec<_> = metadata.iter().filter_map(|fetch| fetch.uid).collect();
+                let mut rows: Vec<_> = metadata
+                    .iter()
+                    .filter_map(|fetch| fetch.uid.map(|uid| (uid, fetch.size.unwrap_or(0))))
+                    .collect();
                 rows.sort_unstable();
                 rows.reverse();
                 rows.truncate(limit.max(1));
@@ -1247,7 +1251,36 @@ impl MailTransport for ImapSmtpTransport {
                     let _ = session.logout();
                     return Ok(Vec::new());
                 }
-                let uid_set = rows
+                let ordinary: Vec<u32> = rows
+                    .iter()
+                    .filter(|(_, size)| *size as usize <= RAW_MAIL_LIMIT)
+                    .map(|(uid, _)| *uid)
+                    .collect();
+                let mut output = Vec::new();
+                for (uid, _size) in rows
+                    .iter()
+                    .filter(|(_, size)| *size as usize > RAW_MAIL_LIMIT)
+                {
+                    let metadata = session
+                        .uid_fetch(uid.to_string(), "(UID FLAGS ENVELOPE BODYSTRUCTURE)")
+                        .map_err(MailError::transport)?;
+                    let Some(fetch) = metadata.iter().find(|fetch| fetch.uid == Some(*uid)) else {
+                        return Err(MailError::Transport("incomplete IMAP metadata read".into()));
+                    };
+                    let mut mail =
+                        recover_imap_metadata(&account, &format!("{validity}:{uid}"), fetch)?;
+                    mail.mailbox = Some(emc2_core::MailMailbox {
+                        path: "INBOX".into(),
+                        uid_validity: validity.to_string(),
+                        uid: u64::from(*uid),
+                    });
+                    output.push(mail);
+                }
+                if ordinary.is_empty() {
+                    let _ = session.logout();
+                    return Ok(output);
+                }
+                let uid_set = ordinary
                     .iter()
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
@@ -1261,7 +1294,6 @@ impl MailTransport for ImapSmtpTransport {
                     .collect();
                 fetched_rows.sort_by_key(|(uid, _)| *uid);
                 fetched_rows.reverse();
-                let mut output = Vec::new();
                 for (uid, fetch) in fetched_rows {
                     let Some(raw) = fetch.body() else { continue };
                     let mut mail = parse_raw_message(
@@ -1288,6 +1320,134 @@ impl MailTransport for ImapSmtpTransport {
             .map_err(|_| MailError::Join)?
         })
     }
+    fn retrieve_attachment<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a MailAttachment,
+    ) -> BoxFuture<'a, MailResult<Vec<u8>>> {
+        Box::pin(async move {
+            const ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+            if file.size_is_estimate != Some(true) && file.size > ATTACHMENT_BYTES {
+                return Err(MailError::InvalidInput(
+                    "Download supports attachments up to 25 MiB.".into(),
+                ));
+            }
+            let (account, mail, file) = (account.clone(), mail.clone(), file.clone());
+            tokio::task::spawn_blocking(move || {
+                let (validity, uid) = imap_download_ids(&mail)?;
+                let mailbox_name = mail
+                    .mailbox
+                    .as_ref()
+                    .map(|mailbox| mailbox.path.clone())
+                    .unwrap_or_else(|| "INBOX".into());
+                let mut session = imap_session(&account)?;
+                let result = (|| {
+                    let selected = select_mailbox(&mut session, &mailbox_name)?;
+                    if selected.uid_validity != Some(validity) {
+                        return Err(MailError::Conflict(
+                            "Mailbox identifiers changed. Sync before downloading.".into(),
+                        ));
+                    }
+                    let fetched = session
+                        .uid_fetch(uid.to_string(), "(UID ENVELOPE BODYSTRUCTURE)")
+                        .map_err(MailError::transport)?;
+                    let Some(metadata) = fetched.iter().find(|fetch| fetch.uid == Some(uid)) else {
+                        return Err(MailError::rejected("Email identity changed."));
+                    };
+                    if let Some(expected) = &mail.message_id {
+                        let actual = metadata
+                            .envelope()
+                            .and_then(|envelope| envelope.message_id)
+                            .map(|value| {
+                                String::from_utf8_lossy(value)
+                                    .trim()
+                                    .trim_matches(['<', '>'])
+                                    .to_string()
+                            });
+                        if actual.as_deref() != Some(expected.as_str()) {
+                            return Err(MailError::rejected("Email identity changed."));
+                        }
+                    }
+                    let mut files = Vec::new();
+                    let mut nodes = 0usize;
+                    let structure = metadata.bodystructure().ok_or(MailError::Parse)?;
+                    collect_imap_attachments(
+                        &account.account.id,
+                        &mail.remote_id,
+                        structure,
+                        &mut Vec::new(),
+                        0,
+                        &mut nodes,
+                        &mut files,
+                    )?;
+                    let matches: Vec<_> = files
+                        .iter()
+                        .filter(|part| {
+                            part.filename == file.filename
+                                && file
+                                    .remote_part
+                                    .as_ref()
+                                    .is_none_or(|remote| Some(remote) == part.remote_part.as_ref())
+                        })
+                        .collect();
+                    if matches.len() != 1 {
+                        return Err(MailError::rejected(
+                            "Attachment part identity is ambiguous. Sync before downloading.",
+                        ));
+                    }
+                    let part_id = matches[0]
+                        .remote_part
+                        .clone()
+                        .ok_or_else(|| MailError::rejected("Attachment part is unavailable."))?;
+                    let section = session
+                        .uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[{part_id}])"))
+                        .map_err(MailError::transport)?;
+                    let Some(fetch) = section.iter().find(|fetch| fetch.uid == Some(uid)) else {
+                        return Err(MailError::rejected(
+                            "Attachment part is no longer available. Sync before downloading.",
+                        ));
+                    };
+                    let path_parts: MailResult<Vec<u32>> = part_id
+                        .split('.')
+                        .map(|part| {
+                            part.parse::<u32>()
+                                .map_err(|_| MailError::InvalidInput("invalid IMAP part".into()))
+                        })
+                        .collect();
+                    let path = imap_proto::types::SectionPath::Part(path_parts?, None);
+                    let encoded = fetch.section(&path).ok_or_else(|| {
+                        MailError::rejected(
+                            "Attachment part is no longer available. Sync before downloading.",
+                        )
+                    })?;
+                    let encoding = imap_part_encoding(structure, &mut Vec::new(), &part_id)
+                        .ok_or(MailError::Parse)?;
+                    let bytes = decode_imap_part(encoded, &encoding)?;
+                    if file.size_is_estimate != Some(true) && bytes.len() as u64 != file.size {
+                        return Err(MailError::rejected("Attachment size changed."));
+                    }
+                    if let Some(index) = file.source_index {
+                        let mut digest = Sha256::new();
+                        digest.update(
+                            format!("{}:{}:{index}:", account.account.id, mail.remote_id)
+                                .as_bytes(),
+                        );
+                        digest.update(&bytes);
+                        if format!("{:x}", digest.finalize()) != file.id {
+                            return Err(MailError::rejected("Attachment identity changed."));
+                        }
+                    }
+                    Ok(bytes)
+                })();
+                let _ = session.logout();
+                result
+            })
+            .await
+            .map_err(|_| MailError::Join)?
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1628,6 +1788,334 @@ fn metadata_body_source(headers: &[GmailHeader]) -> String {
         source.push_str("\r\n");
     }
     format!("{source}Content-Type: text/plain; charset=utf-8\r\n\r\n{BODY}")
+}
+
+fn metadata_body_source_pairs(headers: &[(String, String)]) -> String {
+    const BODY: &str = "Message body was not parsed because the source exceeds the automatic import limit. Attachments can be downloaded separately.";
+    let kept = [
+        "from",
+        "to",
+        "cc",
+        "reply-to",
+        "subject",
+        "date",
+        "message-id",
+        "in-reply-to",
+        "references",
+    ];
+    let mut source = String::new();
+    for (name, value) in headers
+        .iter()
+        .filter(|(name, _)| kept.contains(&name.to_ascii_lowercase().as_str()))
+        .take(64)
+    {
+        source.push_str(name);
+        source.push_str(": ");
+        source.push_str(&safe_metadata_header(value));
+        source.push_str("\r\n");
+    }
+    format!("{source}Content-Type: text/plain; charset=utf-8\r\n\r\n{BODY}")
+}
+
+fn imap_metadata_attachment(
+    account_id: &str,
+    remote_id: &str,
+    part_id: &str,
+    filename: &str,
+    content_type: &str,
+    size: u64,
+) -> MailAttachment {
+    let mut file =
+        metadata_attachment(account_id, remote_id, part_id, filename, content_type, size);
+    let mut digest = Sha256::new();
+    digest.update(format!("{account_id}:{remote_id}:imap:{part_id}").as_bytes());
+    file.id = format!("{:x}", digest.finalize());
+    file.size_is_estimate = Some(true);
+    file
+}
+
+fn param_value<'a>(params: Option<&'a [(&'a str, &'a str)]>, wanted: &str) -> Option<&'a str> {
+    params?.iter().find_map(|(name, value)| {
+        (name.eq_ignore_ascii_case(wanted) && !value.is_empty()).then_some(*value)
+    })
+}
+
+fn bodystructure_filename<'a>(
+    common: &'a imap_proto::types::BodyContentCommon<'a>,
+) -> Option<&'a str> {
+    common
+        .disposition
+        .as_ref()
+        .and_then(|disposition| param_value(disposition.params.as_deref(), "filename"))
+        .or_else(|| param_value(common.ty.params.as_deref(), "name"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_imap_attachments(
+    account_id: &str,
+    remote_id: &str,
+    part: &imap_proto::types::BodyStructure<'_>,
+    path: &mut Vec<u32>,
+    depth: usize,
+    nodes: &mut usize,
+    files: &mut Vec<MailAttachment>,
+) -> MailResult<()> {
+    *nodes += 1;
+    if depth > 16 || *nodes > 128 || files.len() >= 128 {
+        return Err(MailError::ParseLimit);
+    }
+    match part {
+        imap_proto::types::BodyStructure::Multipart { bodies, .. } => {
+            for (index, child) in bodies.iter().enumerate() {
+                path.push(index as u32 + 1);
+                collect_imap_attachments(
+                    account_id,
+                    remote_id,
+                    child,
+                    path,
+                    depth + 1,
+                    nodes,
+                    files,
+                )?;
+                path.pop();
+            }
+        }
+        imap_proto::types::BodyStructure::Basic { common, other, .. }
+        | imap_proto::types::BodyStructure::Text { common, other, .. }
+        | imap_proto::types::BodyStructure::Message { common, other, .. } => {
+            if let Some(filename) = bodystructure_filename(common) {
+                if path.is_empty() {
+                    path.push(1);
+                }
+                let part_id = path
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let wire = u64::from(other.octets);
+                let size = if matches!(
+                    other.transfer_encoding,
+                    imap_proto::types::ContentEncoding::Base64
+                ) {
+                    (wire * 3).div_ceil(4)
+                } else {
+                    wire
+                };
+                files.push(imap_metadata_attachment(
+                    account_id,
+                    remote_id,
+                    &part_id,
+                    filename,
+                    &format!("{}/{}", common.ty.ty, common.ty.subtype),
+                    size,
+                ));
+            }
+            if let imap_proto::types::BodyStructure::Message { body, .. } = part {
+                path.push(1);
+                collect_imap_attachments(
+                    account_id,
+                    remote_id,
+                    body,
+                    path,
+                    depth + 1,
+                    nodes,
+                    files,
+                )?;
+                path.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lossy_header(value: Option<&[u8]>) -> String {
+    value
+        .map(|value| String::from_utf8_lossy(value).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn envelope_addresses(values: Option<&[imap_proto::types::Address<'_>]>) -> String {
+    values
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|address| {
+            let mailbox = lossy_header(address.mailbox);
+            let host = lossy_header(address.host);
+            if mailbox.is_empty() || host.is_empty() {
+                return None;
+            }
+            let email = format!("{mailbox}@{host}");
+            let name = lossy_header(address.name);
+            Some(if name.is_empty() {
+                email
+            } else {
+                format!("{name} <{email}>")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn imap_part_encoding(
+    part: &imap_proto::types::BodyStructure<'_>,
+    path: &mut Vec<u32>,
+    wanted: &str,
+) -> Option<imap_proto::types::ContentEncoding<'static>> {
+    match part {
+        imap_proto::types::BodyStructure::Multipart { bodies, .. } => {
+            for (index, child) in bodies.iter().enumerate() {
+                path.push(index as u32 + 1);
+                if let Some(found) = imap_part_encoding(child, path, wanted) {
+                    return Some(found);
+                }
+                path.pop();
+            }
+            None
+        }
+        imap_proto::types::BodyStructure::Basic { other, .. }
+        | imap_proto::types::BodyStructure::Text { other, .. }
+        | imap_proto::types::BodyStructure::Message { other, .. } => {
+            if path.is_empty() {
+                path.push(1);
+            }
+            let part_id = path
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            if part_id == wanted {
+                let encoding = match other.transfer_encoding {
+                    imap_proto::types::ContentEncoding::SevenBit => {
+                        imap_proto::types::ContentEncoding::SevenBit
+                    }
+                    imap_proto::types::ContentEncoding::EightBit => {
+                        imap_proto::types::ContentEncoding::EightBit
+                    }
+                    imap_proto::types::ContentEncoding::Binary => {
+                        imap_proto::types::ContentEncoding::Binary
+                    }
+                    imap_proto::types::ContentEncoding::Base64 => {
+                        imap_proto::types::ContentEncoding::Base64
+                    }
+                    imap_proto::types::ContentEncoding::QuotedPrintable => {
+                        imap_proto::types::ContentEncoding::QuotedPrintable
+                    }
+                    imap_proto::types::ContentEncoding::Other(_) => {
+                        imap_proto::types::ContentEncoding::Other("other")
+                    }
+                };
+                return Some(encoding);
+            }
+            if let imap_proto::types::BodyStructure::Message { body, .. } = part {
+                path.push(1);
+                let found = imap_part_encoding(body, path, wanted);
+                path.pop();
+                return found;
+            }
+            None
+        }
+    }
+}
+
+fn decode_imap_part(
+    bytes: &[u8],
+    encoding: &imap_proto::types::ContentEncoding<'_>,
+) -> MailResult<Vec<u8>> {
+    const ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+    let decoded = match encoding {
+        imap_proto::types::ContentEncoding::Base64 => {
+            mail_parser::decoders::base64::base64_decode(bytes).ok_or(MailError::Parse)?
+        }
+        imap_proto::types::ContentEncoding::QuotedPrintable => {
+            mail_parser::decoders::quoted_printable::quoted_printable_decode(bytes)
+                .ok_or(MailError::Parse)?
+        }
+        imap_proto::types::ContentEncoding::SevenBit
+        | imap_proto::types::ContentEncoding::EightBit
+        | imap_proto::types::ContentEncoding::Binary => bytes.to_vec(),
+        imap_proto::types::ContentEncoding::Other(_) => {
+            return Err(MailError::Unavailable(
+                "This attachment encoding is unsupported.".into(),
+            ));
+        }
+    };
+    if decoded.len() > ATTACHMENT_BYTES {
+        return Err(MailError::ParseLimit);
+    }
+    Ok(decoded)
+}
+
+fn imap_download_ids(mail: &Mail) -> MailResult<(u32, u32)> {
+    if let Some(mailbox) = &mail.mailbox {
+        let validity = mailbox
+            .uid_validity
+            .parse::<u32>()
+            .map_err(|_| MailError::InvalidInput("invalid IMAP UIDVALIDITY".into()))?;
+        let uid = u32::try_from(mailbox.uid)
+            .map_err(|_| MailError::InvalidInput("invalid IMAP UID".into()))?;
+        Ok((validity, uid))
+    } else if mail.archived {
+        Err(MailError::InvalidInput(
+            "Mailbox identity unavailable. Sync before downloading.".into(),
+        ))
+    } else {
+        remote_parts(mail)
+    }
+}
+
+fn recover_imap_metadata(
+    account: &StoredAccount,
+    remote_id: &str,
+    fetch: &imap::types::Fetch,
+) -> MailResult<Mail> {
+    let mut files = Vec::new();
+    let mut nodes = 0usize;
+    if let Some(structure) = fetch.bodystructure() {
+        collect_imap_attachments(
+            &account.account.id,
+            remote_id,
+            structure,
+            &mut Vec::new(),
+            0,
+            &mut nodes,
+            &mut files,
+        )?;
+    }
+    let envelope = fetch.envelope().ok_or(MailError::Parse)?;
+    let headers = vec![
+        (
+            "From".to_string(),
+            envelope_addresses(envelope.from.as_deref()),
+        ),
+        ("To".to_string(), envelope_addresses(envelope.to.as_deref())),
+        ("Cc".to_string(), envelope_addresses(envelope.cc.as_deref())),
+        (
+            "Reply-To".to_string(),
+            envelope_addresses(envelope.reply_to.as_deref()),
+        ),
+        ("Subject".to_string(), lossy_header(envelope.subject)),
+        ("Date".to_string(), lossy_header(envelope.date)),
+        ("Message-ID".to_string(), lossy_header(envelope.message_id)),
+        (
+            "In-Reply-To".to_string(),
+            lossy_header(envelope.in_reply_to),
+        ),
+    ];
+    let mut mail = parse_raw_message(
+        metadata_body_source_pairs(&headers).as_bytes(),
+        &account.account.id,
+        remote_id,
+        Some("received"),
+    )?;
+    mail.unread = !fetch
+        .flags()
+        .iter()
+        .any(|flag| matches!(flag, imap::types::Flag::Seen));
+    mail.body_unavailable = Some(true);
+    mail.attachments = Some(files);
+    mail.html = None;
+    mail.images = Some(Vec::new());
+    Ok(mail)
 }
 
 #[derive(Deserialize)]
@@ -2897,6 +3385,99 @@ mod tests {
         let mut digest = Sha256::new();
         digest.update(b"account-1:remote-1:gmail:part-1");
         assert_eq!(file.id, format!("{:x}", digest.finalize()));
+    }
+
+    #[test]
+    fn imap_attachment_part_decoding_handles_mime_transfer_encodings() {
+        assert_eq!(
+            decode_imap_part(b"aGVsbG8=", &imap_proto::types::ContentEncoding::Base64).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            decode_imap_part(
+                b"hello=20world",
+                &imap_proto::types::ContentEncoding::QuotedPrintable
+            )
+            .unwrap(),
+            b"hello world"
+        );
+        assert_eq!(
+            decode_imap_part(b"raw", &imap_proto::types::ContentEncoding::Binary).unwrap(),
+            b"raw"
+        );
+    }
+
+    #[test]
+    fn imap_metadata_recovery_builds_estimated_remote_part_records() {
+        use imap_proto::types::{
+            BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, ContentType,
+        };
+        fn common(
+            ty: &'static str,
+            subtype: &'static str,
+            name: Option<&'static str>,
+        ) -> BodyContentCommon<'static> {
+            BodyContentCommon {
+                ty: ContentType {
+                    ty,
+                    subtype,
+                    params: name.map(|name| vec![("name", name)]),
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            }
+        }
+        fn other(
+            encoding: ContentEncoding<'static>,
+            octets: u32,
+        ) -> BodyContentSinglePart<'static> {
+            BodyContentSinglePart {
+                id: None,
+                md5: None,
+                description: None,
+                transfer_encoding: encoding,
+                octets,
+            }
+        }
+        let structure = BodyStructure::Multipart {
+            common: common("multipart", "mixed", None),
+            bodies: vec![
+                BodyStructure::Text {
+                    common: common("text", "plain", None),
+                    other: other(ContentEncoding::SevenBit, 10),
+                    lines: 1,
+                    extension: None,
+                },
+                BodyStructure::Basic {
+                    common: common("application", "pdf", Some("est.pdf")),
+                    other: other(ContentEncoding::Base64, 101),
+                    extension: None,
+                },
+            ],
+            extension: None,
+        };
+        let mut files = Vec::new();
+        let mut nodes = 0;
+        collect_imap_attachments(
+            "account-1",
+            "remote-1",
+            &structure,
+            &mut Vec::new(),
+            0,
+            &mut nodes,
+            &mut files,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "est.pdf");
+        assert_eq!(files[0].remote_part.as_deref(), Some("2"));
+        assert_eq!(files[0].size, 76);
+        assert_eq!(files[0].size_is_estimate, Some(true));
+        assert_eq!(files[0].unavailable, Some(true));
+        let mut digest = Sha256::new();
+        digest.update(b"account-1:remote-1:imap:2");
+        assert_eq!(files[0].id, format!("{:x}", digest.finalize()));
     }
 
     #[test]
