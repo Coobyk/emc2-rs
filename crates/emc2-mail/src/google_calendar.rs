@@ -1,0 +1,644 @@
+//! Bounded Google Calendar read synchronization.
+
+use chrono::DateTime;
+use emc2_core::{
+    CalendarEvent, CalendarEventSource, CalendarPerson, CalendarResponse, GoogleCalendarConnection,
+    GoogleCalendarError, GoogleCalendarInfo, sha256_hex,
+};
+use serde::Deserialize;
+
+use crate::provider::GoogleOAuthConfig;
+use crate::{MailError, MailResult};
+use emc2_core::StoredAccount;
+
+const EVENTS_MAX: usize = 5000;
+const CALENDARS_MAX: usize = 500;
+const SELECTED_MAX: usize = 20;
+
+pub struct GoogleCalendarSyncOutcome {
+    pub calendars: Vec<GoogleCalendarInfo>,
+    pub selected_ids: Vec<String>,
+    pub events: Vec<CalendarEvent>,
+    pub synced_at: i64,
+}
+
+pub struct GoogleCalendarClient {
+    client: reqwest::Client,
+    oauth_config: GoogleOAuthConfig,
+}
+
+impl GoogleCalendarClient {
+    pub fn new(oauth_config: GoogleOAuthConfig) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            oauth_config,
+        }
+    }
+
+    async fn access_token(&self, account: &StoredAccount) -> MailResult<String> {
+        let refresh = account
+            .credentials
+            .refresh_token
+            .clone()
+            .ok_or_else(|| MailError::InvalidInput("missing Gmail refresh token".into()))?;
+        self.oauth_config
+            .validate()
+            .map_err(MailError::InvalidInput)?;
+        let mut form = vec![
+            ("client_id", self.oauth_config.client_id.clone()),
+            ("refresh_token", refresh),
+            ("grant_type", "refresh_token".into()),
+        ];
+        if let Some(secret) = &self.oauth_config.client_secret {
+            form.push(("client_secret", secret.clone()));
+        }
+        let response = self
+            .client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&form)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(calendar_error(status, "token exchange", &body));
+        }
+        #[derive(Deserialize)]
+        struct Token {
+            access_token: String,
+        }
+        Ok(response
+            .json::<Token>()
+            .await
+            .map_err(MailError::transport)?
+            .access_token)
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        url: &str,
+    ) -> MailResult<T> {
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(calendar_error(status, "calendar read", &body));
+        }
+        response.json().await.map_err(MailError::transport)
+    }
+
+    pub async fn sync(
+        &self,
+        account: &StoredAccount,
+        connection: &GoogleCalendarConnection,
+        from: &str,
+        to: &str,
+    ) -> MailResult<GoogleCalendarSyncOutcome> {
+        if !connection.access {
+            return Err(MailError::InvalidInput(
+                "Connect Google Calendar and grant calendar access first.".into(),
+            ));
+        }
+        let token = self.access_token(account).await?;
+        let mut calendars = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut calendars_complete = false;
+        for _ in 0..5 {
+            let mut url =
+                "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=100"
+                    .to_string();
+            if let Some(page) = &page_token {
+                url.push_str("&pageToken=");
+                url.push_str(&encode_query(page));
+            }
+            let page: ApiCalendarList = self.get_json(&token, &url).await?;
+            for item in page.items.unwrap_or_default() {
+                if let Some(id) = opaque_id(item.id)
+                    && item.deleted != Some(true)
+                    && !calendars
+                        .iter()
+                        .any(|entry: &GoogleCalendarInfo| entry.id == id)
+                {
+                    calendars.push(GoogleCalendarInfo {
+                        id,
+                        name: plain_text(
+                            item.summary_override
+                                .or(item.summary)
+                                .as_deref()
+                                .unwrap_or(""),
+                            300,
+                        )
+                        .unwrap_or_else(|| "Calendar".into()),
+                        selected: item.selected == Some(true) || item.primary == Some(true),
+                    });
+                }
+            }
+            if calendars.len() > CALENDARS_MAX {
+                return Err(MailError::rejected("Too many calendars"));
+            }
+            let next = page
+                .next_page_token
+                .and_then(|value| opaque_id(Some(value)));
+            if next.is_none() {
+                calendars_complete = true;
+                break;
+            }
+            if next == page_token {
+                return Err(MailError::rejected("Incomplete calendar list"));
+            }
+            page_token = next;
+        }
+        if !calendars_complete {
+            return Err(MailError::rejected("Incomplete calendar list"));
+        }
+        let selected_ids = match &connection.selected_ids {
+            Some(ids) => ids
+                .iter()
+                .filter(|id| calendars.iter().any(|calendar| calendar.id == **id))
+                .cloned()
+                .collect::<Vec<_>>(),
+            None => calendars
+                .iter()
+                .filter(|calendar| calendar.selected)
+                .take(SELECTED_MAX)
+                .map(|calendar| calendar.id.clone())
+                .collect(),
+        };
+        if selected_ids.len() > SELECTED_MAX {
+            return Err(MailError::rejected("Too many calendars"));
+        }
+
+        let mut events = Vec::new();
+        for calendar in calendars
+            .iter()
+            .filter(|calendar| selected_ids.contains(&calendar.id))
+        {
+            let mut page_token: Option<String> = None;
+            let mut events_complete = false;
+            for _ in 0..10 {
+                let mut url = format!(
+                    "https://www.googleapis.com/calendar/v3/calendars/{}/events?timeMin={}&timeMax={}&singleEvents=true&showDeleted=false&maxResults=250&maxAttendees=50",
+                    encode_query(&calendar.id),
+                    encode_query(from),
+                    encode_query(to)
+                );
+                if let Some(page) = &page_token {
+                    url.push_str("&pageToken=");
+                    url.push_str(&encode_query(page));
+                }
+                let page: ApiEvents = self.get_json(&token, &url).await?;
+                for item in page.items.unwrap_or_default() {
+                    if events.len() >= EVENTS_MAX {
+                        return Err(MailError::rejected("Too many events"));
+                    }
+                    if let Some(event) = google_event(&item, &account.account.id, calendar)
+                        && !events
+                            .iter()
+                            .any(|existing: &CalendarEvent| existing.id == event.id)
+                    {
+                        events.push(event);
+                    }
+                }
+                let next = page
+                    .next_page_token
+                    .and_then(|value| opaque_id(Some(value)));
+                if next.is_none() {
+                    events_complete = true;
+                    break;
+                }
+                if next == page_token {
+                    return Err(MailError::rejected("Incomplete events"));
+                }
+                page_token = next;
+            }
+            if !events_complete {
+                return Err(MailError::rejected("Incomplete events"));
+            }
+        }
+        events.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
+        Ok(GoogleCalendarSyncOutcome {
+            calendars,
+            selected_ids,
+            events,
+            synced_at: chrono::Utc::now().timestamp_millis(),
+        })
+    }
+}
+
+fn calendar_error(status: u16, action: &str, body: &str) -> MailError {
+    let detail = if body.len() <= 1000 { body } else { "" };
+    if matches!(status, 400 | 401 | 403 | 404 | 413 | 429) {
+        MailError::rejected(format!(
+            "Google Calendar {action} rejected with HTTP {status}: {detail}"
+        ))
+    } else {
+        MailError::Transport(format!(
+            "Google Calendar {action} failed with HTTP {status}"
+        ))
+    }
+}
+
+pub fn classify_calendar_error(error: &MailError) -> GoogleCalendarError {
+    match error {
+        MailError::Rejected(message)
+            if message.contains("accessNotConfigured") || message.contains("SERVICE_DISABLED") =>
+        {
+            GoogleCalendarError::ApiDisabled
+        }
+        MailError::Rejected(message)
+            if message.contains("HTTP 401")
+                || message.contains("HTTP 403")
+                || message.contains("invalid_grant")
+                || message.contains("invalid_token")
+                || message.contains("PERMISSION_DENIED") =>
+        {
+            GoogleCalendarError::NeedsConsent
+        }
+        _ => GoogleCalendarError::SyncFailed,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiCalendarList {
+    items: Option<Vec<ApiCalendar>>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiCalendar {
+    id: Option<String>,
+    summary: Option<String>,
+    summary_override: Option<String>,
+    selected: Option<bool>,
+    primary: Option<bool>,
+    deleted: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiEvents {
+    items: Option<Vec<ApiEvent>>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiEvent {
+    pub id: Option<String>,
+    pub status: Option<String>,
+    pub summary: Option<String>,
+    pub description: Option<String>,
+    pub location: Option<String>,
+    pub start: Option<ApiEventDateTime>,
+    pub end: Option<ApiEventDateTime>,
+    pub attendees: Option<Vec<ApiPerson>>,
+    pub organizer: Option<ApiPerson>,
+    pub hangout_link: Option<String>,
+    pub html_link: Option<String>,
+    pub conference_data: Option<ApiConferenceData>,
+    #[serde(rename = "iCalUID")]
+    pub i_cal_uid: Option<String>,
+    pub sequence: Option<u32>,
+    pub updated: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiEventDateTime {
+    pub date: Option<String>,
+    pub date_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiPerson {
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub response_status: Option<String>,
+    #[serde(rename = "self")]
+    pub self_person: Option<bool>,
+    pub organizer: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiConferenceData {
+    pub entry_points: Option<Vec<ApiEntryPoint>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiEntryPoint {
+    pub entry_point_type: Option<String>,
+    pub uri: Option<String>,
+}
+
+fn encode_query(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn opaque_id(value: Option<String>) -> Option<String> {
+    let value = value?;
+    (value.len() <= 1024
+        && !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>')))
+    .then_some(value)
+}
+
+fn plain_text(value: &str, limit: usize) -> Option<String> {
+    let lowered = value.get(..2048).unwrap_or(value).to_lowercase();
+    if lowered.contains("<script") || lowered.contains("<style") {
+        return None;
+    }
+    let mut output = String::new();
+    let mut tag = false;
+    for c in value.chars().take(20000) {
+        if tag {
+            if c == '>' {
+                tag = false;
+            }
+        } else if c == '<' {
+            tag = true;
+        } else {
+            output.push(c);
+        }
+    }
+    let output: String = output
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .take(limit)
+        .collect();
+    let output = emc2_core::decode_html_entities(output.trim())
+        .trim()
+        .to_string();
+    (!output.is_empty()).then_some(output)
+}
+
+fn https(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.len() > 2000 {
+        return None;
+    }
+    (value.starts_with("https://") && !value.chars().any(char::is_whitespace))
+        .then(|| value.to_string())
+}
+
+fn valid_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !value.chars().any(char::is_whitespace)
+        && value.len() <= 320
+}
+
+fn person(value: &ApiPerson) -> Option<CalendarPerson> {
+    let email = plain_text(value.email.as_deref()?, 320)?;
+    if !valid_email(&email) {
+        return None;
+    }
+    let response = match value.response_status.as_deref() {
+        Some("accepted") => Some(CalendarResponse::Accepted),
+        Some("tentative") => Some(CalendarResponse::Tentative),
+        Some("declined") => Some(CalendarResponse::Declined),
+        Some("needsAction") => Some(CalendarResponse::NeedsAction),
+        _ => None,
+    };
+    Some(CalendarPerson {
+        email,
+        name: value
+            .display_name
+            .as_deref()
+            .and_then(|value| plain_text(value, 200)),
+        response,
+        self_person: value.self_person.filter(|value| *value),
+        organizer: value.organizer.filter(|value| *value),
+    })
+}
+
+pub fn google_event(
+    value: &ApiEvent,
+    account_id: &str,
+    calendar: &GoogleCalendarInfo,
+) -> Option<CalendarEvent> {
+    let remote_id = opaque_id(value.id.clone())?;
+    if value.status.as_deref() == Some("cancelled") {
+        return None;
+    }
+    let start_value = value.start.as_ref()?;
+    let end_value = value.end.as_ref()?;
+    let all_day = start_value.date.is_some();
+    let start = if all_day {
+        start_value.date.clone()?
+    } else {
+        start_value.date_time.clone()?
+    };
+    let end = if all_day {
+        end_value.date.clone()?
+    } else {
+        end_value.date_time.clone()?
+    };
+    let valid_start = if all_day {
+        chrono::NaiveDate::parse_from_str(&start, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|d| {
+                chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(d, chrono::Utc)
+                    .timestamp_millis()
+            })
+    } else {
+        DateTime::parse_from_rfc3339(&start)
+            .ok()
+            .map(|value| value.timestamp_millis())
+    };
+    let valid_end = if all_day {
+        chrono::NaiveDate::parse_from_str(&end, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|d| {
+                chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(d, chrono::Utc)
+                    .timestamp_millis()
+            })
+    } else {
+        DateTime::parse_from_rfc3339(&end)
+            .ok()
+            .map(|value| value.timestamp_millis())
+    };
+    if valid_start
+        .zip(valid_end)
+        .is_none_or(|(start, end)| end <= start)
+    {
+        return None;
+    }
+    let attendees = value
+        .attendees
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .take(50)
+        .filter_map(person)
+        .collect::<Vec<_>>();
+    let organizer = value.organizer.as_ref().and_then(person).map(|p| p.email);
+    let my_response = attendees
+        .iter()
+        .find(|person| person.self_person == Some(true))
+        .and_then(|person| person.response);
+    let meet_link = https(value.hangout_link.as_deref()).or_else(|| {
+        value
+            .conference_data
+            .as_ref()?
+            .entry_points
+            .as_ref()?
+            .iter()
+            .find(|entry| entry.entry_point_type.as_deref() == Some("video"))
+            .and_then(|entry| https(entry.uri.as_deref()))
+    });
+    let id = format!(
+        "google:{}",
+        sha256_hex(
+            serde_json::to_string(&[account_id, &calendar.id, &remote_id])
+                .ok()?
+                .as_bytes(),
+        )
+    );
+    Some(CalendarEvent {
+        id,
+        source: CalendarEventSource::Google,
+        title: plain_text(value.summary.as_deref().unwrap_or(""), 300)
+            .unwrap_or_else(|| "Untitled event".into()),
+        start,
+        end,
+        all_day,
+        account_id: Some(account_id.into()),
+        location: value
+            .location
+            .as_deref()
+            .and_then(|value| plain_text(value, 300)),
+        description: value
+            .description
+            .as_deref()
+            .and_then(|value| plain_text(value, 5000)),
+        meet_link,
+        attendees,
+        source_mail_id: None,
+        remote_id: Some(remote_id),
+        calendar_id: Some(calendar.id.clone()),
+        calendar_name: Some(calendar.name.clone()),
+        color: None,
+        html_link: https(value.html_link.as_deref()),
+        my_response,
+        uid: opaque_id(value.i_cal_uid.clone()),
+        sequence: value.sequence,
+        organizer,
+        cancelled: None,
+        revision: 1,
+        updated_at: value
+            .updated
+            .as_deref()
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.timestamp_millis())
+            .unwrap_or(0),
+        work_session: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calendar() -> GoogleCalendarInfo {
+        GoogleCalendarInfo {
+            id: "primary".into(),
+            name: "Private calendar".into(),
+            selected: true,
+        }
+    }
+
+    fn event() -> ApiEvent {
+        serde_json::from_value(serde_json::json!({
+            "id":"remote-1","status":"confirmed","summary":"Planning",
+            "start":{"dateTime":"2026-11-10T10:00:00Z"},
+            "end":{"dateTime":"2026-11-10T11:00:00Z"},
+            "attendees":[{"email":"me@example.com","responseStatus":"accepted","self":true}],
+            "organizer":{"email":"boss@example.com"},
+            "iCalUID":"uid-1","sequence":2,"updated":"2026-11-01T10:00:00Z",
+            "htmlLink":"https://calendar.google.com/event"
+        }))
+        .expect("event fixture")
+    }
+
+    #[test]
+    fn google_event_preserves_identity_times_attendees_and_links() {
+        let converted = google_event(&event(), "acct", &calendar()).expect("event converts");
+        assert_eq!(converted.source, CalendarEventSource::Google);
+        assert!(converted.id.starts_with("google:"));
+        assert_eq!(converted.remote_id.as_deref(), Some("remote-1"));
+        assert_eq!(converted.my_response, Some(CalendarResponse::Accepted));
+        assert_eq!(converted.organizer.as_deref(), Some("boss@example.com"));
+        assert_eq!(converted.uid.as_deref(), Some("uid-1"));
+        assert_eq!(converted.sequence, Some(2));
+    }
+
+    #[test]
+    fn google_event_rejects_cancelled_bad_times_and_bad_attendees() {
+        let mut cancelled = event();
+        cancelled.status = Some("cancelled".into());
+        assert!(google_event(&cancelled, "acct", &calendar()).is_none());
+        let mut bad_end = event();
+        bad_end.end = Some(ApiEventDateTime {
+            date: None,
+            date_time: Some("2026-11-10T10:00:00Z".into()),
+        });
+        assert!(google_event(&bad_end, "acct", &calendar()).is_none());
+        let mut bad_attendee = event();
+        bad_attendee.attendees = Some(vec![ApiPerson {
+            email: Some("not-an-email".into()),
+            display_name: None,
+            response_status: Some("accepted".into()),
+            self_person: Some(true),
+            organizer: None,
+        }]);
+        let converted = google_event(&bad_attendee, "acct", &calendar()).expect("event converts");
+        assert!(converted.attendees.is_empty());
+        assert_eq!(converted.my_response, None);
+    }
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use super::*;
+
+    #[test]
+    fn api_disabled_takes_precedence_over_generic_forbidden() {
+        let error = MailError::rejected(
+            "Google Calendar calendar read rejected with HTTP 403: accessNotConfigured",
+        );
+        assert_eq!(
+            classify_calendar_error(&error),
+            GoogleCalendarError::ApiDisabled
+        );
+        let error = MailError::rejected(
+            "Google Calendar calendar read rejected with HTTP 403: PERMISSION_DENIED",
+        );
+        assert_eq!(
+            classify_calendar_error(&error),
+            GoogleCalendarError::NeedsConsent
+        );
+    }
+}

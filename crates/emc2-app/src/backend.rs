@@ -502,6 +502,7 @@ pub(crate) struct StateSnapshot {
     pub decisions: Vec<ProjectDecision>,
     pub calendar_events: Vec<CalendarEvent>,
     pub google_calendars: Vec<emc2_core::GoogleCalendarConnection>,
+    pub google_calendar_windows: Vec<emc2_core::GoogleCalendarWindow>,
     pub contacts: Vec<SavedContact>,
     pub recent_recipients: Vec<RecentRecipient>,
     pub proposals: Vec<AgentProposal>,
@@ -1490,6 +1491,15 @@ fn capture_state_snapshot(
     key_source: Option<KeySource>,
 ) -> Option<StateSnapshot> {
     let workspace = store.workspace().ok()?;
+    let mut calendar_events = store.list_calendar_events().ok()?;
+    let google_calendar_windows: Vec<emc2_core::GoogleCalendarWindow> =
+        store.list_records("googleCalendarWindow").ok()?;
+    for window in &google_calendar_windows {
+        if !window.stale {
+            calendar_events.extend(window.events.iter().cloned());
+        }
+    }
+    calendar_events.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
     Some(StateSnapshot {
         accounts: store
             .list_accounts()
@@ -1506,8 +1516,9 @@ fn capture_state_snapshot(
         commitments: workspace.commitments,
         projects: workspace.projects,
         decisions: workspace.decisions,
-        calendar_events: store.list_calendar_events().ok()?,
+        calendar_events,
         google_calendars: store.list_records("googleCalendar").ok()?,
+        google_calendar_windows,
         contacts: store.list_contacts().ok()?,
         recent_recipients: store.list_recent_recipients(None).ok()?,
         proposals: workspace.proposals,
@@ -1687,6 +1698,14 @@ impl BackendWorker {
                     self.start_gmail_oauth(Some(account.account.email), None, None, true);
                 }
                 Ok(())
+            }
+            BackendCommand::SyncGoogleCalendar {
+                account_id,
+                from,
+                to,
+            } => {
+                self.sync_google_calendar(&account_id, &from, &to).await;
+                return;
             }
             BackendCommand::CancelGmailOAuth => {
                 self.cancel_gmail_oauth();
@@ -2593,6 +2612,151 @@ impl BackendWorker {
         self.store.save_account(&stored).map_err(BackendError::from)
     }
 
+    async fn sync_google_calendar(&mut self, account_id: &str, from: &str, to: &str) {
+        let finish = |result: Result<usize, String>| match result {
+            Ok(count) => self.sink.notice(
+                ToastKind::Success,
+                format!("Google Calendar synced. {count} events cached."),
+            ),
+            Err(error) => self.sink.notice(ToastKind::Error, error),
+        };
+        let Some(account) = self.store.get_account(account_id).ok().flatten() else {
+            finish(Err("Choose a connected Gmail account.".into()));
+            return;
+        };
+        if account.account.provider != emc2_core::Provider::Gmail {
+            finish(Err("Choose a connected Gmail account.".into()));
+            return;
+        }
+        let connection: Option<emc2_core::GoogleCalendarConnection> = self
+            .store
+            .get_record("googleCalendar", account_id)
+            .ok()
+            .flatten();
+        let Some(connection) = connection else {
+            finish(Err(
+                "Connect Google Calendar and grant calendar access first.".into(),
+            ));
+            return;
+        };
+        let config = self
+            .store
+            .get_config()
+            .ok()
+            .and_then(|config| GoogleOAuthConfig::from_config(&config))
+            .or_else(GoogleOAuthConfig::from_env);
+        let Some(config) = config else {
+            finish(Err(
+                "Save your Google client ID and secret in Settings, Google and connections.".into(),
+            ));
+            return;
+        };
+        let client = emc2_mail::GoogleCalendarClient::new(config);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.sync(&account, &connection, from, to),
+        )
+        .await
+        .map_err(|_| MailError::Transport("Google Calendar sync timed out.".into()))
+        .and_then(|result| result);
+        match result {
+            Ok(outcome) => {
+                let count = outcome.events.len();
+                let save = self.store.with_transaction(|session| {
+                    let current_token = session
+                        .get_record::<StoredAccount>("account", account_id)?
+                        .and_then(|current| current.credentials.refresh_token);
+                    let current_generation = session
+                        .get_record::<emc2_core::GoogleCalendarConnection>(
+                            "googleCalendar",
+                            account_id,
+                        )?
+                        .map(|current| current.generation);
+                    if current_token != account.credentials.refresh_token
+                        || current_generation.as_deref() != Some(connection.generation.as_str())
+                    {
+                        return Err(StoreError::Conflict(
+                            "Google Calendar changed while syncing. Refresh before relying on cached events."
+                                .into(),
+                        ));
+                    }
+                    let window = emc2_core::GoogleCalendarWindow {
+                        account_id: account_id.into(),
+                        from: from.into(),
+                        to: to.into(),
+                        events: outcome.events,
+                        synced_at: outcome.synced_at,
+                        stale: false,
+                        error: None,
+                    };
+                    let window_id = emc2_core::google_calendar_window_id(account_id, from, to);
+                    session.put_record("googleCalendarWindow", &window_id, &window)?;
+                    session.put_record(
+                        "googleCalendar",
+                        account_id,
+                        &emc2_core::GoogleCalendarConnection {
+                            calendars: outcome.calendars,
+                            selected_ids: Some(outcome.selected_ids),
+                            error: None,
+                            ..connection.clone()
+                        },
+                    )?;
+                    let mut windows = Vec::new();
+                    for id in session.list_record_ids("googleCalendarWindow")? {
+                        if let Some(value) = session.get_record::<emc2_core::GoogleCalendarWindow>(
+                            "googleCalendarWindow",
+                            &id,
+                        )? && value.account_id == account_id
+                        {
+                            windows.push((id, value.synced_at));
+                        }
+                    }
+                    windows.sort_by_key(|(_, synced_at)| std::cmp::Reverse(*synced_at));
+                    for (id, _) in windows.into_iter().skip(6) {
+                        session.delete_record("googleCalendarWindow", &id)?;
+                    }
+                    Ok(())
+                });
+                finish(save.map(|_| count).map_err(|error| error.to_string()));
+            }
+            Err(error) => {
+                let failure = emc2_mail::classify_calendar_error(&error);
+                let _ = self.store.with_transaction(|session| {
+                    session.put_record(
+                        "googleCalendar",
+                        account_id,
+                        &emc2_core::GoogleCalendarConnection {
+                            access: if failure == emc2_core::GoogleCalendarError::NeedsConsent {
+                                false
+                            } else {
+                                connection.access
+                            },
+                            error: Some(failure),
+                            ..connection.clone()
+                        },
+                    )?;
+                    let window_id = emc2_core::google_calendar_window_id(account_id, from, to);
+                    if let Some(window) = session.get_record::<emc2_core::GoogleCalendarWindow>(
+                        "googleCalendarWindow",
+                        &window_id,
+                    )? {
+                        session.put_record(
+                            "googleCalendarWindow",
+                            &window_id,
+                            &emc2_core::GoogleCalendarWindow {
+                                stale: true,
+                                error: Some(failure),
+                                ..window
+                            },
+                        )?;
+                    }
+                    Ok(())
+                });
+                finish(Err(format!("Google Calendar sync failed. {error}")));
+            }
+        }
+    }
+
     fn remove_account(&mut self, id: &str) -> Result<(), BackendError> {
         self.cancel_gmail_oauth();
         let outbox = self.store.list_outbox()?;
@@ -2647,6 +2811,15 @@ impl BackendWorker {
                 }
             }
             session.delete_record("googleCalendar", id)?;
+            for window_id in session.list_record_ids("googleCalendarWindow")? {
+                if let Some(window) = session.get_record::<emc2_core::GoogleCalendarWindow>(
+                    "googleCalendarWindow",
+                    &window_id,
+                )? && window.account_id == id
+                {
+                    session.delete_record("googleCalendarWindow", &window_id)?;
+                }
+            }
             session.delete_record("coverage", id)?;
             for mut grant in session.list_records::<AgentGrant>("agent")? {
                 if grant.account_ids.iter().any(|account| account == id) {

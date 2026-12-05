@@ -561,6 +561,13 @@ impl StoreSession<'_, '_> {
     pub fn list_records<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, StoreError> {
         list_records_tx(self.tx, self.key, kind)
     }
+
+    pub fn list_record_ids(&self, kind: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.tx.prepare("SELECT id FROM records WHERE kind = ?")?;
+        let rows = statement.query_map(params![kind], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
 }
 
 /// Thread-safe handle to the encrypted SQLite store. Cloning shares the same
@@ -676,6 +683,14 @@ impl MailStore {
     pub fn list_records<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, StoreError> {
         let guard = lock(&self.conn)?;
         list_records_tx(&guard, &self.key, kind)
+    }
+
+    pub fn list_record_ids(&self, kind: &str) -> Result<Vec<String>, StoreError> {
+        let guard = lock(&self.conn)?;
+        let mut statement = guard.prepare("SELECT id FROM records WHERE kind = ?")?;
+        let rows = statement.query_map(params![kind], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn delete_kind(&self, kind: &str) -> Result<usize, StoreError> {

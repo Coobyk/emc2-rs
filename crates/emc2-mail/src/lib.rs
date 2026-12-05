@@ -8,6 +8,7 @@ pub mod agent_work;
 pub mod ai_sort;
 pub mod bimi;
 pub mod error;
+pub mod google_calendar;
 pub mod logos;
 pub mod mcp;
 pub mod mime;
@@ -17,6 +18,7 @@ pub mod unsubscribe;
 
 pub use actions::MailService;
 pub use error::{MailError, MailResult};
+pub use google_calendar::{GoogleCalendarClient, classify_calendar_error};
 pub use logos::{
     LogoImage, LogoStatus, LogoSummary, logo_domain_for_address, resolve_logo, sync_logos,
 };

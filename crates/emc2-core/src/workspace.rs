@@ -360,6 +360,27 @@ pub fn google_freebusy_access(scope: Option<&str>) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GoogleCalendarWindow {
+    pub account_id: String,
+    pub from: String,
+    pub to: String,
+    pub events: Vec<CalendarEvent>,
+    pub synced_at: i64,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<GoogleCalendarError>,
+}
+
+pub fn google_calendar_window_id(account_id: &str, from: &str, to: &str) -> String {
+    sha256_hex(
+        serde_json::to_string(&[account_id, from, to])
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {
     pub id: String,
     pub source: CalendarEventSource,

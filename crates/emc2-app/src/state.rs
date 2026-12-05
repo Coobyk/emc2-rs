@@ -1277,6 +1277,11 @@ pub enum BackendCommand {
     },
     SendOutboxNow(String),
     ConnectGoogleCalendar(String),
+    SyncGoogleCalendar {
+        account_id: String,
+        from: String,
+        to: String,
+    },
     ConnectAccount {
         provider: Provider,
         email: String,
@@ -1439,6 +1444,7 @@ pub struct AppState {
     pub decisions: Vec<ProjectDecision>,
     pub calendar_events: Vec<CalendarEvent>,
     pub google_calendars: Vec<emc2_core::GoogleCalendarConnection>,
+    pub google_calendar_windows: Vec<emc2_core::GoogleCalendarWindow>,
     pub contacts: Vec<SavedContact>,
     pub recent_recipients: Vec<RecentRecipient>,
     pub proposals: Vec<AgentProposal>,
@@ -1629,6 +1635,7 @@ impl AppState {
             decisions: Vec::new(),
             calendar_events: Vec::new(),
             google_calendars: Vec::new(),
+            google_calendar_windows: Vec::new(),
             contacts: Vec::new(),
             recent_recipients: Vec::new(),
             proposals: Vec::new(),

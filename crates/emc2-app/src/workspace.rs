@@ -1726,6 +1726,23 @@ fn make_local_session(state: &AppState) -> Option<CalendarEvent> {
     })
 }
 
+fn google_month_range(month_year: (i32, u32)) -> (String, String) {
+    let (year, month) = month_year;
+    let start = chrono::NaiveDate::from_ymd_opt(year, month, 1).expect("valid calendar month");
+    let (next_year, next_month) = shift_month(month_year, 1);
+    let end =
+        chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1).expect("valid calendar month");
+    let local_start = chrono::Local
+        .from_local_datetime(&start.and_hms_opt(0, 0, 0).expect("midnight"))
+        .single()
+        .expect("midnight exists");
+    let local_end = chrono::Local
+        .from_local_datetime(&end.and_hms_opt(0, 0, 0).expect("midnight"))
+        .single()
+        .expect("midnight exists");
+    (local_start.to_rfc3339(), local_end.to_rfc3339())
+}
+
 fn google_calendar_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let accounts: Vec<_> = state
         .accounts
@@ -1801,6 +1818,25 @@ fn google_calendar_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
                 .key(format!("connect-google-calendar-{}", account.id)),
             );
         }
+        if connection.is_some_and(|value| value.access) {
+            let (from, to) = google_month_range(state.calendar_month_year);
+            let sync_account = account.id.clone();
+            row_el = row_el.child(
+                Button::new("Sync")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        s.pending_commands.push(BackendCommand::SyncGoogleCalendar {
+                            account_id: sync_account.clone(),
+                            from: from.clone(),
+                            to: to.clone(),
+                        });
+                        s.status_note = Some("Syncing Google Calendar…".into());
+                    })
+                    .build(kit)
+                    .key(format!("sync-google-calendar-{}", account.id)),
+            );
+        }
         section = section.child(row_el);
         if !state.google_configured {
             section = section.child(faint(
@@ -1819,6 +1855,21 @@ fn google_calendar_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El
                 "Reconnect and grant both calendar permissions. Gmail reconnect can remove calendar access.",
                 theme,
             ));
+        }
+        let (from, to) = google_month_range(state.calendar_month_year);
+        if let Some(window) = state.google_calendar_windows.iter().find(|window| {
+            window.account_id == account.id && window.from == from && window.to == to
+        }) {
+            section = section.child(faint(
+                if window.stale {
+                    "Cached Google events are stale."
+                } else {
+                    "Cached coverage"
+                },
+                theme,
+            ));
+        } else if connection.is_some_and(|value| value.access) {
+            section = section.child(faint("No synced events for this month.", theme));
         }
     }
     section
@@ -2553,6 +2604,31 @@ mod tests {
             rt.state.google_calendar_connect_pending.as_deref(),
             Some(account.as_str())
         );
+
+        rt.update(|state, _| {
+            state.google_calendar_connect_pending = None;
+            state
+                .google_calendars
+                .push(emc2_core::GoogleCalendarConnection {
+                    account_id: account.clone(),
+                    access: true,
+                    free_busy_access: true,
+                    generation: "synthetic".into(),
+                    calendars: Vec::new(),
+                    selected_ids: None,
+                    error: None,
+                });
+        });
+        rt.frame(0.0);
+        let sync_key = format!("sync-google-calendar-{account}");
+        let (x, y) = rt.find(&sync_key).expect("sync button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SyncGoogleCalendar { account_id: id, .. } if id == &account
+        )));
     }
 
     #[test]
