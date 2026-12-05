@@ -1,9 +1,8 @@
 use rune::{Color, El, FileDialogOptions, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
-use super::{
-    card, description_text, error_text, label_text, segmented, setting_row, switch_control,
-};
+use super::{error_text, segmented, setting_row, switch_control};
+use crate::dialogs::dialog_frame_with_close;
 use crate::state::{AppState, CustomThemeEditorState, CustomThemeImportState};
 use crate::theme::Emc2Theme;
 
@@ -77,6 +76,8 @@ fn new_editor_for_state(
 
 fn open_editor(state: &mut AppState, editor: CustomThemeEditorState) {
     state.custom_theme_editor = Some(editor);
+    state.custom_theme_import = None;
+    state.custom_theme_delete = None;
     state.custom_theme_feedback = None;
     refresh_preview(state);
 }
@@ -125,7 +126,6 @@ fn save_editor(state: &mut AppState) {
                 state.theme.custom_themes.push(custom.clone());
             }
             state.theme.selected_custom_theme = Some(custom.id.clone());
-            state.custom_theme_feedback = Some(format!("{} is now your theme.", custom.name));
             cancel_editor(state);
         }
         Err(error) => {
@@ -224,27 +224,12 @@ fn editor_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
     let mut panel = col()
         .key("custom-theme-editor")
         .w_full()
-        .padding(12.0)
+        .padding(20.0)
         .gap(8.0)
-        .radius(8.0)
-        .fill(theme.raised)
-        .border(1.0, theme.line)
-        .child(label_text(
-            if editor.id.is_some() {
-                "Edit custom theme"
-            } else {
-                "New custom theme"
-            },
-            theme,
-        ))
-        .child(description_text(
-            "Changes preview immediately. Cancel restores the previous appearance.",
-            theme,
-        ))
         .child(setting_row(
             "custom-theme-name-row",
             theme,
-            "Theme name",
+            "Name",
             "1 to 48 characters.",
             TextInput::new(&editor.name)
                 .label("Theme name")
@@ -264,7 +249,7 @@ fn editor_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
         .child(setting_row(
             "custom-theme-scheme-row",
             theme,
-            "Palette",
+            "Edit palette",
             "Edit the dark or light palette.",
             segmented(
                 kit,
@@ -283,7 +268,7 @@ fn editor_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
         .child(setting_row(
             "custom-theme-advanced-row",
             theme,
-            "Advanced palette",
+            "Advanced colors",
             "Simple mode derives the full palette from canvas and accent.",
             switch_control(
                 kit,
@@ -321,20 +306,20 @@ fn editor_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
             .gap(8.0)
             .center_y()
             .child(
-                Button::new("Save theme")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(save_editor)
-                    .build(kit)
-                    .key("save-custom-theme-button"),
-            )
-            .child(
                 Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
                     .on_press(cancel_editor)
                     .build(kit)
                     .key("cancel-custom-theme-button"),
+            )
+            .child(
+                Button::new("Save theme")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
+                    .on_press(save_editor)
+                    .build(kit)
+                    .key("save-custom-theme-button"),
             ),
     );
     Some(panel)
@@ -396,7 +381,6 @@ fn save_imported_theme(
     emc2_core::validate_custom_theme(&mut theme).map_err(str::to_string)?;
     state.theme.selected_custom_theme = Some(theme.id.clone());
     state.theme.custom_themes.push(theme.clone());
-    state.custom_theme_feedback = Some(format!("{} is now your theme.", theme.name));
     Ok(())
 }
 
@@ -429,16 +413,14 @@ fn import_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
     let mut panel = col()
         .key("custom-theme-import")
         .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(8.0)
-        .fill(theme.raised)
-        .border(1.0, theme.line)
-        .child(label_text("Import theme", theme))
-        .child(description_text(
-            "Import a theme from a JSON file or pasted text.",
-            theme,
-        ))
+        .padding(20.0)
+        .gap(10.0)
+        .child(
+            text("Import a theme from a JSON file or pasted text.")
+                .font(TextStyle::new(12.5, 400.0).lh(20.0))
+                .color(theme.text_secondary)
+                .wrap(),
+        )
         .child(setting_row(
             "custom-theme-import-file-row",
             theme,
@@ -480,21 +462,21 @@ fn import_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
             .gap(8.0)
             .center_y()
             .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(cancel_import_theme)
+                    .build(kit)
+                    .key("cancel-theme-import-button"),
+            )
+            .child(
                 Button::new("Import theme")
                     .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .disabled(import.text.text.trim().is_empty())
                     .on_press(import_pasted_theme)
                     .build(kit)
                     .key("import-pasted-theme-button"),
-            )
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(cancel_import_theme)
-                    .build(kit)
-                    .key("cancel-theme-import-button"),
             ),
     );
     Some(panel)
@@ -534,7 +516,8 @@ fn export_theme(id: String) -> impl Fn(&mut AppState, &mut rune::Tx) {
             return;
         };
         let Ok(contents) = emc2_core::serialize_theme_file(&theme) else {
-            state.custom_theme_feedback = Some("The theme could not be exported.".into());
+            state.custom_theme_feedback =
+                Some("This theme could not be exported. Try again.".into());
             return;
         };
         let file_name = format!("{}.emc2-theme.json", theme_export_slug(&theme.name));
@@ -546,9 +529,10 @@ fn export_theme(id: String) -> impl Fn(&mut AppState, &mut rune::Tx) {
         .filter("Emc² theme", &[THEME_FILE_EXTENSION]);
         tx.save_file::<AppState>(options, move |state, result, _| match result {
             Ok(Some(path)) => match std::fs::write(&path, &contents) {
-                Ok(()) => state.custom_theme_feedback = Some("Theme exported.".into()),
-                Err(error) => {
-                    state.custom_theme_feedback = Some(format!("Theme export failed: {error}"))
+                Ok(()) => {}
+                Err(_error) => {
+                    state.custom_theme_feedback =
+                        Some("This theme could not be exported. Try again.".into())
                 }
             },
             Ok(None) => {}
@@ -560,176 +544,110 @@ fn export_theme(id: String) -> impl Fn(&mut AppState, &mut rune::Tx) {
     }
 }
 
-fn library_row(
-    state: &AppState,
-    theme: &Emc2Theme,
-    kit: &Kit,
-    custom: &emc2_core::CustomTheme,
-) -> El {
-    let selected = state.theme.selected_custom_theme.as_ref() == Some(&custom.id);
-    let confirming = state.custom_theme_delete.as_ref() == Some(&custom.id);
-    let palette = if theme.is_dark {
-        &custom.palettes.dark
-    } else {
-        &custom.palettes.light
-    };
-    let swatches = row()
-        .key("custom-theme-swatches")
-        .gap(3.0)
-        .child(
-            el().key("swatch-canvas")
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .fill(color(&palette.canvas))
-                .border(1.0, theme.line),
-        )
-        .child(
-            el().key("swatch-surface")
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .fill(color(&palette.surface))
-                .border(1.0, theme.line),
-        )
-        .child(
-            el().key("swatch-accent")
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .fill(color(&palette.accent))
-                .border(1.0, theme.line),
-        );
-    let actions = row()
-        .key("custom-theme-actions")
-        .gap(6.0)
-        .center_y()
-        .child(
-            Button::new("Edit")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press({
-                    let custom = custom.clone();
-                    move |s: &mut AppState| {
-                        open_editor(s, CustomThemeEditorState::from_theme(&custom))
-                    }
-                })
-                .build(kit)
-                .key("edit-custom-theme"),
-        )
-        .child(
-            Button::new("Duplicate")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES)
-                .on_press({
-                    let custom = custom.clone();
-                    move |s: &mut AppState| {
-                        open_editor(s, new_editor_for_state(s, Some(&custom)));
-                    }
-                })
-                .build(kit)
-                .key("duplicate-custom-theme"),
-        )
-        .child(
-            Button::new("Export")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(export_theme(custom.id.clone()))
-                .build(kit)
-                .key("export-custom-theme"),
-        )
-        .child(
-            Button::new(if confirming {
-                "Confirm delete"
-            } else {
-                "Delete"
-            })
-            .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Small)
-            .on_press({
-                let id = custom.id.clone();
-                move |s: &mut AppState| {
-                    if s.custom_theme_delete.as_ref() == Some(&id) {
-                        s.theme.custom_themes.retain(|theme| theme.id != id);
-                        if s.theme.selected_custom_theme.as_ref() == Some(&id) {
-                            s.theme.selected_custom_theme = None;
-                            s.theme.preset = crate::theme::ThemePreset::Graphite;
-                        }
-                        s.custom_theme_delete = None;
-                        s.custom_theme_feedback = Some("Custom theme deleted.".into());
-                    } else {
-                        s.custom_theme_delete = Some(id.clone());
-                        s.custom_theme_feedback =
-                            Some("Press Confirm delete to remove this theme.".into());
-                    }
-                }
-            })
-            .build(kit)
-            .key("delete-custom-theme"),
-        );
-    row()
-        .key(format!("custom-theme-row-{}", custom.id))
-        .w_full()
-        .min_h(44.0)
-        .center_y()
-        .gap(12.0)
-        .child(swatches)
-        .child(
-            col()
-                .key("custom-theme-copy")
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(custom.name.clone())
-                        .font(TextStyle::new(13.0, 550.0).lh(17.0))
-                        .color(theme.text)
-                        .wrap(),
-                )
-                .child(description_text(
-                    if selected {
-                        "Active custom theme"
-                    } else {
-                        "Saved custom theme"
-                    },
-                    theme,
-                )),
-        )
-        .child(actions)
+fn create_theme(state: &mut AppState) {
+    let editor = new_editor_for_state(
+        state,
+        state.theme.selected_custom_theme.as_ref().and_then(|id| {
+            state
+                .theme
+                .custom_themes
+                .iter()
+                .find(|theme| &theme.id == id)
+        }),
+    );
+    open_editor(state, editor);
 }
 
-pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
-    let mut rows = Vec::new();
-    if let Some(custom) = state.theme.selected_custom_theme.as_ref().and_then(|id| {
+fn open_import(state: &mut AppState) {
+    state.custom_theme_editor = None;
+    state.theme.preview_palette = None;
+    state.custom_theme_delete = None;
+    state.custom_theme_import = Some(CustomThemeImportState::default());
+}
+
+fn open_delete(id: String) -> impl Fn(&mut AppState) {
+    move |state| {
+        state.custom_theme_editor = None;
+        state.theme.preview_palette = None;
+        state.custom_theme_import = None;
+        state.custom_theme_delete = Some(id.clone());
+    }
+}
+
+fn selected_theme_actions(state: &AppState, kit: &Kit) -> Option<El> {
+    let selected = state.theme.selected_custom_theme.as_ref().and_then(|id| {
         state
             .theme
             .custom_themes
             .iter()
-            .find(|theme| &theme.id == id)
-    }) {
-        rows.push(library_row(state, theme, kit, custom));
-    }
-    rows.push(setting_row(
-        "custom-theme-create-row",
-        theme,
-        "Theme library",
-        "Up to 32 themes can be saved locally.",
+            .find(|theme| theme.id == *id)
+    })?;
+    let full = state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES;
+    let source = selected.clone();
+    let duplicate = selected.clone();
+    Some(
         row()
-            .key("custom-theme-library-actions")
+            .key("selected-theme-actions")
+            .w_full()
             .gap(8.0)
             .center_y()
+            .flex_wrap()
+            .label("Selected theme actions")
+            .child(
+                Button::new("Edit theme")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        open_editor(s, CustomThemeEditorState::from_theme(&source));
+                    })
+                    .build(kit)
+                    .key("edit-custom-theme"),
+            )
+            .child(
+                Button::new("Duplicate theme")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(full)
+                    .on_press(move |s: &mut AppState| {
+                        open_editor(s, new_editor_for_state(s, Some(&duplicate)));
+                    })
+                    .build(kit)
+                    .key("duplicate-custom-theme"),
+            )
+            .child(
+                Button::new("Export theme")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(export_theme(selected.id.clone()))
+                    .build(kit)
+                    .key("export-custom-theme"),
+            )
+            .child(
+                Button::new("Delete theme")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(open_delete(selected.id.clone()))
+                    .build(kit)
+                    .key("delete-custom-theme"),
+            ),
+    )
+}
+
+pub(crate) fn theme_library_rows(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> {
+    let full = state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES;
+    let mut rows = vec![
+        row()
+            .key("custom-theme-library-actions")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
             .child(
                 Button::new("Create theme")
-                    .variant(ButtonVariant::Submit)
+                    .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .disabled(state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES)
-                    .on_press(|s: &mut AppState| {
-                        let editor = new_editor_for_state(
-                            s,
-                            s.theme.selected_custom_theme.as_ref().and_then(|id| {
-                                s.theme.custom_themes.iter().find(|theme| &theme.id == id)
-                            }),
-                        );
-                        open_editor(s, editor);
-                    })
+                    .disabled(full)
+                    .on_press(create_theme)
                     .build(kit)
                     .key("new-custom-theme-button"),
             )
@@ -737,14 +655,25 @@ pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) 
                 Button::new("Import theme")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .disabled(state.theme.custom_themes.len() >= emc2_core::MAX_CUSTOM_THEMES)
-                    .on_press(|s: &mut AppState| {
-                        s.custom_theme_import = Some(CustomThemeImportState::default());
-                    })
+                    .disabled(full)
+                    .on_press(open_import)
                     .build(kit)
                     .key("import-custom-theme-button"),
             ),
-    ));
+    ];
+    if full {
+        rows.push(
+            row().key("custom-theme-full-note").w_full().child(
+                text("32 custom themes saved. Delete one to make room.")
+                    .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                    .color(theme.text_secondary)
+                    .wrap(),
+            ),
+        );
+    }
+    if let Some(actions) = selected_theme_actions(state, kit) {
+        rows.push(actions);
+    }
     if let Some(feedback) = &state.custom_theme_feedback {
         rows.push(
             row()
@@ -760,17 +689,114 @@ pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) 
                 ),
         );
     }
-    if let Some(import) = import_panel(state, theme, kit) {
-        rows.push(import);
+    rows
+}
+
+fn cancel_delete_theme(state: &mut AppState) {
+    state.custom_theme_delete = None;
+}
+
+fn confirm_delete_theme(state: &mut AppState) {
+    let Some(id) = state.custom_theme_delete.take() else {
+        return;
+    };
+    state.theme.custom_themes.retain(|theme| theme.id != id);
+    if state.theme.selected_custom_theme.as_ref() == Some(&id) {
+        state.theme.selected_custom_theme = None;
+        state.theme.preset = crate::theme::ThemePreset::Graphite;
     }
-    if let Some(editor) = editor_panel(state, theme, kit) {
-        rows.push(editor);
+}
+
+fn delete_theme_body(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
+    let id = state.custom_theme_delete.as_ref()?;
+    if !state
+        .theme
+        .custom_themes
+        .iter()
+        .any(|custom| &custom.id == id)
+    {
+        return None;
     }
-    card(
-        "custom-theme-library-card",
-        theme,
-        "Theme library",
-        "Create or import themes here; edit, duplicate, export and delete apply to the selected custom theme.",
-        rows,
+    Some(
+        col()
+            .key("delete-theme-body")
+            .w_full()
+            .padding(20.0)
+            .gap(14.0)
+            .child(
+                text("Delete this custom theme from this device? The app will use the Graphite theme.")
+                    .font(TextStyle::new(12.5, 400.0).lh(20.0))
+                    .color(theme.text_secondary)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .key("delete-theme-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Regular)
+                            .on_press(cancel_delete_theme)
+                            .build(kit)
+                            .key("cancel-delete-theme-button"),
+                    )
+                    .child(
+                        Button::new("Delete theme")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Regular)
+                            .on_press(confirm_delete_theme)
+                            .build(kit)
+                            .key("confirm-delete-theme-button"),
+                    ),
+            ),
     )
+}
+
+pub(crate) fn view_theme_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> {
+    let mut overlays = Vec::new();
+    if let Some(editor) = editor_panel(state, theme, kit) {
+        let editing = state
+            .custom_theme_editor
+            .as_ref()
+            .is_some_and(|editor| editor.id.is_some());
+        overlays.push(dialog_frame_with_close(
+            "theme-editor-dialog",
+            if editing {
+                "Edit theme"
+            } else {
+                "Create theme"
+            },
+            540.0,
+            theme,
+            kit,
+            cancel_editor,
+            editor,
+        ));
+    }
+    if let Some(import) = import_panel(state, theme, kit) {
+        overlays.push(dialog_frame_with_close(
+            "theme-import-dialog",
+            "Import theme",
+            540.0,
+            theme,
+            kit,
+            cancel_import_theme,
+            import,
+        ));
+    }
+    if let Some(delete) = delete_theme_body(state, theme, kit) {
+        overlays.push(dialog_frame_with_close(
+            "theme-delete-dialog",
+            "Delete theme",
+            540.0,
+            theme,
+            kit,
+            cancel_delete_theme,
+            delete,
+        ));
+    }
+    overlays
 }

@@ -119,8 +119,9 @@ still require current test receipts before being claimed for a change:
   Viewport edges, Reading pane and Reader toolbar choices.
   Built-in and custom themes are presented in a preview radio grid with wrapping
   arrow/Home/End keyboard selection.
-  Editing, duplication, export and deletion apply to the selected custom theme,
-  matching the original selected-theme action model.
+  Editing, duplication, export and deletion apply to the selected custom theme
+  and use modal editor/import/delete dialogs, matching the original interaction
+  structure.
 - Inbox autopilot is implemented in Rust. It is off by default, runs only
   after classification for mail first seen after the initial import, handles
   only lowest-relevance automated mail in explicitly enabled non-Primary

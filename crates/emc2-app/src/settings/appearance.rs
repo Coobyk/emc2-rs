@@ -1,7 +1,7 @@
 use rune::{Color, El, Key, TextStyle, col, el, row, text};
 use rune_kit::{Kit, Slider};
 
-use super::theme_editor::custom_theme_card;
+use super::theme_editor::theme_library_rows;
 use super::{card, integration_note, segmented, setting_row, switch_control};
 use crate::state::{AppState, FrameInset, ReaderToolbarMode, ReadingLayout};
 use crate::theme::{
@@ -299,6 +299,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         ),
         theme_chooser(state, theme),
     ];
+    theme_rows.extend(theme_library_rows(state, theme, kit));
     if state.theme.selected_custom_theme.is_none() {
         theme_rows.push(setting_row(
             "accent-row",
@@ -320,7 +321,6 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
             "Choose the application theme and accent color.",
             theme_rows,
         ))
-        .child(custom_theme_card(state, theme, kit))
         .child(card(
             "appearance-layout-card",
             theme,
@@ -518,6 +518,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
 #[cfg(test)]
 mod tests {
     use super::appearance_section;
+    use crate::settings::theme_editor::view_theme_overlays;
     use crate::state::{
         AppState, CustomThemeEditorState, CustomThemeImportState, ShellPreferenceStore,
     };
@@ -527,7 +528,10 @@ mod tests {
     fn appearance_test_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         let theme = Emc2Theme::resolve(&state.theme, true);
         let kit = theme.to_kit();
-        appearance_section(state, &theme, &kit)
+        rune_kit::root(
+            appearance_section(state, &theme, &kit),
+            view_theme_overlays(state, &theme, &kit),
+        )
     }
 
     fn runtime_with_state_height(state: AppState, height: f32) -> rune::Runtime<AppState> {
@@ -599,7 +603,7 @@ mod tests {
             "font-scale",
             "reduced-motion-switch",
             "reader-toolbar-mode",
-            "custom-theme-library-card",
+            "custom-theme-library-actions",
             "new-custom-theme-button",
             "import-custom-theme-button",
             "appearance-material-support-gap",
@@ -618,9 +622,6 @@ mod tests {
                 .iter()
                 .any(|text| text == "User-authored custom themes are not implemented.")
         );
-        assert!(texts.iter().any(|text| {
-            text.contains("edit, duplicate, export and delete apply to the selected custom theme")
-        }));
         assert!(
             !texts
                 .iter()
@@ -686,6 +687,7 @@ mod tests {
         state.custom_theme_editor = Some(editor);
         let mut rt = runtime_with_state(state);
         rt.frame(0.0);
+        assert_key(&rt, "theme-editor-dialog");
         assert_key(&rt, "custom-theme-editor");
         click_key(&mut rt, "save-custom-theme-button");
         assert_eq!(rt.state.theme.custom_themes.len(), 1);
@@ -722,6 +724,7 @@ mod tests {
         });
         let mut rt = runtime_with_state_height(state, 3200.0);
         rt.frame(0.0);
+        assert_key(&rt, "theme-import-dialog");
         assert_key(&rt, "custom-theme-import");
         assert_key(&rt, "custom-theme-import-json-input");
         click_key(&mut rt, "import-pasted-theme-button");
@@ -750,6 +753,45 @@ mod tests {
         );
         click_key(&mut rt, "cancel-theme-import-button");
         assert!(rt.state.custom_theme_import.is_none());
+    }
+
+    #[test]
+    fn delete_theme_uses_modal_cancel_and_confirm() {
+        let mut state = AppState::demo();
+        let custom = emc2_core::CustomTheme {
+            id: format!("custom:{}", uuid::Uuid::new_v4()),
+            name: "Delete me".into(),
+            palettes: emc2_core::ThemePalettes {
+                dark: emc2_core::generate_palette(
+                    "#101014",
+                    "#286cf2",
+                    emc2_core::ThemeScheme::Dark,
+                ),
+                light: emc2_core::generate_palette(
+                    "#ffffff",
+                    "#286cf2",
+                    emc2_core::ThemeScheme::Light,
+                ),
+            },
+        };
+        let id = custom.id.clone();
+        state.theme.custom_themes = vec![custom];
+        state.theme.selected_custom_theme = Some(id.clone());
+        state.custom_theme_delete = Some(id);
+        let mut rt = runtime_with_state(state);
+        rt.frame(0.0);
+        assert_key(&rt, "theme-delete-dialog");
+        click_key(&mut rt, "cancel-delete-theme-button");
+        assert!(rt.state.custom_theme_delete.is_none());
+        assert_eq!(rt.state.theme.custom_themes.len(), 1);
+        rt.update(|state, _| {
+            state.custom_theme_delete = state.theme.selected_custom_theme.clone();
+        });
+        rt.frame(0.0);
+        click_key(&mut rt, "confirm-delete-theme-button");
+        assert!(rt.state.theme.custom_themes.is_empty());
+        assert!(rt.state.theme.selected_custom_theme.is_none());
+        assert_eq!(rt.state.theme.preset, crate::theme::ThemePreset::Graphite);
     }
 
     #[test]

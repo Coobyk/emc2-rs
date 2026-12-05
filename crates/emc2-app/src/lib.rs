@@ -206,6 +206,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         overlays.push(settings_overlay(state, &theme, &kit, section));
     }
     overlays.extend(dialogs::view_overlays(state, &theme, &kit));
+    overlays.extend(settings::theme_editor::view_theme_overlays(
+        state, &theme, &kit,
+    ));
     rune_kit::root(base, overlays)
 }
 

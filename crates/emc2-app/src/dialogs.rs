@@ -90,23 +90,24 @@ fn text_button(
         .key(key)
 }
 
-fn close_button(key: &'static str, kit: &Kit) -> El {
+fn close_button_with_close(key: &'static str, kit: &Kit, close: fn(&mut AppState)) -> El {
     IconButton::new(&icons::CLOSE)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .label("Close")
         .help("Close")
-        .on_press(close_dialog)
+        .on_press(close)
         .build(kit)
         .key(key)
 }
 
-fn dialog_frame(
+pub(crate) fn dialog_frame_with_close(
     key: &'static str,
     title: &'static str,
     width: f32,
     theme: &Emc2Theme,
     kit: &Kit,
+    close: fn(&mut AppState),
     body: El,
 ) -> El {
     let panel = col()
@@ -143,10 +144,10 @@ fn dialog_frame(
                         .shrink()
                         .truncate(),
                 )
-                .child(close_button("dialog-close", kit)),
+                .child(close_button_with_close("dialog-close", kit, close)),
         )
         .child(body)
-        .modal(true, close_dialog);
+        .modal(true, close);
 
     el().key(format!("{key}-overlay"))
         .absolute(0.0, 0.0)
@@ -169,6 +170,17 @@ fn dialog_frame(
                 .center()
                 .child(panel),
         )
+}
+
+fn dialog_frame(
+    key: &'static str,
+    title: &'static str,
+    width: f32,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    body: El,
+) -> El {
+    dialog_frame_with_close(key, title, width, theme, kit, close_dialog, body)
 }
 
 fn input_field(

@@ -12,7 +12,7 @@ mod notifications;
 mod phone;
 mod privacy;
 mod sorting;
-mod theme_editor;
+pub(crate) mod theme_editor;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -753,7 +753,7 @@ mod tests {
             "font-scale",
             "reduced-motion-switch",
             "reader-toolbar-mode",
-            "custom-theme-library-card",
+            "custom-theme-library-actions",
         ] {
             assert_key(&mut rt, key);
         }
