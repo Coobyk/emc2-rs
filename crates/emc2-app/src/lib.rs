@@ -821,6 +821,16 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 );
             }
         },
+        BackendEvent::EventInvitationFinished(result) => match result {
+            Ok(draft) => {
+                state.compose = Some(ComposeState::from_draft(&draft));
+                state.status_note =
+                    Some("Draft prepared. Review it and press Send to notify attendees.".into());
+            }
+            Err(error) => {
+                push_backend_toast(state, ToastKind::Error, error);
+            }
+        },
         BackendEvent::InvitationReplyFinished(result) => match result {
             Ok(draft) => {
                 state.compose = Some(ComposeState::from_draft(&draft));

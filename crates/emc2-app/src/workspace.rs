@@ -2,10 +2,10 @@ use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use emc2_core::{
     AgentAction, AgentApprovalContext, AgentProposalPayload, AgentProposalStatus,
     CalendarEntryItem, CalendarEvent, CalendarEventSource, CalendarResponse, Commitment,
-    CommitmentPatch, CommitmentStatus, LOCAL_EVIDENCE_CAVEAT, MAX_CONTACT_FILE_BYTES,
-    MAX_SAVED_CONTACTS_PER_ACCOUNT, WorkSession, WorkSessionStatus, apply_commitment_patch,
-    assess_agent_proposal_approval, calendar_entries, transition_work_session,
-    validate_commitment_text,
+    CommitmentPatch, CommitmentStatus, InvitationMethod, LOCAL_EVIDENCE_CAVEAT,
+    MAX_CONTACT_FILE_BYTES, MAX_SAVED_CONTACTS_PER_ACCOUNT, WorkSession, WorkSessionStatus,
+    apply_commitment_patch, assess_agent_proposal_approval, calendar_entries,
+    transition_work_session, validate_commitment_text,
 };
 use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, TextInput};
@@ -1432,6 +1432,72 @@ fn work_session_controls(theme: &Emc2Theme, kit: &Kit, event: &CalendarEvent) ->
         ))
 }
 
+fn event_invitation_controls(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    event: &CalendarEvent,
+) -> El {
+    let key = format!("event-invitation-controls-{}", event.id);
+    if event.source != CalendarEventSource::Local
+        || event.work_session.is_some()
+        || event.cancelled == Some(true)
+    {
+        return el().key(key).h(0.0).a11y_hidden();
+    }
+    let account_available = event.account_id.as_deref().is_some_and(|account_id| {
+        state
+            .accounts
+            .iter()
+            .any(|account| account.id == account_id)
+    });
+    if !account_available {
+        return faint(
+            "Choose a connected account in Edit event before preparing an invitation.",
+            theme,
+        )
+        .key(key);
+    }
+    let request_id = event.id.clone();
+    let cancel_id = event.id.clone();
+    let revision = event.revision;
+    row()
+        .key(key)
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Prepare invitation draft")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.pending_commands
+                        .push(BackendCommand::PrepareEventInvitation {
+                            event_id: request_id.clone(),
+                            revision,
+                            method: InvitationMethod::Request,
+                        });
+                })
+                .build(kit)
+                .key(format!("prepare-invitation-{}", event.id)),
+        )
+        .child(
+            Button::new("Prepare cancellation draft")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.pending_commands
+                        .push(BackendCommand::PrepareEventInvitation {
+                            event_id: cancel_id.clone(),
+                            revision,
+                            method: InvitationMethod::Cancel,
+                        });
+                })
+                .build(kit)
+                .key(format!("prepare-cancellation-{}", event.id)),
+        )
+}
+
 fn response_label(response: CalendarResponse) -> &'static str {
     match response {
         CalendarResponse::Accepted => "Accepted",
@@ -1554,6 +1620,7 @@ fn agenda_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, event: &CalendarEv
                 .as_ref()
                 .map(|notes| muted(state.display_text(notes, None), theme)),
         )
+        .child(event_invitation_controls(state, theme, kit, event))
         .child(rsvp_controls(theme, kit, event))
         .child(work_session_controls(theme, kit, event))
 }

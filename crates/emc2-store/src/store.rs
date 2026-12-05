@@ -1916,6 +1916,162 @@ impl MailStore {
         })
     }
 
+    pub fn prepare_event_invitation(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        method: InvitationMethod,
+    ) -> Result<Draft, StoreError> {
+        self.with_transaction(|session| {
+            if method == InvitationMethod::Reply {
+                return Err(StoreError::invalid(
+                    "Event notifications use the request or cancellation method.",
+                ));
+            }
+            let event: CalendarEvent = get_record_tx::<CalendarEvent>(session.tx, session.key, KIND_CALENDAR_EVENT, id)?
+                .filter(|event| event.source == CalendarEventSource::Local)
+                .ok_or_else(|| StoreError::not_found("Local event not found."))?;
+            if event.work_session.is_some() {
+                return Err(StoreError::conflict(
+                    "Work sessions stay local and cannot prepare notifications.",
+                ));
+            }
+            if event.revision != expected_revision {
+                return Err(StoreError::conflict(
+                    "Event changed. Refresh before preparing a draft.",
+                ));
+            }
+            let Some(account_id) = event.account_id.as_deref() else {
+                return Err(StoreError::conflict(
+                    "Choose a connected account by editing this event before preparing an invitation.",
+                ));
+            };
+            require_account_tx(session.tx, session.key, account_id)?;
+            let account: StoredAccount =
+                get_record_tx(session.tx, session.key, KIND_ACCOUNT, account_id)?
+                    .ok_or_else(|| StoreError::not_found("Account not found."))?;
+            if event.organizer.as_deref().is_some_and(|organizer| {
+                !organizer.eq_ignore_ascii_case(&account.account.email)
+            }) {
+                return Err(StoreError::conflict(
+                    "Only the organizer can prepare invitations or cancellations.",
+                ));
+            }
+            let key = invitation_hash(&serde_json::json!([
+                "draft",
+                account.account.id,
+                id,
+                expected_revision,
+                method
+            ]));
+            if let Some(old) = session.get_record::<CalendarOperation>(KIND_CALENDAR_OPERATION, &key)?
+                && let Some(draft_id) = old.draft_id
+            {
+                return session
+                    .get_record::<Draft>(KIND_DRAFT, &draft_id)?
+                    .filter(|draft| draft.account_id == account.account.id)
+                    .ok_or_else(|| StoreError::not_found("Draft not found."));
+            }
+            if event.cancelled == Some(true) {
+                return Err(StoreError::conflict("This event was cancelled."));
+            }
+            let attendees: Vec<CalendarPerson> = event
+                .attendees
+                .iter()
+                .filter(|person| !person.email.eq_ignore_ascii_case(&account.account.email))
+                .cloned()
+                .collect();
+            if attendees.is_empty() {
+                return Err(StoreError::invalid(
+                    "Add an attendee before preparing an invitation.",
+                ));
+            }
+            let sequence = event
+                .revision
+                .saturating_sub(1)
+                .max(event.sequence.map(|value| value.saturating_add(1)).unwrap_or(0));
+            let invitation = Invitation {
+                uid: event
+                    .uid
+                    .clone()
+                    .unwrap_or_else(|| format!("{}@emc2.invalid", event.id)),
+                sequence,
+                method,
+                organizer: account.account.email.clone(),
+                attendees: attendees
+                    .iter()
+                    .map(|person| emc2_core::InvitationAttendee {
+                        email: person.email.clone(),
+                        response: InvitationResponse::NeedsAction,
+                    })
+                    .collect(),
+                title: event.title.clone(),
+                start: event.start.clone(),
+                end: event.end.clone(),
+                all_day: event.all_day,
+                location: event.location.clone(),
+                notes: event.description.clone(),
+                meet_link: event.meet_link.clone(),
+            };
+            let mut body = format!("{}\n{} to {}", event.title, event.start, event.end);
+            if let Some(location) = event.location.as_deref().filter(|value| !value.is_empty()) {
+                body.push('\n');
+                body.push_str(location);
+            }
+            if let Some(description) = event.description.as_deref().filter(|value| !value.is_empty()) {
+                body.push_str("\n\n");
+                body.push_str(description);
+            }
+            let draft = create_draft_tx(
+                session,
+                &account.account.id,
+                DraftContent {
+                    html: None,
+                    invitation: serde_json::to_value(&invitation).ok(),
+                    cc: Some(attendees.iter().skip(1).map(|person| person.email.clone()).collect()),
+                    bcc: None,
+                    attachments: None,
+                    to: vec![attendees[0].email.clone()],
+                    subject: format!(
+                        "{}{}",
+                        if method == InvitationMethod::Cancel { "Cancelled: " } else { "Invitation: " },
+                        event.title
+                    ),
+                    body,
+                    in_reply_to: None,
+                    thread_id: None,
+                    references: None,
+                    send_unknown: None,
+                },
+                Some(DraftCalendarContext {
+                    event_id: event.id.clone(),
+                    revision: expected_revision,
+                    source_mail_id: None,
+                    source_fingerprint: None,
+                }),
+            )?;
+            session.put_record(
+                KIND_CALENDAR_OPERATION,
+                &key,
+                &CalendarOperation {
+                    id: key.clone(),
+                    account_id: account.account.id.clone(),
+                    event_id: event.id.clone(),
+                    revision: expected_revision,
+                    kind: if method == InvitationMethod::Cancel { "CANCEL" } else { "REQUEST" }.into(),
+                    draft_id: Some(draft.id.clone()),
+                    state: "complete".into(),
+                },
+            )?;
+            let mut next = event;
+            next.uid = Some(invitation.uid);
+            next.organizer = Some(invitation.organizer);
+            next.sequence = Some(invitation.sequence);
+            session.put_record(KIND_CALENDAR_EVENT, &next.id, &next)?;
+            Ok(draft)
+        })
+    }
+
     pub fn prepare_invitation_reply(
         &self,
         mail_id: &str,

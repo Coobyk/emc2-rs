@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Local organizer events now expose invitation and cancellation draft preparation in the calendar agenda. Preparation is revision- and idempotency-bound, excludes the organizer from recipients, preserves the original invitation/cancellation subject and body format, updates the event identity and sequence atomically, and uses the same strict send-time calendar validation as RSVP drafts.
 - Calendar invitations are now parsed from inbound `text/calendar` MIME parts using the conservative single-event iCalendar contract (including modern time-zone resolution and explicit ambiguous/nonexistent-time rejection), and reviewed invitation drafts now send a generated `invitation.ics` calendar part only after validating the current draft, event revision, source fingerprint, recipients and account identity.
 - Calendar invitations now expose local RSVP and cancellation/reply application actions in the reader: identity and fingerprint checks are enforced, existing events require explicit unverified-sender review, RSVP preparation is idempotent and creates the matching local event plus reply draft, and cancellation/reply application updates the unique matching event.
 - About storage copy now exactly reflects whether the profile is protected by system credential encryption or the weaker Linux local-key/file-permission fallback.

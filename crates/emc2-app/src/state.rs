@@ -1224,6 +1224,11 @@ pub enum BackendCommand {
     SaveCommitment(Commitment),
     SaveProject(Project),
     SaveCalendarEvent(CalendarEvent),
+    PrepareEventInvitation {
+        event_id: String,
+        revision: u32,
+        method: emc2_core::InvitationMethod,
+    },
     PrepareInvitationReply {
         mail_id: String,
         fingerprint: String,
