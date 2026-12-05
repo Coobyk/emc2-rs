@@ -121,6 +121,16 @@ pub enum FrameInset {
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
+pub enum WindowControlStyle {
+    #[default]
+    Mac,
+    Windows,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum RelevanceFilter {
     #[default]
     All,
@@ -757,6 +767,8 @@ struct ShellPreferenceSnapshot {
     keyboard_shortcuts_enabled: bool,
     reader_toolbar_mode: ReaderToolbarMode,
     interaction: InteractionPreferences,
+    window_controls: WindowControlStyle,
+    window_controls_right: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1369,6 +1381,9 @@ pub struct AppState {
     pub settings_modal: bool,
     pub reading_layout: ReadingLayout,
     pub frame_inset: FrameInset,
+    pub window_controls: WindowControlStyle,
+    pub window_controls_right: bool,
+    pub window_focused: bool,
     pub route: NavRoute,
     pub inbox_tab: InboxTab,
     pub account_filter: Option<String>,
@@ -1554,6 +1569,9 @@ impl AppState {
             settings_modal: false,
             reading_layout: ReadingLayout::Split,
             frame_inset: FrameInset::Inset,
+            window_controls: WindowControlStyle::Mac,
+            window_controls_right: false,
+            window_focused: true,
             route: NavRoute::default(),
             inbox_tab: InboxTab::Primary,
             account_filter: None,
@@ -1632,6 +1650,8 @@ impl AppState {
             keyboard_shortcuts_enabled: self.keyboard_shortcuts_enabled,
             reader_toolbar_mode: self.reader_toolbar_mode,
             interaction: self.interaction.clone(),
+            window_controls: self.window_controls,
+            window_controls_right: self.window_controls_right,
         }
     }
 
@@ -1654,6 +1674,12 @@ impl AppState {
         }
         if let Some(value) = store.get::<FrameInset>("frame-inset") {
             self.frame_inset = value;
+        }
+        if let Some(value) = store.get::<WindowControlStyle>("window-controls-style") {
+            self.window_controls = value;
+        }
+        if let Some(value) = store.get::<bool>("window-controls-right") {
+            self.window_controls_right = value;
         }
         if let Some(value) = store.get::<bool>("privacy-mode") {
             self.privacy_mode = value;
@@ -1699,9 +1725,6 @@ impl AppState {
                 "compact" => crate::theme::Density::Compact,
                 _ => crate::theme::Density::Comfortable,
             };
-        }
-        if let Some(value) = store.get::<bool>("reduced-motion") {
-            self.theme.reduced_motion = value;
         }
         if let Some(value) = store.get::<f32>("font-scale") {
             self.theme.font_scale = value.clamp(0.85, 1.5);
@@ -1769,6 +1792,12 @@ impl AppState {
         put(&store, "sidebar-folded", &snapshot.sidebar_folded);
         put(&store, "reading-layout", &snapshot.reading_layout);
         put(&store, "frame-inset", &snapshot.frame_inset);
+        put(&store, "window-controls-style", &snapshot.window_controls);
+        put(
+            &store,
+            "window-controls-right",
+            &snapshot.window_controls_right,
+        );
         put(&store, "privacy-mode", &snapshot.privacy_mode);
         put(
             &store,
@@ -1809,7 +1838,6 @@ impl AppState {
                 crate::theme::Density::Compact => "compact",
             },
         );
-        put(&store, "reduced-motion", &snapshot.theme.reduced_motion);
         put(&store, "font-scale", &snapshot.theme.font_scale);
         put(&store, "theme-preset", &snapshot.theme.preset.stable_id());
         put(&store, "accent", &snapshot.theme.accent.stable_id());
@@ -5378,6 +5406,8 @@ mod tests {
         state.sidebar_folded.insert("mail".into());
         state.reading_layout = ReadingLayout::Full;
         state.frame_inset = FrameInset::Flush;
+        state.window_controls = WindowControlStyle::Windows;
+        state.window_controls_right = true;
         state.single_click_open = true;
         state.theme.preset = crate::theme::ThemePreset::Forest;
         state.theme.accent = crate::theme::AccentChoice::Orange;
@@ -5391,6 +5421,8 @@ mod tests {
         assert!(restored.sidebar_folded.contains("mail"));
         assert_eq!(restored.reading_layout, ReadingLayout::Full);
         assert_eq!(restored.frame_inset, FrameInset::Flush);
+        assert_eq!(restored.window_controls, WindowControlStyle::Windows);
+        assert!(restored.window_controls_right);
         assert!(restored.single_click_open);
         assert!(restored.interaction.opening_single_click);
         assert_eq!(restored.theme.preset, crate::theme::ThemePreset::Forest);

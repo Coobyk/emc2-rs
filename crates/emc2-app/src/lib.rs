@@ -22,9 +22,9 @@ use emc2_core::Provider;
 use rune::{AppSpec, CloseResponse, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use state::{
     AppState, AppToast, BackendCommand, DialogKind, MailView, NavRoute, OutboxCancelCompletion,
-    ReadingLayout, SettingsSection, ShellPreferenceStore, ToastKind, WorkView,
+    ReadingLayout, SettingsSection, ShellPreferenceStore, ToastKind, WindowControlStyle, WorkView,
 };
-use theme::{AppearanceMode, Emc2Theme};
+use theme::{AppearanceMode, Emc2Theme, TOOLBAR_HEIGHT};
 
 static PROFILE: OnceLock<ProfileConfig> = OnceLock::new();
 static BACKEND: Mutex<Option<BackendBridge>> = Mutex::new(None);
@@ -90,8 +90,11 @@ fn linux_local_key_warning(theme: &Emc2Theme) -> El {
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let theme = Emc2Theme::resolve(&state.theme, cx.system_dark());
     let kit = theme.to_kit();
-    cx.reduced_motion(theme.reduced_motion);
     cx.foreground(theme.text);
+    cx.set_titlebar(rune::Titlebar::new(TOOLBAR_HEIGHT).controls(
+        cfg!(target_os = "macos") || state.window_controls == WindowControlStyle::Windows,
+    ));
+    cx.caption_color(theme.bg);
     let window_width = cx
         .layout_size("app-root")
         .map_or(DEFAULT_WIDTH, |size| size[0]);
@@ -159,6 +162,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(theme.bg)
+        .on_window_focus(|s: &mut AppState, focused, _| {
+            s.window_focused = focused;
+        })
         .on_key(|s: &mut AppState, ev, tx| {
             let key = ev.key.clone();
             let handled = s.handle_key_shortcut(key.clone(), ev.mods);
@@ -168,7 +174,15 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             handled
         });
     if !narrow && state.sidebar_open {
-        base = base.child(shell::view_sidebar(state, &theme, &kit));
+        base = base.child(shell::view_sidebar(state, &theme, &kit, cx.is_maximized()));
+    }
+    let chrome_insets = cx.chrome_insets();
+    let mut toolbar = shell::view_toolbar(state, &theme, &kit, narrow, cx.is_maximized());
+    if cfg!(target_os = "macos") && (narrow || !state.sidebar_open) {
+        toolbar = toolbar.pl(20.0 + chrome_insets.leading);
+    }
+    if state.window_controls == WindowControlStyle::Windows {
+        toolbar = toolbar.pr(12.0 + chrome_insets.trailing);
     }
     let mut main_column = col()
         .key("main-column")
@@ -176,7 +190,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
-        .child(shell::view_toolbar(state, &theme, &kit, narrow));
+        .child(toolbar);
     if state.linux_local_key_fallback {
         main_column = main_column.child(linux_local_key_warning(&theme));
     }
@@ -240,7 +254,7 @@ fn mobile_sidebar_overlay(state: &AppState, theme: &Emc2Theme, kit: &rune_kit::K
                 .h_full()
                 .fill(theme.surface)
                 .shadow(18.0, 34.0, Color::BLACK.alpha(0.28))
-                .child(shell::view_sidebar(state, theme, kit)),
+                .child(shell::view_sidebar(state, theme, kit, false)),
         )
 }
 
@@ -345,6 +359,7 @@ pub fn run() {
     let _ = PROFILE.set(profile);
     let _ = PROFILE_ORIGIN.set(origin);
     let app = rune::App::new(app_spec())
+        .titlebar(rune::Titlebar::new(TOOLBAR_HEIGHT).controls(cfg!(target_os = "macos")))
         .keep_running()
         .on_close_request(emc2_close_request)
         .on_open_url(open_app_url);

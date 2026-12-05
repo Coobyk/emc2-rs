@@ -529,7 +529,6 @@ pub struct ThemeConfig {
     pub density: Density,
     pub backdrop: BackdropMode,
     pub window_opacity: f32,
-    pub reduced_motion: bool,
     pub font_scale: f32,
     pub custom_themes: Vec<emc2_core::CustomTheme>,
     pub selected_custom_theme: Option<String>,
@@ -545,7 +544,6 @@ impl Default for ThemeConfig {
             density: Density::Comfortable,
             backdrop: BackdropMode::Glass,
             window_opacity: 0.7,
-            reduced_motion: false,
             font_scale: 1.0,
             custom_themes: Vec::new(),
             selected_custom_theme: None,
@@ -623,7 +621,6 @@ pub struct Emc2Theme {
     pub is_dark: bool,
     pub density: Density,
     pub font_scale: f32,
-    pub reduced_motion: bool,
     pub preset: ThemePreset,
     pub accent_choice: AccentChoice,
     pub backdrop: BackdropMode,
@@ -981,7 +978,6 @@ impl Emc2Theme {
             is_dark,
             density: cfg.density,
             font_scale,
-            reduced_motion: cfg.reduced_motion,
             preset: cfg.preset,
             accent_choice: cfg.accent,
             backdrop: cfg.backdrop,
@@ -1265,14 +1261,6 @@ impl Emc2Theme {
         kit.ty.text_xsmall_medium = scale_type(kit.ty.text_xsmall_medium, self.font_scale);
         kit.ty.mono = scale_type(kit.ty.mono, self.font_scale);
 
-        if self.reduced_motion {
-            let instant = rune::Spring::new(0.01, 0.0);
-            kit.motion.control = instant;
-            kit.motion.overlay = instant;
-            kit.motion.disclosure = instant;
-            kit.motion.hover = Some((rune::Anim::INSTANT, rune::Anim::INSTANT));
-            kit.motion.press = Some((rune::Anim::INSTANT, rune::Anim::INSTANT));
-        }
         kit
     }
 
@@ -1514,7 +1502,7 @@ fn stable_address_hash(address: &str) -> u64 {
     hash
 }
 
-fn hex(value: &str) -> Color {
+pub(crate) fn hex(value: &str) -> Color {
     rune::color::hex(value).expect("theme colors are valid hex")
 }
 
@@ -2321,7 +2309,6 @@ Forest|false|Graphite|#636366|#57575a|#636366|#ffffff|#e3e4e3|#4b444a|#ebeceb|#8
         let cfg = ThemeConfig {
             density: Density::Compact,
             font_scale: 1.25,
-            reduced_motion: true,
             ..ThemeConfig::default()
         };
         let theme = Emc2Theme::resolve(&cfg, true);
@@ -2344,7 +2331,7 @@ Forest|false|Graphite|#636366|#57575a|#636366|#ffffff|#e3e4e3|#4b444a|#ebeceb|#8
         assert_eq!(kit.radius.md, RADIUS_CARD);
         assert_eq!(kit.radius.lg, RADIUS_DIALOG);
         assert!((kit.ty.ui.size - 13.0 * 1.25).abs() < 0.001);
-        assert!(kit.motion.control.duration <= 0.01);
+        assert!(kit.motion.control.duration > 0.01);
     }
 
     #[test]

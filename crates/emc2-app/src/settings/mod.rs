@@ -738,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn appearance_section_renders_exact_theme_reading_material_and_text_controls() {
+    fn appearance_section_renders_exact_theme_reading_material_and_window_controls() {
         let mut rt = runtime_for(SettingsSection::Appearance);
         rt.frame(0.0);
         for key in [
@@ -749,14 +749,15 @@ mod tests {
             "theme-choice-3",
             "accent-swatch-Energy",
             "accent-swatch-Blue",
+            "accent-swatch-Pink",
             "accent-swatch-Graphite",
             "reading-layout-control",
             "density-control",
             "frame-inset-control",
             "backdrop-control",
             "window-opacity",
-            "font-scale",
-            "reduced-motion-switch",
+            "window-controls-style",
+            "window-controls-right-switch",
             "reader-toolbar-mode",
             "custom-theme-library-actions",
         ] {

@@ -202,7 +202,11 @@ pretending parity:
   installer, no automatic release publication, and no browser target, phone
   pairing target or Node CLI for the Rust client. Closing the window keeps the
   app running in the background like the Electron shell; the Windows/Linux tray
-  reopens it or quits explicitly, while macOS has no status-bar tray.
+  reopens it or quits explicitly, while macOS has no status-bar tray. The shell
+  implements the 52-point draggable titlebar and window-control style/side
+  choices, though Linux compositors that insist on server-side frames cannot
+  make their native frame disappear and therefore cannot fully match the
+  frameless Electron presentation there.
 - Startup migrates the legacy “Aggregate Mail” profile once before opening the
   default encrypted profile, using the same no-overwrite carried-entry contract;
   explicit profiles are not migrated. Nested Electron `mail/` layout contents are

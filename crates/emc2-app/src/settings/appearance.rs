@@ -4,10 +4,7 @@ use rune_kit::{Kit, Slider};
 use super::theme_editor::theme_library_rows;
 use super::{card, integration_note, segmented, setting_row, switch_control};
 use crate::state::{AppState, FrameInset, ReaderToolbarMode, ReadingLayout};
-use crate::theme::{
-    AccentChoice, AppearanceMode, BackdropMode, Density, Emc2Theme, TEXT_SCALE_MAX, TEXT_SCALE_MIN,
-    TEXT_SCALE_STEP, ThemePreset,
-};
+use crate::theme::{AccentChoice, AppearanceMode, BackdropMode, Density, Emc2Theme, ThemePreset};
 
 fn preview_color(value: &str) -> Color {
     rune::color::hex(value).unwrap_or(Color::TRANSPARENT)
@@ -488,15 +485,97 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         .child(card(
             "appearance-layout-card",
             theme,
-            "Layout and materials",
-            "Adjust reading layout, density, window material and text scale.",
+            "Window",
+            "",
             vec![
+                setting_row(
+                    "backdrop-row",
+                    theme,
+                    "Transparency",
+                    "Window material behind the interface. Off also disables opacity.",
+                    segmented(
+                        kit,
+                        "backdrop-control",
+                        "Transparency",
+                        &["Off", "Subtle", "Glass"],
+                        backdrop_index,
+                        |s, index| {
+                            s.theme.backdrop = match index {
+                                1 => BackdropMode::Subtle,
+                                2 => BackdropMode::Glass,
+                                _ => BackdropMode::Off,
+                            };
+                        },
+                    ),
+                ),
+                setting_row(
+                    "opacity-row",
+                    theme,
+                    "Window opacity",
+                    if state.theme.backdrop == BackdropMode::Off {
+                        "Unavailable while the backdrop is Off."
+                    } else {
+                        "Lower values show more of the background. Text stays solid."
+                    },
+                    Slider::new("window-opacity", state.theme.window_opacity)
+                        .range(0.0..=1.0)
+                        .step(0.01)
+                        .label("Window opacity")
+                        .hide_label()
+                        .disabled(state.theme.backdrop == BackdropMode::Off)
+                        .value_text(format!("{:.0}%", state.theme.window_opacity * 100.0))
+                        .width(180.0)
+                        .on_change(|s: &mut AppState, value, _| {
+                            s.theme.window_opacity = value.clamp(0.0, 1.0)
+                        })
+                        .build(kit),
+                ),
                 setting_row(
                     "reading-layout-row",
                     theme,
                     "Reading pane",
-                    "Split keeps the list beside the reader; Full gives the reader the whole width.",
+                    "Side by side keeps the list beside the reader; Full width gives the reader the whole width.",
                     reading_layout_control(state, theme),
+                ),
+                setting_row(
+                    "reader-toolbar-row",
+                    theme,
+                    "Full-width reader toolbar",
+                    "Choose how much mail actions occupy in the reader.",
+                    segmented(
+                        kit,
+                        "reader-toolbar-mode",
+                        "Full-width reader toolbar",
+                        &["One compact row", "Actions only", "Two rows"],
+                        toolbar_index,
+                        |s, index| {
+                            s.reader_toolbar_mode = match index {
+                                1 => ReaderToolbarMode::ActionsOnly,
+                                2 => ReaderToolbarMode::TwoRows,
+                                _ => ReaderToolbarMode::CompactOneRow,
+                            };
+                        },
+                    ),
+                ),
+                setting_row(
+                    "frame-inset-row",
+                    theme,
+                    "Viewport edges",
+                    "Inset keeps mail inside the window frame; Flush uses the full window edge.",
+                    segmented(
+                        kit,
+                        "frame-inset-control",
+                        "Viewport edges",
+                        &["Inset", "Flush"],
+                        frame_index,
+                        |s, index| {
+                            s.frame_inset = if index == 1 {
+                                FrameInset::Flush
+                            } else {
+                                FrameInset::Inset
+                            };
+                        },
+                    ),
                 ),
                 setting_row(
                     "density-row",
@@ -518,128 +597,58 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                         },
                     ),
                 ),
-                setting_row(
-                    "frame-inset-row",
-                    theme,
-                    "Viewport edges",
-                    "Inset keeps mail inside the window frame; Flush uses the full window edge.",
-                    segmented(
-                        kit,
-                        "frame-inset-control",
-                        "Window frame inset",
-                        &["Inset", "Flush"],
-                        frame_index,
-                        |s, index| {
-                            s.frame_inset = if index == 1 {
-                                FrameInset::Flush
-                            } else {
-                                FrameInset::Inset
-                            };
-                        },
-                    ),
-                ),
-                setting_row(
-                    "backdrop-row",
-                    theme,
-                    "Transparency",
-                    "Window material behind the interface. Off also disables opacity.",
-                    segmented(
-                        kit,
-                        "backdrop-control",
-                        "Backdrop",
-                        &["Off", "Subtle", "Glass"],
-                        backdrop_index,
-                        |s, index| {
-                            s.theme.backdrop = match index {
-                                1 => BackdropMode::Subtle,
-                                2 => BackdropMode::Glass,
-                                _ => BackdropMode::Off,
-                            };
-                        },
-                    ),
-                ),
-                setting_row(
-                    "opacity-row",
-                    theme,
-                    "Window opacity",
-                    if state.theme.backdrop == BackdropMode::Off {
-                        "Unavailable while the backdrop is Off."
-                    } else {
-                        "Applies when the backdrop is transparent."
-                    },
-                    Slider::new("window-opacity", state.theme.window_opacity)
-                        .range(0.0..=1.0)
-                        .step(0.01)
-                        .label("Window opacity")
-                        .hide_label()
-                        .disabled(state.theme.backdrop == BackdropMode::Off)
-                        .value_text(format!("{:.0}%", state.theme.window_opacity * 100.0))
-                        .width(180.0)
-                        .on_change(|s: &mut AppState, value, _| {
-                            s.theme.window_opacity = value.clamp(0.0, 1.0)
-                        })
-                        .build(kit),
-                ),
             ],
         ))
-        .child(card(
-            "appearance-type-card",
-            theme,
-            "Text and motion",
-            "Tune type size and animation without changing mail content.",
-            vec![
-                setting_row(
-                    "font-scale-row",
-                    theme,
-                    "Text size",
-                    "Scales mail and workspace typography from 80% to 150% in 10% steps.",
-                    Slider::new("font-scale", state.theme.font_scale)
-                        .range(TEXT_SCALE_MIN..=TEXT_SCALE_MAX)
-                        .step(TEXT_SCALE_STEP)
-                        .label("Text size")
-                        .hide_label()
-                        .value_text(format!("{:.0}%", state.theme.font_scale * 100.0))
-                        .width(180.0)
-                        .on_change(|s: &mut AppState, value, _| {
-                            s.theme.font_scale = value.clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX)
-                        })
-                        .build(kit),
+        .child(if cfg!(target_os = "macos") {
+            integration_note(
+                "appearance-window-controls-note",
+                theme,
+                "macOS draws the window controls, so they stay in the top-left corner.",
+            )
+        } else {
+            let mut rows = vec![setting_row(
+                "window-controls-style-row",
+                theme,
+                "Style",
+                "Choose drawn macOS-style controls or the system's caption buttons.",
+                segmented(
+                    kit,
+                    "window-controls-style",
+                    "Window controls style",
+                    &["macOS", "Windows"],
+                    if state.window_controls == crate::state::WindowControlStyle::Windows { 1 } else { 0 },
+                    |s, index| {
+                        s.window_controls = if index == 1 {
+                            crate::state::WindowControlStyle::Windows
+                        } else {
+                            crate::state::WindowControlStyle::Mac
+                        };
+                    },
                 ),
-                setting_row(
-                    "reduced-motion-row",
+            )];
+            if state.window_controls == crate::state::WindowControlStyle::Mac {
+                rows.push(setting_row(
+                    "window-controls-side-row",
                     theme,
-                    "Reduced motion",
-                    "Minimize animated transitions.",
+                    "Show on the right",
+                    "Move the drawn window controls to the top-right corner.",
                     switch_control(
                         kit,
-                        "reduced-motion-switch",
-                        "Reduced motion",
-                        state.theme.reduced_motion,
-                        |s| s.theme.reduced_motion = !s.theme.reduced_motion,
+                        "window-controls-right-switch",
+                        "Show on the right",
+                        state.window_controls_right,
+                        |s| s.window_controls_right = !s.window_controls_right,
                     ),
-                ),
-                setting_row(
-                    "reader-toolbar-row",
-                    theme,
-                    "Reader toolbar",
-                    "Choose how much mail actions occupy in the reader.",
-                    segmented(
-                        kit,
-                        "reader-toolbar-mode",
-                        "Reader toolbar mode",
-                        &["One compact row", "Actions only", "Two rows"],
-                        toolbar_index,
-                        |s, index| {
-                            s.reader_toolbar_mode = match index {
-                                1 => ReaderToolbarMode::ActionsOnly,
-                                2 => ReaderToolbarMode::TwoRows,
-                                _ => ReaderToolbarMode::CompactOneRow,
-                            };
-                        },
-                    ),
-                ),
-            ],
-        ))
+                ));
+            }
+            card(
+                "appearance-window-controls-card",
+                theme,
+                "Window controls",
+                "",
+                rows,
+            )
+        })
         .child(integration_note(
             "appearance-material-support-gap",
             theme,
@@ -729,10 +738,10 @@ mod tests {
             "frame-inset-control",
             "backdrop-control",
             "window-opacity",
-            "appearance-type-card",
-            "font-scale",
-            "reduced-motion-switch",
             "reader-toolbar-mode",
+            "appearance-window-controls-card",
+            "window-controls-style",
+            "window-controls-right-switch",
             "custom-theme-library-actions",
             "new-custom-theme-button",
             "import-custom-theme-button",
@@ -757,6 +766,40 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("Not every appearance option persists"))
         );
+    }
+
+    #[test]
+    fn window_controls_style_and_side_choices_update_shell_preferences() {
+        let store = ShellPreferenceStore::memory();
+        let mut state = AppState::demo();
+        state.install_shell_preferences(store.clone());
+        let mut rt = runtime_with_state(state);
+        rt.frame(0.0);
+        assert_key(&rt, "window-controls-style");
+        assert_key(&rt, "window-controls-right-switch");
+
+        click_key(&mut rt, "window-controls-right-switch");
+        assert!(rt.state.window_controls_right);
+        assert!(rt.state.persist_shell_preferences_if_changed());
+        let mut restored = AppState::empty();
+        restored.install_shell_preferences(store);
+        assert!(restored.window_controls_right);
+
+        let control = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("window-controls-style"))
+            .expect("window control style segmented control");
+        let x = control.rect[0] + control.rect[2] - 8.0;
+        let y = control.rect[1] + control.rect[3] / 2.0;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.window_controls,
+            crate::state::WindowControlStyle::Windows
+        );
+        assert!(rt.find("window-controls-right-switch").is_none());
     }
 
     #[test]

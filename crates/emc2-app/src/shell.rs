@@ -6,14 +6,15 @@ use rune_kit::{Kit, Loader};
 
 use crate::icons;
 use crate::state::{
-    AppState, BackendCommand, DialogKind, FrameInset, MailView, NavRoute, SettingsSection, WorkView,
+    AppState, BackendCommand, DialogKind, FrameInset, MailView, NavRoute, SettingsSection,
+    WindowControlStyle, WorkView,
 };
 use crate::theme::{
     BackdropMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE, RADIUS_PRIMARY,
-    SIDEBAR_WIDTH, TOOLBAR_HEIGHT,
+    SIDEBAR_WIDTH, TOOLBAR_HEIGHT, hex,
 };
 
-pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: bool) -> El {
     let sidebar_fill = if theme.backdrop == BackdropMode::Off {
         theme.sidebar_bg
     } else {
@@ -21,13 +22,19 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     };
 
     let compose_ink = theme.primary_ink;
-    let header = row()
+    let mut header = row()
         .key("sidebar-header")
         .w_full()
-        .h(54.0)
-        .px(16.0)
+        .h(TOOLBAR_HEIGHT)
+        .pl(20.0)
+        .pr(12.0)
         .center_y()
-        .child(icons::emc2_lockup(theme.is_dark, theme.accent, theme.text));
+        .gap(10.0)
+        .window_drag();
+    if !state.window_controls_right {
+        header = header.child(custom_window_controls(state, theme, false, maximized));
+    }
+    header = header.child(icons::emc2_lockup(theme.is_dark, theme.accent, theme.text));
 
     let compose = row()
         .key("new-message-btn")
@@ -193,7 +200,96 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .child(sidebar_footer(state, theme, kit))
 }
 
-pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit, narrow: bool) -> El {
+fn window_control_dot(
+    key: &'static str,
+    label: &'static str,
+    color: Color,
+    inactive_color: Color,
+    inactive: bool,
+    action: impl Fn(&mut rune::Tx) + 'static,
+) -> El {
+    el().key(key)
+        .label(label)
+        .size(12.0, 12.0)
+        .radius(6.0)
+        .fill(if inactive { inactive_color } else { color })
+        .focusable(true)
+        .on_press_tx(move |_: &mut AppState, tx: &mut rune::Tx| action(tx))
+}
+
+fn custom_window_controls(state: &AppState, theme: &Emc2Theme, right: bool, maximized: bool) -> El {
+    if cfg!(target_os = "macos") || state.window_controls != WindowControlStyle::Mac {
+        return col().key(if right {
+            "custom-window-controls-right-hidden"
+        } else {
+            "custom-window-controls-left-hidden"
+        });
+    }
+    let inactive = !state.window_focused;
+    let close = window_control_dot(
+        if right {
+            "window-close-right"
+        } else {
+            "window-close"
+        },
+        "Close window",
+        hex("#ff5f57"),
+        theme.veil_hover,
+        inactive,
+        |tx| tx.close_window(),
+    );
+    let minimize = window_control_dot(
+        if right {
+            "window-minimize-right"
+        } else {
+            "window-minimize"
+        },
+        "Minimize window",
+        hex("#febc2e"),
+        theme.veil_hover,
+        inactive,
+        |tx| tx.minimize(),
+    );
+    let maximize = window_control_dot(
+        if right {
+            "window-maximize-right"
+        } else {
+            "window-maximize"
+        },
+        if maximized {
+            "Restore window"
+        } else {
+            "Maximize window"
+        },
+        hex("#28c840"),
+        theme.veil_hover,
+        inactive,
+        |tx| tx.toggle_maximized(),
+    );
+    let controls = if right {
+        row().child(maximize).child(minimize).child(close)
+    } else {
+        row().child(close).child(minimize).child(maximize)
+    };
+    controls
+        .key(if right {
+            "custom-window-controls-right"
+        } else {
+            "custom-window-controls-left"
+        })
+        .center_y()
+        .gap(8.0)
+        .role("group")
+        .label("Window controls")
+}
+
+pub fn view_toolbar(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    narrow: bool,
+    maximized: bool,
+) -> El {
     let mut left = row()
         .key("toolbar-left")
         .h_full()
@@ -217,14 +313,17 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit, narrow: bool
                     s.sidebar_open = !s.sidebar_open;
                 }
             },
-        ))
-        .child(
-            text(view_title(state.route))
-                .font(type_style(kit, 15.0, 600.0, theme))
-                .color(theme.text)
-                .single_line()
-                .truncate(),
-        );
+        ));
+    if !state.window_controls_right && (narrow || !state.sidebar_open) {
+        left = left.child(custom_window_controls(state, theme, false, maximized));
+    }
+    left = left.child(
+        text(view_title(state.route))
+            .font(type_style(kit, 15.0, 600.0, theme))
+            .color(theme.text)
+            .single_line()
+            .truncate(),
+    );
 
     if let Some(account_id) = state.account_filter.as_deref()
         && let Some((index, account)) = state
@@ -489,17 +588,24 @@ pub fn view_toolbar(state: &AppState, theme: &Emc2Theme, kit: &Kit, narrow: bool
             |s| s.dialog = Some(DialogKind::Shortcuts),
         ));
 
-    row()
+    let mut toolbar = row()
         .key("toolbar")
         .w_full()
         .h(TOOLBAR_HEIGHT)
         .fill(theme.bg)
-        .px(10.0)
+        .pl(20.0)
+        .pr(12.0)
         .center_y()
-        .gap(10.0)
+        .gap(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
+        .window_drag()
         .child(left)
         .child(center)
-        .child(right)
+        .child(right);
+    if state.window_controls_right {
+        toolbar = toolbar.child(custom_window_controls(state, theme, true, maximized));
+    }
+    toolbar
 }
 
 pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -1530,13 +1636,13 @@ mod tests {
     fn sidebar_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         let theme = shell_theme();
         let kit = Kit::neutral(false);
-        view_sidebar(state, &theme, &kit)
+        view_sidebar(state, &theme, &kit, false)
     }
 
     fn toolbar_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         let theme = shell_theme();
         let kit = Kit::neutral(false);
-        view_toolbar(state, &theme, &kit, false)
+        view_toolbar(state, &theme, &kit, false, false)
     }
 
     fn wide_viewport_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -1605,6 +1711,47 @@ mod tests {
         for child in value["children"].as_array().into_iter().flatten() {
             collect_keys(child, keys);
         }
+    }
+
+    #[test]
+    fn drawn_window_controls_follow_sidebar_and_side_placement() {
+        let rt = mount(sidebar_view, (SIDEBAR_WIDTH, 720.0));
+        let tree = rt.accessibility_json();
+        for key in [
+            "custom-window-controls-left",
+            "window-close",
+            "window-minimize",
+            "window-maximize",
+        ] {
+            assert_node(&tree, key);
+        }
+
+        let mut state = AppState::demo();
+        state.sidebar_open = false;
+        let rt = mount_with_state(state, toolbar_view, (1100.0, TOOLBAR_HEIGHT));
+        let tree = rt.accessibility_json();
+        for key in [
+            "custom-window-controls-left",
+            "window-close",
+            "window-minimize",
+            "window-maximize",
+        ] {
+            assert_node(&tree, key);
+        }
+
+        let mut state = AppState::demo();
+        state.window_controls_right = true;
+        let rt = mount_with_state(state, toolbar_view, (1100.0, TOOLBAR_HEIGHT));
+        let tree = rt.accessibility_json();
+        for key in [
+            "custom-window-controls-right",
+            "window-close-right",
+            "window-minimize-right",
+            "window-maximize-right",
+        ] {
+            assert_node(&tree, key);
+        }
+        assert!(find_node(&tree, "custom-window-controls-left").is_none());
     }
 
     #[test]
