@@ -995,6 +995,8 @@ pub struct CalendarEventForm {
     pub account_id: Option<String>,
     pub source_mail_id: Option<String>,
     pub confirm_delete: bool,
+    pub account_select_open: bool,
+    pub lost_account: bool,
     pub error: Option<String>,
     pub title: TextEdit,
     pub start_anchor_date: String,
@@ -1024,6 +1026,8 @@ impl CalendarEventForm {
             account_id: (!fields.account_id.is_empty()).then_some(fields.account_id),
             source_mail_id: fields.source_mail_id,
             confirm_delete: false,
+            account_select_open: false,
+            lost_account: false,
             error: None,
             title: TextEdit::new(fields.title),
             start_anchor_date: fields.start_date.clone(),
@@ -3916,6 +3920,17 @@ impl AppState {
         self.change_commitment_status(id, CommitmentStatus::NeedsWork, "Reopened by user");
     }
 
+    fn normalize_calendar_event_form_account(&mut self) {
+        if let Some(form) = self.calendar_event_form.as_mut() {
+            form.lost_account = form.account_id.as_deref().is_some_and(|account_id| {
+                !self.accounts.iter().any(|account| account.id == account_id)
+            });
+            if form.lost_account {
+                form.account_id = None;
+            }
+        }
+    }
+
     pub fn open_new_calendar_event(&mut self) {
         let fields = blank_event_fields(self.now_ms(), Some(&self.selected_calendar_day), "");
         self.calendar_event_form = Some(CalendarEventForm::new(
@@ -3942,6 +3957,7 @@ impl AppState {
             Some(event.id.clone()),
             Some(event.revision),
         ));
+        self.normalize_calendar_event_form_account();
         self.dialog = Some(DialogKind::CalendarEventEditor);
     }
 
@@ -3965,6 +3981,7 @@ impl AppState {
             None,
             None,
         ));
+        self.normalize_calendar_event_form_account();
         self.dialog = Some(DialogKind::CalendarEventEditor);
     }
 
