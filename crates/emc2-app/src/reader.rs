@@ -984,6 +984,18 @@ fn offer_action(
     primary: bool,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    offer_action_disabled(theme, kit, key, label, primary, false, action)
+}
+
+fn offer_action_disabled(
+    theme: &Emc2Theme,
+    kit: &Kit,
+    key: String,
+    label: impl Into<String>,
+    primary: bool,
+    disabled: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
     let _ = theme;
     Button::new(label.into())
         .variant(if primary {
@@ -992,6 +1004,7 @@ fn offer_action(
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
+        .disabled(disabled)
         .on_press(action)
         .build(kit)
         .key(key)
@@ -1561,12 +1574,34 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
     };
     let source_id = mail.id.clone();
     let fp = fingerprint.clone();
-    form = form.child(offer_action(
+    let first_day =
+        chrono::NaiveDate::parse_from_str(state.offer_times.first_day.text.trim(), "%Y-%m-%d");
+    let last_day =
+        chrono::NaiveDate::parse_from_str(state.offer_times.last_day.text.trim(), "%Y-%m-%d");
+    let dates_ready = match (first_day, last_day) {
+        (Ok(first), Ok(last)) => first <= last && (last - first).num_days() < 31,
+        _ => false,
+    };
+    let recipient_zone = state.offer_times.recipient_zone.text.trim();
+    let recipient_zone_ready =
+        recipient_zone.is_empty() || recipient_zone.parse::<chrono_tz::Tz>().is_ok();
+    let settings_ready = state
+        .availability_settings
+        .as_ref()
+        .is_some_and(|saved| state.availability_from_offer_form().ok().as_ref() == Some(saved));
+    let coverage_ready = state.offer_times.local_only || !state.offer_times.included.is_empty();
+    let check_disabled = state.offer_times.pending.is_some()
+        || !dates_ready
+        || !recipient_zone_ready
+        || !settings_ready
+        || !coverage_ready;
+    form = form.child(offer_action_disabled(
         theme,
         kit,
         "check-free-times".into(),
         check_label,
         true,
+        check_disabled,
         move |s: &mut AppState| {
             if s.offer_times.pending.is_some() {
                 return;
@@ -1575,6 +1610,10 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                 s.offer_times.error = Some(
                     "Choose local-only mode or select Google calendars before checking.".into(),
                 );
+                return;
+            }
+            let recipient_zone = s.offer_times.recipient_zone.text.trim();
+            if !recipient_zone.is_empty() && recipient_zone.parse::<chrono_tz::Tz>().is_err() {
                 return;
             }
             let ready = s
