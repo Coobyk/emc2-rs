@@ -12,7 +12,7 @@ use emc2_core::{
     SavedViewKind, SavedViewSort, SyntheticDataset, apply_privacy_words, blank_event_fields,
     collect_mail_private_names, compile_mail_search, compose_markup, embedded_attachment,
     event_fields, event_input, image_source, inbox_tab, learned_owner_names, meeting_fields,
-    parse_mail_content, redact_private_text, scoped_message_names,
+    move_event_start, parse_mail_content, redact_private_text, scoped_message_names,
 };
 use rune::{Image, ImageCache, Key, Mods, TextEdit};
 
@@ -991,6 +991,8 @@ pub struct CalendarEventForm {
     pub confirm_delete: bool,
     pub error: Option<String>,
     pub title: TextEdit,
+    pub start_anchor_date: String,
+    pub start_anchor_time: String,
     pub start_date: TextEdit,
     pub start_time: TextEdit,
     pub end_date: TextEdit,
@@ -1018,6 +1020,8 @@ impl CalendarEventForm {
             confirm_delete: false,
             error: None,
             title: TextEdit::new(fields.title),
+            start_anchor_date: fields.start_date.clone(),
+            start_anchor_time: fields.start_time.clone(),
             start_date: TextEdit::new(fields.start_date),
             start_time: TextEdit::new(fields.start_time),
             end_date: TextEdit::new(fields.end_date),
@@ -3847,6 +3851,25 @@ impl AppState {
             None,
         ));
         self.dialog = Some(DialogKind::CalendarEventEditor);
+    }
+
+    pub fn move_calendar_event_start(&mut self) {
+        if let Some(form) = self.calendar_event_form.as_mut() {
+            let start_date = form.start_date.text.clone();
+            let start_time = form.start_time.text.clone();
+            let mut before = form.fields();
+            before.start_date = form.start_anchor_date.clone();
+            before.start_time = form.start_anchor_time.clone();
+            let fields = move_event_start(&before, &start_date, &start_time);
+            form.end_date.replace_text(fields.end_date);
+            form.end_time.replace_text(fields.end_time);
+            let date_valid = chrono::NaiveDate::parse_from_str(&start_date, "%Y-%m-%d").is_ok();
+            let time_valid = chrono::NaiveTime::parse_from_str(&start_time, "%H:%M").is_ok();
+            if date_valid && (form.all_day || time_valid) {
+                form.start_anchor_date = start_date;
+                form.start_anchor_time = start_time;
+            }
+        }
     }
 
     pub fn save_calendar_event_form(&mut self) {

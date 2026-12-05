@@ -5,10 +5,10 @@ use emc2_core::{
     UnsubscribeBlockedReason, app_password_help, matches_rule, provider_name, rule_preview_digest,
     unsubscribe_url,
 };
-use rune::{Color, El, Key, col, el, row, text};
+use rune::{Color, El, Key, ScrollSpec, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, State,
-    TextInput,
+    TextArea, TextInput,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -1560,12 +1560,104 @@ fn event_input_field(
     input_field(edit, label, placeholder, key, kit, select)
 }
 
+fn event_start_input_field(
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: &'static str,
+    key: &'static str,
+    kit: &Kit,
+    select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    TextInput::new(edit)
+        .width(None)
+        .label(label)
+        .placeholder(placeholder)
+        .on_edit(select)
+        .on_change(|s: &mut AppState, _| s.move_calendar_event_start())
+        .build(kit)
+        .key(key)
+}
+
 fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let Some(form) = &state.calendar_event_form else {
         return el().key("event-editor-missing").h(0.0).a11y_hidden();
     };
     let editing = form.event_id.is_some();
     let title = if editing { "Edit event" } else { "New event" };
+    let mut start_row = row()
+        .key("event-start-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(event_start_input_field(
+            &form.start_date,
+            if form.all_day {
+                "First day"
+            } else {
+                "Start date"
+            },
+            "YYYY-MM-DD",
+            "event-start-date",
+            kit,
+            |s: &mut AppState| {
+                &mut s
+                    .calendar_event_form
+                    .as_mut()
+                    .expect("event editor open")
+                    .start_date
+            },
+        ));
+    if !form.all_day {
+        start_row = start_row.child(event_start_input_field(
+            &form.start_time,
+            "Start time",
+            "HH:MM",
+            "event-start-time",
+            kit,
+            |s: &mut AppState| {
+                &mut s
+                    .calendar_event_form
+                    .as_mut()
+                    .expect("event editor open")
+                    .start_time
+            },
+        ));
+    }
+    let mut end_row = row()
+        .key("event-end-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(event_input_field(
+            &form.end_date,
+            if form.all_day { "Last day" } else { "End date" },
+            "YYYY-MM-DD",
+            "event-end-date",
+            kit,
+            |s: &mut AppState| {
+                &mut s
+                    .calendar_event_form
+                    .as_mut()
+                    .expect("event editor open")
+                    .end_date
+            },
+        ));
+    if !form.all_day {
+        end_row = end_row.child(event_input_field(
+            &form.end_time,
+            "End time",
+            "HH:MM",
+            "event-end-time",
+            kit,
+            |s: &mut AppState| {
+                &mut s
+                    .calendar_event_form
+                    .as_mut()
+                    .expect("event editor open")
+                    .end_time
+            },
+        ));
+    }
     let mut body = col()
         .key("event-editor-body")
         .w_full()
@@ -1594,54 +1686,8 @@ fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     .key("event-all-day"),
             ),
         )
-        .child(
-            row().key("event-start-row").w_full().gap(8.0).center_y().children([
-                event_input_field(
-                    &form.start_date,
-                    if form.all_day { "First day" } else { "Start date" },
-                    "YYYY-MM-DD",
-                    "event-start-date",
-                    kit,
-                    |s: &mut AppState| {
-                        &mut s.calendar_event_form.as_mut().expect("event editor open").start_date
-                    },
-                ),
-                event_input_field(
-                    &form.start_time,
-                    "Start time",
-                    "HH:MM",
-                    "event-start-time",
-                    kit,
-                    |s: &mut AppState| {
-                        &mut s.calendar_event_form.as_mut().expect("event editor open").start_time
-                    },
-                ),
-            ]),
-        )
-        .child(
-            row().key("event-end-row").w_full().gap(8.0).center_y().children([
-                event_input_field(
-                    &form.end_date,
-                    if form.all_day { "Last day" } else { "End date" },
-                    "YYYY-MM-DD",
-                    "event-end-date",
-                    kit,
-                    |s: &mut AppState| {
-                        &mut s.calendar_event_form.as_mut().expect("event editor open").end_date
-                    },
-                ),
-                event_input_field(
-                    &form.end_time,
-                    "End time",
-                    "HH:MM",
-                    "event-end-time",
-                    kit,
-                    |s: &mut AppState| {
-                        &mut s.calendar_event_form.as_mut().expect("event editor open").end_time
-                    },
-                ),
-            ]),
-        )
+        .child(start_row)
+        .child(end_row)
         .child(
             text("Times use this device's time zone.")
                 .key("event-timezone-note")
@@ -1686,16 +1732,18 @@ fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 &mut s.calendar_event_form.as_mut().expect("event editor open").meet_link
             },
         ))
-        .child(event_input_field(
-            &form.notes,
-            "Notes",
-            "Notes",
-            "event-notes-input",
-            kit,
-            |s: &mut AppState| {
-                &mut s.calendar_event_form.as_mut().expect("event editor open").notes
-            },
-        ));
+        .child(
+            TextArea::new(&form.notes)
+                .width(None)
+                .rows(4)
+                .label("Notes")
+                .placeholder("Notes")
+                .on_edit(|s: &mut AppState| {
+                    &mut s.calendar_event_form.as_mut().expect("event editor open").notes
+                })
+                .build(kit)
+                .key("event-notes-input"),
+        );
 
     if form.source_mail_id.is_some() {
         body = body.child(
@@ -1782,32 +1830,36 @@ fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .w_full(),
         );
     }
+    let mut footer = col()
+        .key("event-editor-footer")
+        .w_full()
+        .gap(8.0)
+        .px(14.0)
+        .pb(14.0);
     if editing {
         if form.confirm_delete {
-            body = body.child(
-                col()
-                    .key("event-delete-confirm")
-                    .w_full()
-                    .gap(8.0)
-                    .padding(10.0)
-                    .radius(RADIUS_CONTROL)
-                    .fill(theme.danger_soft)
-                    .child(
-                        text("Delete this event from your Emc² calendar? This cannot be undone. No cancellation is sent to attendees.")
-                            .key("event-delete-copy")
-                            .font(kit.ty.ui)
-                            .color(theme.text)
-                            .wrap()
-                            .w_full(),
-                    )
-                    .child(
-                        row().key("event-delete-actions").gap(8.0).center_y().child(text_button(
+            footer = footer
+                .child(
+                    text("Delete this event from your Emc² calendar? This cannot be undone. No cancellation is sent to attendees.")
+                        .key("event-delete-copy")
+                        .font(kit.ty.ui)
+                        .color(theme.danger)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    row()
+                        .key("event-delete-confirm")
+                        .gap(8.0)
+                        .center_y()
+                        .child(text_button(
                             "Delete event",
                             "confirm-delete-event",
                             kit,
                             ButtonVariant::Danger,
                             |s: &mut AppState| s.delete_calendar_event_from_form(),
-                        )).child(text_button(
+                        ))
+                        .child(text_button(
                             "Keep event",
                             "cancel-delete-event",
                             kit,
@@ -1818,10 +1870,9 @@ fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                                 }
                             },
                         )),
-                    ),
-            );
+                );
         } else {
-            body = body.child(text_button(
+            footer = footer.child(text_button(
                 "Delete event",
                 "delete-event",
                 kit,
@@ -1834,7 +1885,7 @@ fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             ));
         }
     }
-    body = body.child(
+    footer = footer.child(
         row()
             .key("event-editor-actions")
             .w_full()
@@ -1860,6 +1911,13 @@ fn calendar_event_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 |s: &mut AppState| s.save_calendar_event_form(),
             )),
     );
+    let body = col()
+        .key("event-editor-shell")
+        .w_full()
+        .child(body.max_h(400.0).scroll(ScrollSpec {
+            stick_bottom: false,
+        }))
+        .child(footer);
     dialog_frame("event-dialog", title, 560.0, theme, kit, body)
 }
 
@@ -3791,7 +3849,27 @@ mod tests {
         let mut rt = runtime(state);
         click(&mut rt, "delete-event");
         assert!(has_key(&rt, "event-delete-confirm"));
+        println!(
+            "confirm pos {:?} shell {:?} footer/cancel/save/confirm {:?} {:?} {:?} {:?}",
+            rt.find("confirm-delete-event"),
+            rt.find("event-editor-shell"),
+            rt.find("event-editor-footer"),
+            rt.find("cancel-event-editor"),
+            rt.find("save-event-editor"),
+            rt.find("event-delete-confirm")
+        );
         click(&mut rt, "confirm-delete-event");
+        println!(
+            "after click dialog {:?} form {:?} events {:?} commands {}",
+            rt.state.dialog,
+            rt.state.calendar_event_form.is_some(),
+            rt.state
+                .calendar_events
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            rt.state.pending_commands.len()
+        );
         rt.update(|state, _| {
             assert!(!state.calendar_events.iter().any(|event| event.id == "event-delete-test"));
             assert!(state.pending_commands.iter().any(|command| matches!(
@@ -3799,5 +3877,24 @@ mod tests {
                 BackendCommand::DeleteCalendarEvent { event_id, revision: 1 } if event_id == "event-delete-test"
             )));
         });
+    }
+
+    #[test]
+    fn move_calendar_event_start_preserves_duration() {
+        let mut state = AppState::demo();
+        state.open_new_calendar_event();
+        if let Some(form) = state.calendar_event_form.as_mut() {
+            form.start_date.replace_text("2026-03-10");
+            form.start_time.replace_text("09:00");
+            form.end_date.replace_text("2026-03-10");
+            form.end_time.replace_text("10:30");
+            form.start_anchor_date = "2026-03-10".into();
+            form.start_anchor_time = "09:00".into();
+            form.start_date.replace_text("2026-03-11");
+        }
+        state.move_calendar_event_start();
+        let form = state.calendar_event_form.expect("form");
+        assert_eq!(form.end_date.text, "2026-03-11");
+        assert_eq!(form.end_time.text, "10:30");
     }
 }

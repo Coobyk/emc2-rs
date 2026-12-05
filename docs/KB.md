@@ -230,7 +230,7 @@ pretending parity:
   explicit profiles are not migrated. Nested Electron `mail/` layout contents are
   still inspected read-only rather than transformed.
 
-- Ordinary local event creation, editing and deletion are now connected, including Schedule meeting from mail, stable creation ids, linked-source/account checks, invited-event account protection and confirmed deletion. The native editor still does not exactly reproduce the browser date/time controls, multiline notes control, account `<select>`, moving-start duration preservation or focus/unload interactions.
+- Ordinary local event creation, editing and deletion are now connected, including Schedule meeting from mail, stable creation ids, linked-source/account checks, invited-event account protection and confirmed deletion. The native editor still does not exactly reproduce the browser date/time controls, account `<select>` or focus/unload interactions.
 
 Treat these as gaps. Do not remove the warnings or cite removed Electron
 controls as proof.

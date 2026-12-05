@@ -1839,6 +1839,40 @@ pub struct EventFields {
     pub source_mail_id: Option<String>,
 }
 
+pub fn move_event_start(fields: &EventFields, start_date: &str, start_time: &str) -> EventFields {
+    let mut next = fields.clone();
+    next.start_date = start_date.into();
+    next.start_time = start_time.into();
+    if fields.all_day {
+        let parse = |day: &str| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok();
+        if let (Some(before_start), Some(before_end), Some(after_start)) = (
+            parse(&fields.start_date),
+            parse(&fields.end_date),
+            parse(start_date),
+        ) {
+            let length = (before_end - before_start).num_days().max(0);
+            if let Some(end) = after_start.checked_add_signed(Duration::days(length)) {
+                next.end_date = format_day(end);
+            }
+        }
+        return next;
+    }
+    let parse = |date: &str, time: &str| parse_local_event_time(date, time, false);
+    if let (Some(before_start), Some(before_end), Some(after_start)) = (
+        parse(&fields.start_date, &fields.start_time),
+        parse(&fields.end_date, &fields.end_time),
+        parse(start_date, start_time),
+    ) {
+        let length = before_end.timestamp_millis() - before_start.timestamp_millis();
+        if length > 0 {
+            let end = after_start + Duration::milliseconds(length);
+            next.end_date = end.format("%Y-%m-%d").to_string();
+            next.end_time = end.format("%H:%M").to_string();
+        }
+    }
+    next
+}
+
 pub fn blank_event_fields(
     now_ms: i64,
     selected_day: Option<&str>,
@@ -3062,6 +3096,12 @@ Bad\u{ad} Name,bad@example.com
         };
         assert!(event_input(&reversed).unwrap_err().contains("end after"));
         assert!(parse_attendee_list("not-an-address").is_err());
+
+        let moved = move_event_start(&timed, "2026-03-11", "10:00");
+        assert_eq!(moved.end_date, "2026-03-11");
+        assert_eq!(moved.end_time, "11:00");
+        let moved_day = move_event_start(&fields, "2026-03-12", "09:00");
+        assert_eq!(moved_day.end_date, "2026-03-13");
     }
 
     #[test]
