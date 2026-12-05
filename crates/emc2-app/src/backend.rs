@@ -1986,6 +1986,7 @@ impl BackendWorker {
                 return;
             }
             BackendCommand::CopyMcpToken => self.copy_mcp_token(),
+            BackendCommand::CopyOpenCodeConfig { id } => self.copy_open_code_config(&id),
             BackendCommand::CreateAgentGrant {
                 name,
                 account_ids,
@@ -4684,6 +4685,22 @@ impl BackendWorker {
         self.sink.emit(BackendEvent::SecretReadyForClipboard {
             label: "MCP bearer token".into(),
             secret: token,
+        });
+        Ok(())
+    }
+
+    fn copy_open_code_config(&mut self, id: &str) -> Result<(), BackendError> {
+        let grant = self
+            .store
+            .list_agent_grants()?
+            .into_iter()
+            .find(|grant| grant.id == id)
+            .ok_or_else(|| BackendError("Agent grant not found.".into()))?;
+        let config = emc2_core::open_code_config(&grant.token, emc2_core::OPENCODE_ENDPOINT)
+            .ok_or_else(|| BackendError("Agent grant credential is invalid.".into()))?;
+        self.sink.emit(BackendEvent::SecretReadyForClipboard {
+            label: format!("{} OpenCode config", grant.name),
+            secret: config,
         });
         Ok(())
     }

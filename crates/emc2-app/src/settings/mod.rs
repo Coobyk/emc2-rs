@@ -92,6 +92,7 @@ pub(crate) struct AgentGrantFormState {
     pub(crate) selected_accounts: Vec<String>,
     pub(crate) selected_tools: Vec<String>,
     pub(crate) confirm_delete_id: Option<String>,
+    pub(crate) open_setup_id: Option<String>,
 }
 
 thread_local! {

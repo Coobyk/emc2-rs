@@ -1,4 +1,4 @@
-use emc2_core::AgentTool;
+use emc2_core::{AgentTool, open_code_config_preview};
 use rune::{El, col, el, row};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
 
@@ -213,6 +213,9 @@ fn grant_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, grant: &AgentGrantS
     let confirm_id = id.clone();
     let confirming =
         settings_ui(|ui| ui.agent_grant.confirm_delete_id.as_deref() == Some(id.as_str()));
+    let setup_open = settings_ui(|ui| ui.agent_grant.open_setup_id.as_deref() == Some(id.as_str()));
+    let setup_toggle_id = id.clone();
+    let copy_setup_id = id.clone();
     let tools = if grant.tools.is_empty() {
         "No tools".into()
     } else {
@@ -285,7 +288,74 @@ fn grant_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, grant: &AgentGrantS
                         .build(kit)
                         .key(format!("revoke-agent-grant-{id}")),
                 ),
+        )
+        .child(
+            row()
+                .key(format!("agent-opencode-toggle-row-{id}"))
+                .w_full()
+                .child(
+                    Button::new(if setup_open {
+                        "Hide OpenCode setup"
+                    } else {
+                        "Connect OpenCode or another agent"
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |_: &mut AppState| {
+                        settings_ui_mut(|ui| {
+                            ui.agent_grant.open_setup_id = if ui.agent_grant.open_setup_id.as_deref()
+                                == Some(setup_toggle_id.as_str())
+                            {
+                                None
+                            } else {
+                                Some(setup_toggle_id.clone())
+                            };
+                        });
+                    })
+                    .build(kit)
+                    .key(format!("toggle-opencode-setup-{id}")),
+                ),
         );
+    if setup_open {
+        panel = panel.child(
+            col()
+                .key(format!("agent-opencode-setup-panel-{id}"))
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(theme.raised)
+                .border(1.0, theme.line)
+                .child(label_text("Advanced: manual setup", theme))
+                .child(description_text(
+                    "Connects OpenCode to this assistant and its selected permissions. Copy this config if one-button setup is unavailable. If you have no user config yet, save the copied JSON as one (~/.config/opencode/opencode.json, or an existing opencode.jsonc). If you already have one, add only the copied mcp.emc2 entry to its mcp object, never the whole root. Never use a project config. Keep the app running, restart OpenCode and run opencode mcp list.",
+                    theme,
+                ))
+                .child(description_text(open_code_config_preview(), theme))
+                .child(
+                    row()
+                        .key(format!("agent-opencode-copy-row-{id}"))
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Button::new("Copy OpenCode config")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut AppState| {
+                                    s.pending_commands.push(BackendCommand::CopyOpenCodeConfig {
+                                        id: copy_setup_id.clone(),
+                                    });
+                                })
+                                .build(kit)
+                                .key(format!("copy-opencode-config-{id}")),
+                        )
+                        .child(description_text(
+                            "The copied config contains this grant credential. Keep it private; the secure clipboard copy expires after 90 seconds.",
+                            theme,
+                        )),
+                ),
+        );
+    }
     if confirming {
         panel = panel.child(
             col()
@@ -556,7 +626,7 @@ pub(crate) fn agents_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> 
                 integration_note(
                     "ai-management-gap",
                     theme,
-                    "Agent grant creation, editing, revocation and token rotation are wired here. External AI provider keys, automation scheduling and scoped client setup are not yet modeled in the current backend contract, so they are not rendered as fake editable controls.",
+                    "Agent grant creation, editing, revocation, token rotation and manual OpenCode client configuration are wired here. External AI provider keys, automation scheduling and native one-click client installation are not yet modeled in the current backend contract, so they are not rendered as fake editable controls.",
                 ),
             ],
         ))
@@ -711,6 +781,23 @@ mod tests {
         assert!(rt.state.pending_commands.iter().any(|command| matches!(
             command,
             BackendCommand::DeleteAgentGrant { id } if id == "grant-1"
+        )));
+    }
+
+    #[test]
+    fn opencode_manual_setup_opens_and_queues_scoped_config_copy() {
+        let mut rt = runtime();
+        let grant = demo_grant(&rt.state);
+        rt.state.agent_grants.push(grant);
+        rt.frame(0.0);
+
+        click_key(&mut rt, "toggle-opencode-setup-grant-1");
+        assert!(rt.find("agent-opencode-setup-panel-grant-1").is_some());
+        assert!(rt.find("copy-opencode-config-grant-1").is_some());
+        click_key(&mut rt, "copy-opencode-config-grant-1");
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::CopyOpenCodeConfig { id } if id == "grant-1"
         )));
     }
 

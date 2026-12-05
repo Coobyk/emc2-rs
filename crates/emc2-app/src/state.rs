@@ -1396,6 +1396,9 @@ pub enum BackendCommand {
     },
     RegenerateMcpToken,
     CopyMcpToken,
+    CopyOpenCodeConfig {
+        id: String,
+    },
     CreateAgentGrant {
         name: String,
         account_ids: Vec<String>,
