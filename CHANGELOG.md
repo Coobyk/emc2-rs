@@ -117,6 +117,7 @@ unversioned history without treating it as a release record.
 - CI now runs `cargo check --workspace --all-targets --locked` on Windows, and a manual release workflow builds unsigned Linux x64, Windows x64 and macOS arm64 archives with `SHA256SUMS.txt`.
 
 ### Changed
+- Opening snooze for an active snooze now preloads its return time like the original.
 - Opening custom snooze now focuses its date-time control like the original.
 - Custom snooze date-time fields now use browser-style segment navigation, keyboard stepping, and the original current-time lower bound.
 - Event end-date stepping now honors the original control range from the start date through fourteen days later.

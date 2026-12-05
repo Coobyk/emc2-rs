@@ -2552,6 +2552,23 @@ impl AppState {
         }
     }
 
+    pub fn open_snooze_dialog(&mut self, mail_id: &str) {
+        self.dialog = Some(DialogKind::Snooze(mail_id.to_string()));
+        let now = self.now_ms();
+        if let Some(until) = self
+            .messages
+            .iter()
+            .find(|mail| mail.id == mail_id)
+            .and_then(|mail| mail.snoozed_until)
+            .filter(|until| *until > now)
+            && let Some(local) = chrono::Local.timestamp_millis_opt(until).single()
+        {
+            self.command_palette_edit
+                .replace_text(local.format("%Y-%m-%dT%H:%M").to_string());
+            self.command_palette_edit.focused = true;
+        }
+    }
+
     pub fn close_search_options(&mut self) {
         self.search_options_open = false;
         self.label_filter_open = false;
@@ -5091,7 +5108,7 @@ impl AppState {
             }
             A::Snooze if mail_scope => {
                 if let Some(id) = self.action_mail_id() {
-                    self.dialog = Some(DialogKind::Snooze(id));
+                    self.open_snooze_dialog(&id);
                     true
                 } else {
                     false

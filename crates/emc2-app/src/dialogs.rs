@@ -464,7 +464,7 @@ fn execute_mail_action(s: &mut AppState, kind: MailActionKind, mail_id: &str) {
             }
         }
         MailActionKind::Snooze => {
-            s.dialog = Some(DialogKind::Snooze(mail_id.to_string()));
+            s.open_snooze_dialog(mail_id);
         }
         MailActionKind::Trash => {
             s.dialog = Some(DialogKind::ReaderMoreMenu(format!(
@@ -3252,7 +3252,7 @@ fn canonical_menu_rows(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
             kit,
             move |s: &mut AppState| {
                 if label == "Snooze" {
-                    s.dialog = Some(DialogKind::Snooze(id.clone()));
+                    s.open_snooze_dialog(&id);
                 } else if label == "Return to inbox (undo Handled)" {
                     if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == id) {
                         mail.handled = None;
