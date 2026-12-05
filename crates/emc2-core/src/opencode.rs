@@ -244,6 +244,26 @@ fn with_entry(text: &str, credential: &str) -> Refused<String> {
     Ok(root.to_string())
 }
 
+fn create_private_dir_all(dir: &Path) -> Refused<()> {
+    let mut missing = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if present(path)? {
+            break;
+        }
+        missing.push(path.to_path_buf());
+        cursor = path.parent();
+    }
+    fs::create_dir_all(dir).map_err(|_| Refusal::Location)?;
+    #[cfg(unix)]
+    for path in missing {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|_| Refusal::Location)?;
+    }
+    Ok(())
+}
+
 fn write_private_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -264,7 +284,7 @@ fn write_config_file(
     replace: bool,
     expect: Option<[u8; 32]>,
 ) -> Refused<()> {
-    fs::create_dir_all(dir).map_err(|_| Refusal::Location)?;
+    create_private_dir_all(dir)?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let staged = dir.join(format!(".emc2-opencode-{suffix}.tmp"));
     let backup = replace.then(|| dir.join(format!(".emc2-opencode-{suffix}.backup")));
@@ -442,9 +462,25 @@ mod tests {
         let home = temp_home();
         assert_eq!(setup_in(home.clone(), false), OpenCodeSetupResult::Saved);
         let path = home.join(".config/opencode/opencode.json");
-        let text = fs::read_to_string(path).expect("config written");
+        let text = fs::read_to_string(&path).expect("config written");
         assert!(text.contains("\"emc2\""));
         assert!(text.contains(OPENCODE_ENDPOINT));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(home.join(".config/opencode"))
+                    .expect("dir")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&path).expect("file").permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(setup_in(home.clone(), false), OpenCodeSetupResult::Saved);
         let _ = fs::remove_dir_all(home);
     }
