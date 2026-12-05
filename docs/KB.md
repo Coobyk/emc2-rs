@@ -195,8 +195,10 @@ pretending parity:
   pairing target or Node CLI for the Rust client. The system-tray
   keep-running-on-close option is best-effort and quits cleanly when no tray
   host is available.
-- Startup inspection of a legacy Electron profile is read-only; the nested
-  `mail/` layout is not migrated automatically on startup.
+- Startup migrates the legacy “Aggregate Mail” profile once before opening the
+  default encrypted profile, using the same no-overwrite carried-entry contract;
+  explicit profiles are not migrated. Nested Electron `mail/` layout contents are
+  still inspected read-only rather than transformed.
 
 Treat these as gaps. Do not remove the warnings or cite removed Electron
 controls as proof.

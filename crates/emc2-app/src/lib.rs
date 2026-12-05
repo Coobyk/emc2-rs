@@ -13,7 +13,7 @@ pub mod state;
 pub mod theme;
 pub mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -408,6 +408,15 @@ fn app_spec() -> AppSpec<AppState> {
     }
 }
 
+fn migrate_default_user_data(target: &Path) -> Result<(), String> {
+    let Some(app_data) = target.parent() else {
+        return Ok(());
+    };
+    emc2_store::migrate_legacy_user_data(app_data, target)
+        .map(|_| ())
+        .map_err(|error| format!("Unable to migrate the previous Emc² profile: {error}"))
+}
+
 fn init_app_state() -> AppState {
     if headless_requested() {
         return finalize_app_state(AppState::demo());
@@ -416,6 +425,11 @@ fn init_app_state() -> AppState {
     let ProfileConfig::IsolatedProfile(path) = profile else {
         return finalize_app_state(AppState::demo());
     };
+    if PROFILE_ORIGIN.get().copied().unwrap_or_default() == ProfileOrigin::DefaultSentinel
+        && let Err(error) = migrate_default_user_data(&path)
+    {
+        return finalize_app_state(profile_error_state(error));
+    }
     match BackendBridge::connect(&ProfileConfig::IsolatedProfile(path.clone())) {
         Ok(Some(bridge)) => match bridge.initial_state() {
             Ok(mut state) => {
@@ -1106,6 +1120,29 @@ mod tests {
                 .iter()
                 .any(|element| element.key.as_deref() == Some("linux-local-key-warning"))
         );
+    }
+
+    #[test]
+    fn default_profile_startup_migration_carries_legacy_entries_once() {
+        let root = std::env::temp_dir().join(format!(
+            "emc2-startup-migration-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let legacy = root.join("Aggregate Mail");
+        let target = root.join("emc2");
+        std::fs::create_dir_all(legacy.join("mail")).expect("create legacy mail");
+        std::fs::write(legacy.join("mail").join("mail.sqlite"), b"store").expect("write legacy");
+        migrate_default_user_data(&target).expect("migrate legacy profile");
+        assert_eq!(
+            std::fs::read(target.join("mail").join("mail.sqlite")).expect("read migrated"),
+            b"store"
+        );
+        assert!(target.join(".renamed-to-emc2").exists());
+        migrate_default_user_data(&target).expect("second migration is a no-op");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
