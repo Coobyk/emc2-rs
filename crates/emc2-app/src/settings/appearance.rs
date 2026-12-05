@@ -263,22 +263,42 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
     if state.theme.accent == AccentChoice::Pink {
         accent_choices.insert(2, AccentChoice::Pink);
     }
-    let mut accents = row().key("accent-swatches").gap(8.0).center_y();
+    let mut accents = row()
+        .key("accent-swatches")
+        .gap(10.0)
+        .center_y()
+        .role("radiogroup")
+        .label("Accent");
     for accent in accent_choices {
         let name = accent.label();
         let selected = state.theme.accent == accent;
         accents = accents.child(
             el().key(format!("accent-swatch-{name}"))
-                .size(28.0, 28.0)
-                .radius(14.0)
+                .size(22.0, 22.0)
+                .radius(11.0)
                 .fill(accent.color(theme.is_dark))
-                .border(
-                    if selected { 2.0 } else { 1.0 },
-                    if selected { theme.text } else { theme.line },
-                )
+                .box_shadow(rune::Shadow {
+                    spread: if selected { 2.0 } else { 0.0 },
+                    color: if selected {
+                        theme.surface
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    ..rune::Shadow::default()
+                })
+                .box_shadow(rune::Shadow {
+                    spread: if selected { 3.5 } else { 0.0 },
+                    color: if selected {
+                        theme.text
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    ..rune::Shadow::default()
+                })
                 .focusable(true)
-                .role("button")
-                .label(format!("Use {name} accent"))
+                .role("radio")
+                .checked(selected)
+                .label(name)
                 .on_press(move |s: &mut AppState| s.theme.accent = accent),
         );
     }
@@ -310,7 +330,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         theme_rows.push(setting_row(
             "accent-row",
             theme,
-            "Accent color",
+            "Accent",
             "Used for selection, primary actions and focus.",
             accents,
         ));
