@@ -215,7 +215,14 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         overlays.push(mobile_sidebar_overlay(state, &theme, &kit));
     }
     if state.search_options_open {
-        overlays.push(shell::search_options_popover(state, &theme, &kit));
+        let mut filter_layer = Vec::new();
+        overlays.push(shell::search_options_popover(
+            state,
+            &theme,
+            &kit,
+            &mut filter_layer,
+        ));
+        overlays.extend(filter_layer);
     }
     if settings_open && let NavRoute::Settings(section) = state.route {
         overlays.push(settings_overlay(state, &theme, &kit, section));

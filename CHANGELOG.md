@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Mail read/sort/Gmail-label controls are now consolidated in the toolbar filter popover like Electron, including the account-scoped privacy-safe label dropdown, instead of being duplicated in the mail rails.
 - The mail filter popover now includes the original pinned-mail shortcuts, conditional reset action, exact section labels, current-view preservation for pinned search, and click-outside dismissal.
 - IMAP archive and inbox restoration now validate exact mailbox bindings and Message-ID identity, use Gmail COPY semantics where appropriate, and commit confirmed post-move mailbox/UID identity.
 - Calendar event editing now uses a native account dropdown with privacy-safe labels and normalizes disconnected original accounts with the original explanatory guidance.

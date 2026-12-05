@@ -10,10 +10,9 @@ use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, SurfaceFit, TextStyle, Tx, col, el,
     hairline, icon, rich, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Select};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::icons;
-use crate::shell::account_label;
 use crate::state::{
     AppState, BackendCommand, MailSort, MailView, NavRoute, ReadFilter, RelevanceFilter,
 };
@@ -468,7 +467,6 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
         .fill(theme.surface)
         .focusable(true)
         .on_key(|state: &mut AppState, ev: &KeyEvent, tx: &mut Tx| handle_list_key(state, ev, tx));
-    let mut layer = Vec::new();
     root = root.child(category_rail(
         state,
         theme,
@@ -477,7 +475,6 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
         searching,
         visible.len(),
         side_by_side,
-        &mut layer,
     ));
     if typo_fallback {
         root = root.child(typo_banner(theme));
@@ -495,9 +492,6 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
             kit,
             state.now_ms(),
         ));
-    }
-    for overlay in layer {
-        root = root.child(overlay);
     }
     root
 }
@@ -632,7 +626,6 @@ fn category_rail(
     searching: bool,
     visible_count: usize,
     compact_tabs: bool,
-    layer: &mut Vec<El>,
 ) -> El {
     let selection_count = selected_in_scope(state).len();
     let mut rail = row()
@@ -657,9 +650,8 @@ fn category_rail(
             .gap(8.0)
             .child(inbox_tabs(state, theme, compact_tabs))
             .child(rune::spacer())
-            .child(label_filter_select(state, kit, layer))
     } else {
-        summary_controls(state, theme, kit, layer, view, visible_count)
+        summary_controls(theme, view, visible_count)
     };
     rail.child(content.grow(1.0).min_w(0.0).shrink())
 }
@@ -1021,14 +1013,7 @@ fn inbox_tab_slug(tab: InboxTab) -> &'static str {
     }
 }
 
-fn summary_controls(
-    state: &AppState,
-    theme: &Emc2Theme,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-    view: MailView,
-    visible_count: usize,
-) -> El {
+fn summary_controls(theme: &Emc2Theme, view: MailView, visible_count: usize) -> El {
     let title = match view {
         MailView::Inbox => "Inbox",
         MailView::Sent => "Sent",
@@ -1039,12 +1024,6 @@ fn summary_controls(
         MailView::Archive => "Archive",
         MailView::AllCached => "All cached",
         MailView::Trash => "Trash",
-    };
-    let read_selected = usize::from(state.read_filter == ReadFilter::Unread);
-    let sort_selected = match state.mail_sort {
-        MailSort::Newest => 0,
-        MailSort::Oldest => 1,
-        MailSort::Relevance => 2,
     };
     row()
         .key("mail-summary-controls")
@@ -1059,95 +1038,6 @@ fn summary_controls(
                 .shrink(),
         )
         .child(rune::spacer())
-        .child(
-            SegmentedControl::new(&["All", "Unread"], Some(read_selected))
-                .label("Read filter")
-                .width(Some(112.0))
-                .on_pick(|state: &mut AppState, index, _| {
-                    state.read_filter = if index == 1 {
-                        ReadFilter::Unread
-                    } else {
-                        ReadFilter::All
-                    };
-                })
-                .build(kit)
-                .key("mail-read-filter"),
-        )
-        .child(
-            SegmentedControl::new(&["Newest", "Oldest", "Relevance"], Some(sort_selected))
-                .label("Sort mail")
-                .width(Some(218.0))
-                .on_pick(|state: &mut AppState, index, _| {
-                    state.mail_sort = match index {
-                        1 => MailSort::Oldest,
-                        2 => MailSort::Relevance,
-                        _ => MailSort::Newest,
-                    };
-                })
-                .build(kit)
-                .key("mail-sort-selector"),
-        )
-        .child(label_filter_select(state, kit, layer))
-}
-
-fn label_filter_select(state: &AppState, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let mut entries = Vec::new();
-    for label in &state.labels {
-        if label.label_type != emc2_core::GmailLabelType::User
-            || state
-                .account_filter
-                .as_ref()
-                .is_some_and(|account| account != &label.account_id)
-        {
-            continue;
-        }
-        let owner = state
-            .accounts
-            .iter()
-            .position(|account| account.id == label.account_id)
-            .map(|index| account_label(state, index, &state.accounts[index]))
-            .unwrap_or_else(|| "Gmail".into());
-        let name = state.display_text(&label.name, None);
-        let display = if state.account_filter.is_some() {
-            name
-        } else {
-            format!("{name} ({owner})")
-        };
-        entries.push((display, format!("{}:{}", label.account_id, label.id)));
-    }
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    entries.dedup_by(|left, right| left.0 == right.0);
-    if entries.is_empty() {
-        return el().key("mail-label-filter-empty").size(0.0, 0.0);
-    }
-    let mut displays = vec!["All labels".to_string()];
-    displays.extend(entries.iter().map(|(display, _)| display.clone()));
-    let current = entries
-        .iter()
-        .find(|(_, value)| Some(value) == state.label_filter.as_ref())
-        .map(|(display, _)| display.clone());
-    Select::new("mail-label-filter", &displays)
-        .label("Filter by Gmail label")
-        .placeholder("All labels")
-        .current(current.as_deref().or(Some("All labels")))
-        .open(state.label_filter_open)
-        .on_toggle(|state: &mut AppState| {
-            state.label_filter_open = !state.label_filter_open;
-        })
-        .on_close(|state: &mut AppState| state.label_filter_open = false)
-        .on_choose(move |state: &mut AppState, value: &str, _tx: &mut Tx| {
-            state.label_filter = if value == "All labels" {
-                None
-            } else {
-                entries
-                    .iter()
-                    .find(|(display, _)| display == value)
-                    .map(|(_, value)| value.clone())
-            };
-            state.label_filter_open = false;
-        })
-        .build(kit, layer)
-        .max_w(220.0)
 }
 
 fn typo_banner(theme: &Emc2Theme) -> El {
@@ -2297,9 +2187,14 @@ mod tests {
 
     #[test]
     fn label_filter_select_opens_and_applies_account_scoped_choice() {
+        fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            crate::view(state, cx)
+        }
+
         let mut state = AppState::demo();
         state.route = NavRoute::Mail(MailView::Archive);
-        let mut runtime = Runtime::new(state, list_view, (1120.0, 720.0), Env::new(true, 1.0));
+        state.search_options_open = true;
+        let mut runtime = Runtime::new(state, app_view, (1120.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let (x, y) = runtime
             .find("mail-label-filter-trigger")
@@ -2320,13 +2215,13 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_inbox_rail_exposes_label_filter() {
+    fn ordinary_inbox_rail_leaves_label_filter_to_the_filter_popover() {
         let mut state = AppState::demo();
         state.route = NavRoute::Mail(MailView::Inbox);
         let mut runtime = Runtime::new(state, list_view, (1120.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find("inbox-tabs").is_some());
-        assert!(runtime.find("mail-label-filter-trigger").is_some());
+        assert!(runtime.find("mail-label-filter-trigger").is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use emc2_core::{Account, provider_name};
-use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, text, text_input};
-use rune_kit::{Kit, Loader};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune_kit::{Kit, Loader, Select};
 
 use crate::icons;
 use crate::state::{
@@ -628,7 +628,84 @@ pub fn view_toolbar(
     toolbar
 }
 
-pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let mut entries = Vec::new();
+    for label in &state.labels {
+        if label.label_type != emc2_core::GmailLabelType::User
+            || state
+                .account_filter
+                .as_ref()
+                .is_some_and(|account| account != &label.account_id)
+        {
+            continue;
+        }
+        let owner = state
+            .accounts
+            .iter()
+            .position(|account| account.id == label.account_id)
+            .map(|index| account_label(state, index, &state.accounts[index]))
+            .unwrap_or_else(|| "Gmail".into());
+        let name = state.display_text(&label.name, None);
+        let display = if state.account_filter.is_some() {
+            name
+        } else {
+            format!("{name} ({owner})")
+        };
+        entries.push((display, format!("{}:{}", label.account_id, label.id)));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries.dedup_by(|left, right| left.0 == right.0);
+    if entries.is_empty() {
+        return el().key("mail-label-filter-empty").size(0.0, 0.0);
+    }
+    let mut displays = vec!["All labels".to_string()];
+    displays.extend(entries.iter().map(|(display, _)| display.clone()));
+    let current = entries
+        .iter()
+        .find(|(_, value)| Some(value) == state.label_filter.as_ref())
+        .map(|(display, _)| display.clone());
+    let select = Select::new("mail-label-filter", &displays)
+        .label("Filter by Gmail label")
+        .placeholder("All labels")
+        .current(current.as_deref().or(Some("All labels")))
+        .open(state.label_filter_open)
+        .on_toggle(|state: &mut AppState| {
+            state.label_filter_open = !state.label_filter_open;
+        })
+        .on_close(|state: &mut AppState| state.label_filter_open = false)
+        .on_choose(move |state: &mut AppState, value: &str, _tx: &mut Tx| {
+            state.label_filter = if value == "All labels" {
+                None
+            } else {
+                entries
+                    .iter()
+                    .find(|(display, _)| display == value)
+                    .map(|(_, value)| value.clone())
+            };
+            state.label_filter_open = false;
+        })
+        .build(kit, layer)
+        .w_full();
+    row()
+        .key("filter-label-row")
+        .w_full()
+        .gap(5.0)
+        .center_y()
+        .child(
+            text("Gmail label")
+                .font(type_style(kit, 11.0, 650.0, theme))
+                .color(theme.text_faint)
+                .w(64.0),
+        )
+        .child(select.grow(1.0).min_w(0.0))
+}
+
+pub(crate) fn search_options_popover(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     if !matches!(state.route, NavRoute::Mail(_)) {
         return col().key("toolbar-search-options-hidden");
     }
@@ -819,6 +896,7 @@ pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &
                     },
                 )),
         )
+        .child(label_filter_row(state, theme, kit, layer))
         .child(
             row()
                 .gap(5.0)
