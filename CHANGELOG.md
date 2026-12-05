@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- About storage copy now exactly reflects whether the profile is protected by system credential encryption or the weaker Linux local-key/file-permission fallback.
 - Workspace backup contents are now collapsed behind the original “Backup contents” disclosure instead of always occupying the About/backup settings page.
 - In-app-only system notification sound now produces a short native fallback tone when desktop notifications are disabled, instead of being silent; desktop notifications still use the operating-system notification sound.
 - About settings now use the original sync, closing, notification, archive, snooze and disconnect explanations, removing stale native-shell wording that incorrectly said notification scheduling was unavailable.

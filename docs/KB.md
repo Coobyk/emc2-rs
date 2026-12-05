@@ -188,7 +188,7 @@ pretending parity:
   setup/sorting keys and MCP connection controls now use native collapsible
   disclosures; their summary row chrome and expansion animation are close but
   not pixel/timing identical. About facts now use the original sync, closing,
-  notification, archive, snooze and disconnect explanations.
+  notification, archive, snooze, disconnect and credential-storage explanations.
 - Rich compose formatting is implemented through the native rich text editor,
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.

@@ -47,7 +47,16 @@ pub(crate) fn about_section(state: &AppState, theme: &Emc2Theme) -> El {
             "Key protection",
             state.key_source_label.clone(),
         ),
-        plain_row("about-storage-row", theme, "Storage", "Encrypted SQLite"),
+        plain_row(
+            "about-storage-row",
+            theme,
+            "Storage",
+            if state.linux_local_key_fallback {
+                "Mail is stored on this computer protected by a local key and file permissions only (weaker than system credential encryption)."
+            } else {
+                "Mail is stored encrypted on this computer."
+            },
+        ),
         plain_row(
             "about-platform-row",
             theme,
@@ -399,6 +408,24 @@ mod tests {
         ] {
             assert_key(&mut runtime, key);
         }
+    }
+
+    #[test]
+    fn storage_fact_matches_credential_protection_mode() {
+        let mut secure = runtime_for(AppState::demo());
+        secure.frame(0.0);
+        assert!(
+            secure
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref()
+                    == Some("Mail is stored encrypted on this computer."))
+        );
+        let mut state = AppState::demo();
+        state.linux_local_key_fallback = true;
+        let mut fallback = runtime_for(state);
+        fallback.frame(0.0);
+        assert!(fallback.elements().iter().any(|element| element.text.as_deref() == Some("Mail is stored on this computer protected by a local key and file permissions only (weaker than system credential encryption).")));
     }
 
     #[test]
