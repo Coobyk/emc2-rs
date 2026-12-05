@@ -162,10 +162,9 @@ pretending parity:
 - Rich compose formatting is implemented through the native rich text editor,
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.
-- BIMI DNS logo lookup is not implemented yet, so sender-published BIMI
-  marks do not participate between the theSVG registry and favicon fallback.
-  Individual logo loading also lacks the original short-lived negative-cache
-  semantics beyond the current session.
+- BIMI DNS logo lookup and the registry+BIMI unknown-domain negative cache
+  are implemented. Favicon fallback loading still lacks some of the original
+  in-memory miss caching, request coalescing and concurrency caps.
 - Custom notification audio files and in-app sound playback are not
   implemented in the native shell. The original Custom audio choice is
   disabled; System default and Off are implemented. Desktop notification clicks

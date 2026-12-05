@@ -11,6 +11,7 @@ chrono.workspace = true
 emc2-core.workspace = true
 emc2-store.workspace = true
 futures-util.workspace = true
+hickory-resolver.workspace = true
 imap.workspace = true
 lettre.workspace = true
 mail-parser.workspace = true

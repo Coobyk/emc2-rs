@@ -65,6 +65,52 @@ fn memory() -> &'static RegistryMemory {
     MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type MissMemory = Mutex<HashMap<PathBuf, HashMap<String, Instant>>>;
+
+fn miss_memory() -> &'static MissMemory {
+    static MEMORY: OnceLock<MissMemory> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn known_missing_logo(dir: &Path, domain: &str) -> bool {
+    let Ok(mut memory) = miss_memory().lock() else {
+        return false;
+    };
+    if memory.len() > 4
+        && let Some(oldest) = memory.keys().next().cloned()
+    {
+        memory.remove(&oldest);
+    }
+    let Some(misses) = memory.get_mut(dir) else {
+        return false;
+    };
+    misses.retain(|_, at| at.elapsed() < REGISTRY_RETRY);
+    misses.contains_key(domain)
+}
+
+fn record_missing_logo(dir: &Path, domain: &str) {
+    let Ok(mut memory) = miss_memory().lock() else {
+        return;
+    };
+    if memory.len() >= 4
+        && !memory.contains_key(dir)
+        && let Some(oldest) = memory.keys().next().cloned()
+    {
+        memory.remove(&oldest);
+    }
+    let misses = memory.entry(dir.to_path_buf()).or_default();
+    misses.retain(|_, at| at.elapsed() < REGISTRY_RETRY);
+    if misses.len() >= 512
+        && let Some(oldest) = misses
+            .iter()
+            .max_by_key(|(_, at)| at.elapsed())
+            .map(|(domain, _)| domain.clone())
+    {
+        misses.remove(&oldest);
+    }
+    misses.insert(domain.into(), Instant::now());
+}
+
 pub fn normalize_domain(value: &str) -> Option<String> {
     let host = value
         .rsplit('@')
@@ -321,9 +367,8 @@ fn valid_svg(bytes: &[u8]) -> bool {
     let prefix: Vec<u8> = bytes.iter().take(256).copied().collect();
     let start = String::from_utf8_lossy(&prefix);
     let start = start.trim_start();
-    start.starts_with("<?xml")
-        || start.starts_with("<svg")
-        || start.to_ascii_lowercase().starts_with("<!doctype svg")
+    let lower = start.to_ascii_lowercase();
+    lower.starts_with("<?xml") || lower.starts_with("<svg") || lower.starts_with("<!doctype svg")
 }
 
 fn read_file_capped(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
@@ -564,11 +609,30 @@ async fn resolve_with_registry(
         return (LogoStatus::Found, Some(image));
     }
 
+    let stale_logo = || {
+        read_svg_cache(&svg_file).map(|(bytes, _)| LogoImage {
+            content_type: "image/svg+xml".into(),
+            bytes,
+        })
+    };
+
+    if known_missing_logo(dir, domain) {
+        if let Some(image) = stale_logo() {
+            return (LogoStatus::Found, Some(image));
+        }
+        if favicon_fallback && let Some(image) = download_favicon(domain).await {
+            write_fallback_cache(&fallback_file, &image);
+            trim_image_cache(&cache_dir);
+            return (LogoStatus::Found, Some(image));
+        }
+        return (LogoStatus::Missing, None);
+    }
+
     let entry = index
         .as_deref()
         .and_then(|index| match_domain(index, domain));
-    if let Some(entry) = entry
-        && let Some(bytes) = download_icon(&entry).await
+    if let Some(entry) = entry.as_ref()
+        && let Some(bytes) = download_icon(entry).await
     {
         write_atomic(&svg_file, &bytes);
         trim_image_cache(&cache_dir);
@@ -580,27 +644,43 @@ async fn resolve_with_registry(
             }),
         );
     }
+
+    let bimi = crate::bimi::bimi_logo(domain).await;
+    if let crate::bimi::BimiResult::Found(bytes) = bimi {
+        write_atomic(&svg_file, &bytes);
+        trim_image_cache(&cache_dir);
+        return (
+            LogoStatus::Found,
+            Some(LogoImage {
+                content_type: "image/svg+xml".into(),
+                bytes,
+            }),
+        );
+    }
+
+    // A stale registry/BIMI SVG outranks the favicon service even when its
+    // refresh just failed. The renderer-facing fallback is only used when no
+    // curated or sender-published mark exists at all.
+    if let Some(image) = stale_logo() {
+        return (LogoStatus::Found, Some(image));
+    }
     if favicon_fallback && let Some(image) = download_favicon(domain).await {
         write_fallback_cache(&fallback_file, &image);
         trim_image_cache(&cache_dir);
         return (LogoStatus::Found, Some(image));
     }
-    if index.is_none() {
-        if let Some((bytes, _)) = read_svg_cache(&svg_file) {
-            return (
-                LogoStatus::Failed,
-                Some(LogoImage {
-                    content_type: "image/svg+xml".into(),
-                    bytes,
-                }),
-            );
-        }
-        if let Some((image, _)) = read_fallback_cache(&fallback_file) {
-            return (LogoStatus::Failed, Some(image));
-        }
+
+    if index.is_none() || bimi == crate::bimi::BimiResult::Failed {
         return (LogoStatus::Failed, None);
     }
-    (LogoStatus::Missing, None)
+    if entry.is_none() {
+        // Unknown domains are remembered briefly only after both the registry
+        // answered and BIMI affirmatively produced no usable logo. Failed BIMI
+        // lookups and registry icon download failures are retried.
+        record_missing_logo(dir, domain);
+        return (LogoStatus::Missing, None);
+    }
+    (LogoStatus::Failed, None)
 }
 
 pub async fn resolve_logo(dir: &Path, value: &str) -> (LogoStatus, Option<LogoImage>) {
