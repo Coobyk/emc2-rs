@@ -1934,6 +1934,61 @@ pub struct EventFields {
     pub source_mail_id: Option<String>,
 }
 
+fn wrap_step(value: u32, min: u32, max: u32, delta: i32) -> u32 {
+    let span = (max - min + 1) as i32;
+    let zero = (value as i32) - (min as i32);
+    (min as i32 + (zero + delta).rem_euclid(span)) as u32
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|date| date.pred_opt())
+        .map(|date| date.day())
+        .unwrap_or(28)
+}
+
+/// Steps one browser-style date segment (`YYYY-MM-DD`) by caret position.
+pub fn step_date_input_value(value: &str, caret: usize, delta: i32) -> Option<String> {
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    if date.year() < 1970 {
+        return None;
+    }
+    let next = if caret <= 4 {
+        let year = (date.year() + delta).clamp(1970, 9999);
+        let day = date.day().min(days_in_month(year, date.month()));
+        NaiveDate::from_ymd_opt(year, date.month(), day)?
+    } else if caret <= 7 {
+        let month = wrap_step(date.month(), 1, 12, delta);
+        let day = date.day().min(days_in_month(date.year(), month));
+        NaiveDate::from_ymd_opt(date.year(), month, day)?
+    } else {
+        let day = wrap_step(
+            date.day(),
+            1,
+            days_in_month(date.year(), date.month()),
+            delta,
+        );
+        NaiveDate::from_ymd_opt(date.year(), date.month(), day)?
+    };
+    Some(format_day(next))
+}
+
+/// Steps one browser-style time segment (`HH:MM`) by caret position.
+pub fn step_time_input_value(value: &str, caret: usize, delta: i32) -> Option<String> {
+    let time = chrono::NaiveTime::parse_from_str(value, "%H:%M").ok()?;
+    let (hour, minute) = if caret <= 2 {
+        (wrap_step(time.hour(), 0, 23, delta), time.minute())
+    } else {
+        (time.hour(), wrap_step(time.minute(), 0, 59, delta))
+    };
+    chrono::NaiveTime::from_hms_opt(hour, minute, 0).map(|time| time.format("%H:%M").to_string())
+}
+
 pub fn move_event_start(fields: &EventFields, start_date: &str, start_time: &str) -> EventFields {
     let mut next = fields.clone();
     next.start_date = start_date.into();
@@ -3308,6 +3363,27 @@ Bad\u{ad} Name,bad@example.com
         assert_eq!(moved.end_time, "11:00");
         let moved_day = move_event_start(&fields, "2026-03-12", "09:00");
         assert_eq!(moved_day.end_date, "2026-03-13");
+        assert_eq!(
+            step_date_input_value("2026-03-10", 9, 1).as_deref(),
+            Some("2026-03-11")
+        );
+        assert_eq!(
+            step_date_input_value("2026-03-31", 6, 1).as_deref(),
+            Some("2026-04-30")
+        );
+        assert_eq!(
+            step_date_input_value("2026-01-31", 6, 1).as_deref(),
+            Some("2026-02-28")
+        );
+        assert_eq!(
+            step_time_input_value("09:59", 4, 1).as_deref(),
+            Some("09:00")
+        );
+        assert_eq!(
+            step_time_input_value("23:30", 1, 1).as_deref(),
+            Some("00:30")
+        );
+        assert!(step_date_input_value("1969-12-31", 1, 1).is_none());
     }
 
     #[test]

@@ -1045,6 +1045,14 @@ pub struct TeachForm {
     pub account_scoped: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarEventStepTarget {
+    StartDate,
+    StartTime,
+    EndDate,
+    EndTime,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalendarEventForm {
     pub creation_id: String,
@@ -4389,6 +4397,75 @@ impl AppState {
         ));
         self.normalize_calendar_event_form_account();
         self.dialog = Some(DialogKind::CalendarEventEditor);
+    }
+
+    pub fn move_calendar_event_field_segment(
+        &mut self,
+        target: CalendarEventStepTarget,
+        direction: i32,
+    ) -> bool {
+        let Some(form) = self.calendar_event_form.as_mut() else {
+            return false;
+        };
+        let (edit, boundaries) = match target {
+            CalendarEventStepTarget::StartDate => (&mut form.start_date, &[5, 8][..]),
+            CalendarEventStepTarget::EndDate => (&mut form.end_date, &[5, 8][..]),
+            CalendarEventStepTarget::StartTime => (&mut form.start_time, &[3][..]),
+            CalendarEventStepTarget::EndTime => (&mut form.end_time, &[3][..]),
+        };
+        let caret = edit.focus;
+        let next = if direction > 0 {
+            boundaries
+                .iter()
+                .copied()
+                .find(|boundary| *boundary > caret)
+                .unwrap_or(edit.text.len())
+        } else {
+            boundaries
+                .iter()
+                .copied()
+                .rev()
+                .find(|boundary| *boundary < caret)
+                .unwrap_or(0)
+        };
+        edit.set_caret(next);
+        true
+    }
+
+    pub fn step_calendar_event_field(
+        &mut self,
+        target: CalendarEventStepTarget,
+        delta: i32,
+    ) -> bool {
+        let mut move_start = false;
+        if let Some(form) = self.calendar_event_form.as_mut() {
+            let (edit, date, time) = match target {
+                CalendarEventStepTarget::StartDate => (&mut form.start_date, true, false),
+                CalendarEventStepTarget::StartTime => (&mut form.start_time, false, true),
+                CalendarEventStepTarget::EndDate => (&mut form.end_date, true, false),
+                CalendarEventStepTarget::EndTime => (&mut form.end_time, false, true),
+            };
+            let caret = edit.focus;
+            let next = if date {
+                emc2_core::step_date_input_value(&edit.text, caret, delta)
+            } else if time {
+                emc2_core::step_time_input_value(&edit.text, caret, delta)
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                edit.replace_text(next);
+                edit.set_caret(caret.min(edit.text.len()));
+                move_start = matches!(
+                    target,
+                    CalendarEventStepTarget::StartDate | CalendarEventStepTarget::StartTime
+                );
+            }
+        }
+        if move_start {
+            self.move_calendar_event_start();
+        }
+        true
     }
 
     pub fn move_calendar_event_start(&mut self) {

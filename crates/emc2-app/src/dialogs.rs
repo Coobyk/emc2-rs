@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use crate::compose;
 use crate::icons;
 use crate::state::{
-    AppState, BackendCommand, ComposeMode, ComposeState, DialogKind, MailView, NavRoute,
-    SavedViewEditKind, SettingsSection, ToastKind, WorkView,
+    AppState, BackendCommand, CalendarEventStepTarget, ComposeMode, ComposeState, DialogKind,
+    MailView, NavRoute, SavedViewEditKind, SettingsSection, ToastKind, WorkView,
 };
 use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE};
 
@@ -1642,12 +1642,30 @@ fn event_input_field(
     input_field(edit, label, placeholder, key, kit, select)
 }
 
+fn event_step_key(
+    target: CalendarEventStepTarget,
+) -> impl Fn(&mut AppState, &rune::KeyEvent, &mut rune::Tx) -> bool + 'static {
+    move |s: &mut AppState, ev: &rune::KeyEvent, _| {
+        if ev.mods.shift || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.logo {
+            return false;
+        }
+        match ev.key {
+            Key::Up => s.step_calendar_event_field(target, 1),
+            Key::Down => s.step_calendar_event_field(target, -1),
+            Key::Left => s.move_calendar_event_field_segment(target, -1),
+            Key::Right => s.move_calendar_event_field_segment(target, 1),
+            _ => false,
+        }
+    }
+}
+
 fn event_start_input_field(
     edit: &rune::TextEdit,
     label: &'static str,
     placeholder: &'static str,
     key: &'static str,
     kit: &Kit,
+    target: CalendarEventStepTarget,
     select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
 ) -> El {
     TextInput::new(edit)
@@ -1656,6 +1674,26 @@ fn event_start_input_field(
         .placeholder(placeholder)
         .on_edit(select)
         .on_change(|s: &mut AppState, _| s.move_calendar_event_start())
+        .on_key(event_step_key(target))
+        .build(kit)
+        .key(key)
+}
+
+fn event_end_input_field(
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: &'static str,
+    key: &'static str,
+    kit: &Kit,
+    target: CalendarEventStepTarget,
+    select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    TextInput::new(edit)
+        .width(None)
+        .label(label)
+        .placeholder(placeholder)
+        .on_edit(select)
+        .on_key(event_step_key(target))
         .build(kit)
         .key(key)
 }
@@ -1686,6 +1724,7 @@ fn calendar_event_dialog(
             "YYYY-MM-DD",
             "event-start-date",
             kit,
+            CalendarEventStepTarget::StartDate,
             |s: &mut AppState| {
                 &mut s
                     .calendar_event_form
@@ -1701,6 +1740,7 @@ fn calendar_event_dialog(
             "HH:MM",
             "event-start-time",
             kit,
+            CalendarEventStepTarget::StartTime,
             |s: &mut AppState| {
                 &mut s
                     .calendar_event_form
@@ -1715,12 +1755,13 @@ fn calendar_event_dialog(
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(event_input_field(
+        .child(event_end_input_field(
             &form.end_date,
             if form.all_day { "Last day" } else { "End date" },
             "YYYY-MM-DD",
             "event-end-date",
             kit,
+            CalendarEventStepTarget::EndDate,
             |s: &mut AppState| {
                 &mut s
                     .calendar_event_form
@@ -1730,12 +1771,13 @@ fn calendar_event_dialog(
             },
         ));
     if !form.all_day {
-        end_row = end_row.child(event_input_field(
+        end_row = end_row.child(event_end_input_field(
             &form.end_time,
             "End time",
             "HH:MM",
             "event-end-time",
             kit,
+            CalendarEventStepTarget::EndTime,
             |s: &mut AppState| {
                 &mut s
                     .calendar_event_form
@@ -4651,5 +4693,72 @@ mod tests {
         let form = state.calendar_event_form.expect("form");
         assert_eq!(form.end_date.text, "2026-03-11");
         assert_eq!(form.end_time.text, "10:30");
+    }
+
+    #[test]
+    fn event_date_time_stepping_uses_focused_segments_and_preserves_duration() {
+        let mut state = AppState::demo();
+        state.open_new_calendar_event();
+        if let Some(form) = state.calendar_event_form.as_mut() {
+            form.start_date.replace_text("2026-03-10");
+            form.start_time.replace_text("09:00");
+            form.end_date.replace_text("2026-03-10");
+            form.end_time.replace_text("10:30");
+            form.start_anchor_date = "2026-03-10".into();
+            form.start_anchor_time = "09:00".into();
+            form.start_date.set_caret(9);
+        }
+        assert!(
+            state.step_calendar_event_field(crate::state::CalendarEventStepTarget::StartDate, 1)
+        );
+        let form = state.calendar_event_form.as_ref().expect("form");
+        assert_eq!(form.start_date.text, "2026-03-11");
+        assert_eq!(form.start_date.focus, 9);
+        assert_eq!(form.end_date.text, "2026-03-11");
+        assert_eq!(form.end_time.text, "10:30");
+        if let Some(form) = state.calendar_event_form.as_mut() {
+            form.end_time.set_caret(4);
+        }
+        assert!(state.step_calendar_event_field(crate::state::CalendarEventStepTarget::EndTime, 1));
+        let form = state.calendar_event_form.expect("form");
+        assert_eq!(form.end_time.text, "10:31");
+        assert_eq!(form.end_time.focus, 4);
+        let mut state = AppState::demo();
+        state.open_new_calendar_event();
+        if let Some(form) = state.calendar_event_form.as_mut() {
+            form.start_date.replace_text("2026-03-10");
+            form.start_date.set_caret(1);
+        }
+        assert!(state.move_calendar_event_field_segment(
+            crate::state::CalendarEventStepTarget::StartDate,
+            1
+        ));
+        assert_eq!(
+            state
+                .calendar_event_form
+                .as_ref()
+                .expect("form")
+                .start_date
+                .focus,
+            5
+        );
+        assert!(state.move_calendar_event_field_segment(
+            crate::state::CalendarEventStepTarget::StartDate,
+            1
+        ));
+        assert_eq!(
+            state
+                .calendar_event_form
+                .as_ref()
+                .expect("form")
+                .start_date
+                .focus,
+            8
+        );
+        assert!(state.move_calendar_event_field_segment(
+            crate::state::CalendarEventStepTarget::StartDate,
+            -1
+        ));
+        assert_eq!(state.calendar_event_form.expect("form").start_date.focus, 5);
     }
 }

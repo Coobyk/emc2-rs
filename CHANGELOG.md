@@ -118,6 +118,8 @@ unversioned history without treating it as a release record.
 
 ### Changed
 
+- Calendar event date and time fields now follow browser-style segment navigation and keyboard stepping while preserving event duration.
+
 - Calendar event date fields now enforce the same lower date bound as the original browser date controls.
 
 - Removed the legacy Electron, Node, React and TypeScript application stack; the Rust workspace (`crates/emc2-core`, `crates/emc2-store`, `crates/emc2-mail` and `crates/emc2-app`) is now the only desktop implementation and needs no Node or Electron runtime.
