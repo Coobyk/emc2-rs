@@ -137,7 +137,7 @@ still require current test receipts before being claimed for a change:
   per arrival batch and stops after 30 seconds; removal and notification-reset
   restore the system sound only after confirmed removal.
   Favicons use bounded positive and negative memory, coalesced bounded
-  network work, strict image types, private disk cache entries and expired-disk
+  network work, strict image types, private disk cache entries, canonical cached-byte validation and expired-disk
   fallback after refresh failure.
 - Search is exact-first, supports phrases/fields/exclusions, folds Latin
   diacritics and uses the one-Damerau typo fallback only for eligible plain

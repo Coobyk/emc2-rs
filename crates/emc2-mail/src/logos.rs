@@ -689,6 +689,43 @@ fn read_svg_cache(file: &Path) -> Option<(Vec<u8>, bool)> {
     valid_svg(&bytes).then_some((bytes, fresh))
 }
 
+fn canonical_base64_size(value: &str) -> Option<usize> {
+    if !value.len().is_multiple_of(4)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    let padding = if value.ends_with("==") {
+        2
+    } else if value.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    let end = value.len() - padding;
+    if value[..end].contains('=') || (padding != 0 && end < 2) {
+        return None;
+    }
+    if padding != 0 {
+        let last = value.as_bytes()[end - 1];
+        let alphabet_index = match last {
+            b'A'..=b'Z' => last - b'A',
+            b'a'..=b'z' => last - b'a' + 26,
+            b'0'..=b'9' => last - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        let mask = if padding == 2 { 15 } else { 3 };
+        if alphabet_index & mask != 0 {
+            return None;
+        }
+    }
+    Some(value.len() / 4 * 3 - padding)
+}
+
 fn read_fallback_cache(file: &Path) -> Option<(LogoImage, bool)> {
     let (bytes, fresh) = read_file_capped(file, 700_000)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -697,10 +734,14 @@ fn read_fallback_cache(file: &Path) -> Option<(LogoImage, bool)> {
         return None;
     }
     let encoded = value.get("body")?.as_str()?;
+    let size = canonical_base64_size(encoded)?;
+    if size == 0 || size > MAX_IMAGE_BYTES {
+        return None;
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.len() != size {
         return None;
     }
     Some((
@@ -1042,6 +1083,18 @@ pub fn logo_domain_for_address(address: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_base64_size_matches_reference_contract() {
+        assert_eq!(canonical_base64_size("AAAA"), Some(3));
+        assert_eq!(canonical_base64_size("AAA="), Some(2));
+        assert_eq!(canonical_base64_size("AA=="), Some(1));
+        assert_eq!(canonical_base64_size(""), Some(0));
+        assert_eq!(canonical_base64_size("AAA"), None);
+        assert_eq!(canonical_base64_size("AA=A"), None);
+        assert_eq!(canonical_base64_size("AB=="), None);
+        assert_eq!(canonical_base64_size("AAA-"), None);
+    }
 
     #[test]
     fn registry_cache_freshness_uses_stored_fetch_time_not_file_mtime() {
