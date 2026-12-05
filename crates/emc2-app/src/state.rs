@@ -4286,13 +4286,28 @@ impl AppState {
             return;
         };
         let account_filter = view.definition.account_filter.trim();
-        if !account_filter.is_empty()
+        let any_account = account_filter.is_empty() || account_filter == "all";
+        if !any_account
             && !self
                 .accounts
                 .iter()
                 .any(|account| account.id == account_filter || account.email == account_filter)
         {
+            self.status_note = Some("The saved account or label is no longer available.".into());
             return;
+        }
+        let label_filter = view.definition.label_filter.trim();
+        let any_label = label_filter.is_empty() || label_filter == "all";
+        if !any_label {
+            let label_available = self.labels.iter().any(|label| {
+                format!("{}:{}", label.account_id, label.id) == label_filter
+                    && (any_account || account_filter == label.account_id)
+            });
+            if !label_available {
+                self.status_note =
+                    Some("The saved account or label is no longer available.".into());
+                return;
+            }
         }
         let mail_view = match view.definition.view {
             SavedViewKind::Inbox => MailView::Inbox,
@@ -4307,8 +4322,15 @@ impl AppState {
         self.inbox_tab = view.definition.tab;
         self.search_edit.replace_text(view.definition.query.clone());
         self.apply_search_text(view.definition.query.clone(), false);
-        self.account_filter = (!account_filter.is_empty()).then(|| account_filter.to_string());
+        self.account_filter = (!any_account).then(|| account_filter.to_string());
+        self.label_filter = (!any_label).then(|| label_filter.to_string());
         self.read_filter = view.definition.read_filter;
+        self.relevance_filter = match view.definition.relevance_filter {
+            emc2_core::RelevanceFilter::All => RelevanceFilter::All,
+            emc2_core::RelevanceFilter::One => RelevanceFilter::Low,
+            emc2_core::RelevanceFilter::Two => RelevanceFilter::Medium,
+            emc2_core::RelevanceFilter::Three => RelevanceFilter::High,
+        };
         self.mail_sort = match view.definition.sort {
             SavedViewSort::Newest => MailSort::Newest,
             SavedViewSort::Oldest => MailSort::Oldest,
@@ -5247,6 +5269,43 @@ mod tests {
         assert!(!state.contacts.is_empty());
         assert!(!state.proposals.is_empty());
         assert!(!state.saved_views.is_empty());
+    }
+
+    #[test]
+    fn saved_view_restores_label_relevance_and_sort() {
+        let mut state = AppState::demo();
+        let mut view = state.saved_views[0].clone();
+        view.definition.account_filter = "acct-work".into();
+        view.definition.label_filter = "acct-work:label-clients".into();
+        view.definition.relevance_filter = emc2_core::RelevanceFilter::Two;
+        view.definition.sort = SavedViewSort::Oldest;
+        view.id = "view-important-copy".into();
+        state.saved_views.push(view);
+        state.apply_saved_view("view-important-copy");
+        assert_eq!(state.account_filter.as_deref(), Some("acct-work"));
+        assert_eq!(
+            state.label_filter.as_deref(),
+            Some("acct-work:label-clients")
+        );
+        assert_eq!(state.relevance_filter, RelevanceFilter::Medium);
+        assert_eq!(state.mail_sort, MailSort::Oldest);
+    }
+
+    #[test]
+    fn unavailable_saved_view_label_does_not_change_location() {
+        let mut state = AppState::demo();
+        let mut view = state.saved_views[0].clone();
+        view.id = "view-missing-label".into();
+        view.definition.label_filter = "acct-work:missing".into();
+        state.saved_views.push(view);
+        let route = state.route;
+        state.apply_saved_view("view-missing-label");
+        assert_eq!(state.route, route);
+        assert_eq!(state.label_filter, None);
+        assert_eq!(
+            state.status_note.as_deref(),
+            Some("The saved account or label is no longer available.")
+        );
     }
 
     #[test]

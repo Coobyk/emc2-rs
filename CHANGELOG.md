@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Saved views now restore Gmail label and relevance filters as well as sort, and unavailable saved account/label references fail without changing the current location.
 - Match the Electron mail filter popover more closely with dropdown controls for read status, relevance and sort, exact option labels/order, and popovers that stay open after a choice.
 - Add guarded one-click OpenCode setup that edits only the user-level `mcp.emc2` entry, preserves JSONC comments/settings, asks before replacement and keeps a private backup.
 - Guard the native window close path when an event form has unapplied edits or a compose draft/send is unresolved, and offer an explicit close-anyway confirmation.
