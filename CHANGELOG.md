@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Attachment rows now use the original attachment numbering/fallback names, ceil-KB sizes, estimate markers, unavailable explanations and 25 MiB provider-limit copy.
 - Clicking Download for a provider-held attachment now chooses the native destination once, retrieves the provider bytes, rebinds the encrypted cache copy and writes the selected file without a second click.
 - Reader attachment downloads now expose loading state and cancellation. Cancellation is cooperative and prevents downloaded bytes from being cached or rebound; Gmail network futures are dropped promptly, while blocking IMAP sockets can still finish in the background before being discarded.
 - Image attachments now expose Preview/Hide preview in the reader. Previews are provider/store-identity checked, limited to the original image MIME types and 512 KiB cap, rendered through the existing memory-only image pipeline, carry the privacy warning, and are discarded when privacy mode changes.

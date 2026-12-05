@@ -1743,13 +1743,27 @@ fn attachment_list(
     attachments: &[emc2_core::MailAttachment],
 ) -> El {
     let mut list = col().key("reader-attachments").w_full().gap(4.0);
-    for attachment in attachments {
+    for (index, attachment) in attachments.iter().enumerate() {
         let key = format!("attachment-download-{}", attachment.id);
         const DOWNLOAD_LIMIT: u64 = 25 * 1024 * 1024;
         let oversized =
             attachment.size > DOWNLOAD_LIMIT && attachment.size_is_estimate != Some(true);
         let download_key = format!("{}:{}", mail.id, attachment.id);
         let download_busy = state.attachment_downloads_busy.contains(&download_key);
+        let display_filename = if attachment.filename.trim().is_empty() {
+            format!("Attachment {}", index + 1)
+        } else {
+            attachment.filename.clone()
+        };
+        let size_text = format!(
+            "({}{} KB)",
+            if attachment.size_is_estimate == Some(true) {
+                "~"
+            } else {
+                ""
+            },
+            attachment.size.div_ceil(1024)
+        );
         let download: El = if download_busy {
             let mail_id = mail.id.clone();
             let attachment_id = attachment.id.clone();
@@ -1998,17 +2012,25 @@ fn attachment_list(
                         .min_w(0.0)
                         .shrink()
                         .child(
-                            text(attachment.filename.clone())
+                            text(display_filename.clone())
                                 .font(TextStyle::new(12.5, 500.0))
                                 .color(theme.text)
                                 .truncate(),
                         )
                         .child(
-                            text(format!(
-                                "{} · {}",
-                                attachment.content_type,
-                                human_size(attachment.size)
-                            ))
+                            text(if attachment.unavailable == Some(true) {
+                                format!(
+                                    "{} · {}",
+                                    size_text,
+                                    if attachment.size > 524_288 {
+                                        "Large attachment not downloaded yet"
+                                    } else {
+                                        "Attachment not downloaded within the import limits"
+                                    }
+                                )
+                            } else {
+                                size_text.clone()
+                            })
                             .font(TextStyle::new(11.5, 400.0))
                             .color(theme.text_muted)
                             .truncate(),
@@ -2016,6 +2038,15 @@ fn attachment_list(
                 )
                 .child(actions),
         );
+        if attachment.size_is_estimate != Some(true) && attachment.size > DOWNLOAD_LIMIT {
+            list = list.child(
+                text("Download limit: 25 MiB. Open this attachment in your provider.")
+                    .key(format!("attachment-limit-{}", attachment.id))
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(theme.text_muted)
+                    .px(8.0),
+            );
+        }
         if preview_open {
             let mut preview = col()
                 .key(format!("attachment-preview-panel-{}", attachment.id))
@@ -2180,16 +2211,6 @@ fn linkified_plain_text_privacy(
         content.push_str(tail);
     }
     (content, spans, links)
-}
-
-fn human_size(size: u64) -> String {
-    if size >= 1024 * 1024 {
-        format!("{:.1} MB", size as f32 / 1024.0 / 1024.0)
-    } else if size >= 1024 {
-        format!("{:.0} KB", size as f32 / 1024.0)
-    } else {
-        format!("{size} B")
-    }
 }
 
 fn short_date(date_ms: i64, now_ms: i64) -> String {
@@ -3786,6 +3807,13 @@ mod tests {
         state.pending_commands.clear();
         let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
+        let all_text = visible_text(&runtime);
+        assert!(all_text.contains("large.png"), "{all_text}");
+        assert!(all_text.contains("(1 KB)"), "{all_text}");
+        assert!(
+            all_text.contains("Attachment not downloaded within the import limits"),
+            "{all_text}"
+        );
         let (x, y) = runtime
             .find("attachment-cancel-download-1")
             .expect("cancel control");
