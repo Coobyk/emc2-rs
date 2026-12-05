@@ -4,6 +4,7 @@
 pub mod compose_content;
 pub mod content;
 pub mod fixtures;
+pub mod ical;
 pub mod inbox_autopilot;
 pub mod inbox_tabs;
 pub mod notifications;
@@ -19,6 +20,7 @@ pub mod workspace;
 pub use compose_content::*;
 pub use content::*;
 pub use fixtures::*;
+pub use ical::*;
 pub use inbox_autopilot::*;
 pub use inbox_tabs::*;
 pub use notifications::*;

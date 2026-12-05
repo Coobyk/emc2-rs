@@ -1249,6 +1249,33 @@ impl MailStore {
         self.finish_outbox(id, OutboxState::Sent, warning)
     }
 
+    /// Fail a send before any provider submission. This is used only after
+    /// local preflight proves the request itself invalid; transport attempts
+    /// still use the in-flight completion path.
+    pub fn fail_outbox_before_submission(
+        &self,
+        id: &str,
+        warning: Option<String>,
+    ) -> Result<OutboxStatus, StoreError> {
+        self.with_transaction(|session| {
+            let mut entry: OutboxRecord = get_record_tx(session.tx, session.key, KIND_OUTBOX, id)?
+                .ok_or_else(|| {
+                    StoreError::not_found("Outbox entry not found. Refresh before continuing.")
+                })?;
+            if entry.status.state != OutboxState::Pending {
+                return Err(StoreError::conflict(
+                    "Only pending mail can fail before submission.",
+                ));
+            }
+            entry.status.state = OutboxState::Failed;
+            entry.status.review = true;
+            entry.status.warning = warning;
+            entry.status.updated_at = now_ms();
+            session.put_record(KIND_OUTBOX, id, &entry)?;
+            Ok(entry.status)
+        })
+    }
+
     pub fn mark_outbox_failed(
         &self,
         id: &str,

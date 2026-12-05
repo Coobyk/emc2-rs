@@ -33,6 +33,7 @@ axum = "0.8.3"
 base64 = "0.22.1"
 cbc = { version = "0.1.2", features = ["alloc"] }
 chrono = { version = "0.4.40", features = ["serde"] }
+chrono-tz = "0.10.4"
 futures-util = "0.3.31"
 hickory-resolver = "0.26.4"
 image = { version = "0.25.10", default-features = false }

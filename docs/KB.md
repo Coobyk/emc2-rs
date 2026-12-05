@@ -189,7 +189,7 @@ pretending parity:
   disclosures; their summary row chrome and expansion animation are close but
   not pixel/timing identical. About facts now use the original sync, closing,
   notification, archive, snooze, disconnect and credential-storage explanations.
-- Calendar invitation display now includes local RSVP preparation and cancellation/reply application with strict fingerprint, identity, uniqueness and review checks. RSVP preparation is idempotent and creates the local event plus reply draft; cancellation/reply application updates the unique matching event. Google Calendar cached-event RSVP reconciliation/actions are still not implemented.
+- Calendar invitation display now includes local RSVP preparation and cancellation/reply application with strict fingerprint, identity, uniqueness and review checks. Inbound `text/calendar` invitations use the conservative single-event iCalendar parser, including modern time-zone resolution and explicit ambiguous/nonexistent-time rejection. Reviewed invitation drafts generate `invitation.ics` at send time only after validating the current draft, event revision, source fingerprint, recipients and account identity. Google Calendar cached-event RSVP reconciliation/actions and organizer-side event invitation/cancellation preparation are still not implemented.
 - Rich compose formatting is implemented through the native rich text editor,
   but its link-editing popover, paste/caret restoration and privacy-veil focus
   behavior are not yet pixel- or interaction-exact with Electron.

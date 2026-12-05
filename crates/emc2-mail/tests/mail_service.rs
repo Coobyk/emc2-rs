@@ -211,3 +211,103 @@ async fn uncertain_transport_outcome_becomes_unknown_not_failed() {
         OutboxState::Unknown
     );
 }
+
+fn invitation_mail(account_id: &str) -> Mail {
+    let invitation = emc2_core::Invitation {
+        uid: "validate-invite".into(),
+        sequence: 1,
+        method: emc2_core::InvitationMethod::Request,
+        organizer: "organizer@example.com".into(),
+        attendees: vec![emc2_core::InvitationAttendee {
+            email: format!("{account_id}@example.com"),
+            response: emc2_core::InvitationResponse::NeedsAction,
+        }],
+        title: "Validation meeting".into(),
+        start: "2026-12-10T10:00:00.000Z".into(),
+        end: "2026-12-10T11:00:00.000Z".into(),
+        all_day: false,
+        location: None,
+        notes: None,
+        meet_link: None,
+    };
+    let mut mail = mail(account_id, "calendar-invite");
+    mail.address = "organizer@example.com".into();
+    mail.invitation = Some(emc2_core::MailInvitation::Ok {
+        invitation: serde_json::to_value(invitation).unwrap(),
+    });
+    mail
+}
+
+#[tokio::test]
+async fn calendar_send_validates_current_draft_event_and_source() {
+    let store = test_store();
+    let account = account("a");
+    store.save_account(&account).unwrap();
+    let source = invitation_mail("a");
+    store.save_mail(&source).unwrap();
+    let fingerprint = emc2_core::invitation_fingerprint(&source);
+    let draft = store
+        .prepare_invitation_reply(
+            &source.id,
+            &fingerprint,
+            emc2_core::InvitationResponse::Accepted,
+            None,
+        )
+        .unwrap();
+    let content = draft.content();
+    let status = store
+        .enqueue_outbox(payload("a", &content), &draft.id, draft.revision, None)
+        .unwrap();
+    let transport = Arc::new(MockTransport::new());
+    let store = Arc::new(store);
+    let service = MailService::new_shared(store.clone(), transport.clone());
+    let state = service.send_outbox_item(&status.id).await.unwrap();
+    assert_eq!(state, OutboxState::Sent);
+    assert!(
+        transport
+            .calls()
+            .iter()
+            .any(|call| matches!(call, MockCall::Send { .. }))
+    );
+}
+
+#[tokio::test]
+async fn changed_calendar_event_fails_before_submission() {
+    let store = test_store();
+    let account = account("a");
+    store.save_account(&account).unwrap();
+    let source = invitation_mail("a");
+    store.save_mail(&source).unwrap();
+    let fingerprint = emc2_core::invitation_fingerprint(&source);
+    let draft = store
+        .prepare_invitation_reply(
+            &source.id,
+            &fingerprint,
+            emc2_core::InvitationResponse::Accepted,
+            None,
+        )
+        .unwrap();
+    let content = draft.content();
+    let status = store
+        .enqueue_outbox(payload("a", &content), &draft.id, draft.revision, None)
+        .unwrap();
+    let mut event = store.list_calendar_events().unwrap()[0].clone();
+    event = store
+        .save_calendar_event(&event, Some(event.revision))
+        .expect("advance event revision");
+    assert_ne!(
+        event.revision,
+        draft.calendar_context.as_ref().unwrap().revision
+    );
+    let transport = Arc::new(MockTransport::new());
+    let store = Arc::new(store);
+    let service = MailService::new_shared(store.clone(), transport.clone());
+    let state = service.send_outbox_item(&status.id).await.unwrap();
+    assert_eq!(state, OutboxState::Failed);
+    assert!(
+        !transport
+            .calls()
+            .iter()
+            .any(|call| matches!(call, MockCall::Send { .. }))
+    );
+}

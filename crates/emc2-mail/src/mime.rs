@@ -1,7 +1,7 @@
 use base64::Engine;
 use emc2_core::{
-    HeaderLine, Mail, MailAttachment, MailDirection, MailImage, bounded_mail_html, image_source,
-    parse_unsubscribe, preview_text,
+    HeaderLine, Mail, MailAttachment, MailDirection, MailImage, MailInvitation, bounded_mail_html,
+    image_source, parse_icalendar, parse_unsubscribe, preview_text,
 };
 use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders};
 use sha2::{Digest, Sha256};
@@ -285,6 +285,32 @@ pub fn parse_raw_message(
         return Err(MailError::ParseLimit);
     }
 
+    let calendars: Vec<&mail_parser::MessagePart<'_>> = message
+        .parts
+        .iter()
+        .filter(|part| content_type(part) == "text/calendar")
+        .collect();
+    let invitation = if calendars.len() > 1 {
+        Some(MailInvitation::Unsupported {
+            reason: "multiple-calendars".into(),
+        })
+    } else if let Some(part) = calendars.first() {
+        if part.contents().len() > 128 * 1024 {
+            Some(MailInvitation::Invalid {
+                reason: "limit".into(),
+            })
+        } else {
+            match std::str::from_utf8(part.contents()) {
+                Ok(calendar) => Some(parse_icalendar(calendar)),
+                Err(_) => Some(MailInvitation::Invalid {
+                    reason: "syntax".into(),
+                }),
+            }
+        }
+    } else {
+        None
+    };
+
     let from = first_addr(message.from());
     let headers: Vec<HeaderLine> = message
         .headers_raw()
@@ -338,6 +364,7 @@ pub fn parse_raw_message(
     mail.cc = address_text(message.cc());
     mail.reply_to = first_addr(message.reply_to()).map(|(address, _)| address.to_string());
     mail.attachments = (!attachments.is_empty()).then_some(attachments);
+    mail.invitation = invitation;
     mail.unsubscribe = parse_unsubscribe(&headers);
     Ok(mail)
 }
@@ -408,5 +435,39 @@ mod strict_transport_tests {
         assert_eq!(canonical_base64_size("QR=="), None);
         assert_eq!(canonical_base64_size("QWE="), Some(2));
         assert_eq!(canonical_base64_size("QWF="), None);
+    }
+    #[test]
+    fn parses_text_calendar_invitations_without_requiring_attachment_disposition() {
+        let invitation = emc2_core::Invitation {
+            uid: "incoming-1".into(),
+            sequence: 0,
+            method: emc2_core::InvitationMethod::Request,
+            organizer: "organizer@example.com".into(),
+            attendees: vec![emc2_core::InvitationAttendee {
+                email: "me@example.com".into(),
+                response: emc2_core::InvitationResponse::NeedsAction,
+            }],
+            title: "Inbound planning".into(),
+            start: "2026-12-10T10:00:00.000Z".into(),
+            end: "2026-12-10T11:00:00.000Z".into(),
+            all_day: false,
+            location: None,
+            notes: None,
+            meet_link: None,
+        };
+        let calendar = emc2_core::generate_icalendar(&invitation, "2026-12-01T12:00:00.000Z", None)
+            .expect("generate invitation");
+        let raw = format!(
+            "From: Organizer <organizer@example.com>\r\nTo: me@example.com\r\nSubject: Invitation\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nInvitation body\r\n--x\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n{calendar}--x--\r\n"
+        );
+        let mail = parse_raw_message(raw.as_bytes(), "acct", "invite", Some("received"))
+            .expect("parse calendar mail");
+        let Some(MailInvitation::Ok { invitation: value }) = mail.invitation else {
+            panic!("calendar invitation parsed");
+        };
+        let parsed: emc2_core::Invitation =
+            serde_json::from_value(value).expect("typed invitation");
+        assert_eq!(parsed.uid, "incoming-1");
+        assert_eq!(parsed.title, "Inbound planning");
     }
 }

@@ -847,16 +847,42 @@ fn envelope_address(value: &str, field: &str) -> MailResult<Address> {
         .map_err(|_| MailError::InvalidInput(format!("invalid {field} address")))
 }
 
-fn compose_body(draft: &DraftContent) -> MailResult<MultiPart> {
+fn compose_body(account: &StoredAccount, draft: &DraftContent) -> MailResult<MultiPart> {
     let body = match draft.html.as_deref().filter(|html| !html.trim().is_empty()) {
         Some(html) => MultiPart::alternative_plain_html(draft.body.clone(), html.to_string()),
         None => MultiPart::alternative().singlepart(SinglePart::plain(draft.body.clone())),
     };
     let attachments = draft.attachments.as_deref().unwrap_or(&[]);
-    if attachments.is_empty() {
+    if attachments.is_empty() && draft.invitation.is_none() {
         return Ok(body);
     }
     let mut mixed = MultiPart::mixed().multipart(body);
+    if let Some(value) = &draft.invitation {
+        let invitation: emc2_core::Invitation = serde_json::from_value(value.clone())
+            .map_err(|_| MailError::InvalidInput("invalid calendar invitation".into()))?;
+        let ics = emc2_core::generate_icalendar_now(
+            &invitation,
+            (invitation.method == emc2_core::InvitationMethod::Reply)
+                .then_some(account.account.email.as_str()),
+        )
+        .map_err(MailError::InvalidInput)?;
+        let content_type = format!(
+            "text/calendar; method={}",
+            match invitation.method {
+                emc2_core::InvitationMethod::Request => "REQUEST",
+                emc2_core::InvitationMethod::Reply => "REPLY",
+                emc2_core::InvitationMethod::Cancel => "CANCEL",
+            }
+        );
+        mixed = mixed.singlepart(
+            Attachment::new("invitation.ics".to_string()).body(
+                ics.into_bytes(),
+                content_type
+                    .parse()
+                    .map_err(|_| MailError::InvalidInput("invalid calendar content type".into()))?,
+            ),
+        );
+    }
     for attachment in attachments {
         match attachment {
             DraftAttachment::Inline {
@@ -942,7 +968,7 @@ fn build_mime_message(
         builder = builder.references(values.join(" "));
     }
     builder
-        .multipart(compose_body(draft)?)
+        .multipart(compose_body(account, draft)?)
         .map_err(MailError::transport)
 }
 
@@ -1989,6 +2015,40 @@ mod tests {
             prepared.envelope.from().map(ToString::to_string).as_deref(),
             Some("owner@example.com")
         );
+    }
+
+    #[test]
+    fn invitation_drafts_include_a_parseable_text_calendar_part() {
+        let invitation = emc2_core::Invitation {
+            uid: "outgoing-1".into(),
+            sequence: 2,
+            method: emc2_core::InvitationMethod::Reply,
+            organizer: "organizer@example.com".into(),
+            attendees: vec![emc2_core::InvitationAttendee {
+                email: "owner@example.com".into(),
+                response: emc2_core::InvitationResponse::Accepted,
+            }],
+            title: "Planning".into(),
+            start: "2026-12-10T10:00:00.000Z".into(),
+            end: "2026-12-10T11:00:00.000Z".into(),
+            all_day: false,
+            location: None,
+            notes: None,
+            meet_link: None,
+        };
+        let mut content = draft();
+        content.invitation = serde_json::to_value(invitation).ok();
+        let prepared = build_message(&account(), &content).unwrap();
+        let raw = String::from_utf8_lossy(&prepared.smtp_raw);
+        assert!(raw.contains("text/calendar"), "{raw}");
+        assert!(raw.contains("invitation.ics"), "{raw}");
+        let parsed =
+            crate::mime::parse_raw_message(&prepared.smtp_raw, "a", "outgoing-test", Some("sent"))
+                .expect("outgoing calendar MIME parses");
+        assert!(matches!(
+            parsed.invitation,
+            Some(emc2_core::MailInvitation::Ok { .. })
+        ));
     }
 
     #[test]

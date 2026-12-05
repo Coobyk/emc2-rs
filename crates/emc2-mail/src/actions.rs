@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use emc2_core::{
-    DraftContent, Mail, MailHandled, MailHandledBy, OutboxState, SendPayload, apply_sort_decision,
-    inbox_tab, sort_mail_local,
+    DraftContent, Invitation, InvitationMethod, Mail, MailHandled, MailHandledBy, OutboxState,
+    SendPayload, apply_sort_decision, inbox_tab, sort_mail_local,
 };
 use emc2_store::MailStore;
 
@@ -11,6 +11,74 @@ use crate::provider::{MailTransport, SharedTransport};
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+fn validate_calendar_send(
+    store: &MailStore,
+    account: &emc2_core::StoredAccount,
+    entry: &emc2_core::OutboxRecord,
+) -> MailResult<()> {
+    let Some(value) = &entry.payload.invitation else {
+        return Ok(());
+    };
+    let invalid = |message: &'static str| MailError::InvalidInput(message.into());
+    let invitation: Invitation = serde_json::from_value(value.clone()).map_err(|_| {
+        invalid("Invitation draft changed. Recover the saved draft before sending.")
+    })?;
+    let draft = store
+        .get_draft(&account.account.id, &entry.status.source_draft_id)?
+        .ok_or_else(|| {
+            invalid("Invitation draft changed. Recover the saved draft before sending.")
+        })?;
+    if draft.revision != entry.status.source_revision {
+        return Err(invalid(
+            "Invitation draft changed. Recover the saved draft before sending.",
+        ));
+    }
+    let mut stored = draft.content();
+    stored.send_unknown = entry.payload.send_unknown;
+    if stored != payload_content(&entry.payload) {
+        return Err(invalid(
+            "Invitation draft changed. Recover the saved draft before sending.",
+        ));
+    }
+    let Some(context) = &draft.calendar_context else {
+        return Err(invalid(
+            "Calendar event changed. Review it before sending this draft.",
+        ));
+    };
+    let event = store
+        .get_calendar_event(&context.event_id)?
+        .ok_or_else(|| invalid("Calendar event changed. Review it before sending this draft."))?;
+    if event.account_id.as_deref() != Some(account.account.id.as_str())
+        || event.revision != context.revision
+        || event.sequence != Some(invitation.sequence)
+    {
+        return Err(invalid(
+            "Calendar event changed. Review it before sending this draft.",
+        ));
+    }
+    if let Some(source_mail_id) = &context.source_mail_id {
+        let mail = store
+            .get_mail(source_mail_id)?
+            .ok_or_else(|| invalid("Invitation source changed. Reopen it before replying."))?;
+        if mail.account_id != account.account.id
+            || Some(emc2_core::invitation_fingerprint(&mail)) != context.source_fingerprint
+        {
+            return Err(invalid(
+                "Invitation source changed. Reopen it before replying.",
+            ));
+        }
+    }
+    let own = account.account.email.as_str();
+    if if invitation.method == InvitationMethod::Reply {
+        invitation.attendees.len() != 1 || !invitation.attendees[0].email.eq_ignore_ascii_case(own)
+    } else {
+        !invitation.organizer.eq_ignore_ascii_case(own)
+    } {
+        return Err(invalid("The invitation belongs to another account."));
+    }
+    Ok(())
 }
 
 fn payload_content(payload: &SendPayload) -> DraftContent {
@@ -283,11 +351,17 @@ impl MailService {
                 "Only pending outbox entries can be sent.".into(),
             ));
         }
-        self.store.mark_outbox_submitting(outbox_id)?;
         let account = self
             .store
             .get_account(&entry.payload.account_id)?
             .ok_or_else(|| MailError::NotFound("Account not found.".into()))?;
+        if let Err(error) = validate_calendar_send(&self.store, &account, &entry) {
+            return Ok(self
+                .store
+                .fail_outbox_before_submission(outbox_id, Some(error.to_string()))?
+                .state);
+        }
+        self.store.mark_outbox_submitting(outbox_id)?;
         let content = payload_content(&entry.payload);
         match self.transport.send_message(&account, &content).await {
             Ok(result) => {
