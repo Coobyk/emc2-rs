@@ -165,17 +165,55 @@ fn click_queue() -> &'static Mutex<Vec<String>> {
     QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+static APP_HANDLE: OnceLock<rune::AppHandle<AppState>> = OnceLock::new();
+
+fn app_handle() -> Option<rune::AppHandle<AppState>> {
+    APP_HANDLE.get().cloned()
+}
+
+pub fn install_app_handle(handle: rune::AppHandle<AppState>) {
+    let _ = APP_HANDLE.set(handle);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WindowActivation {
+    Open,
+    Activate(String),
+}
+
+fn window_activation(token: Option<&str>) -> WindowActivation {
+    token
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .map(WindowActivation::Activate)
+        .unwrap_or(WindowActivation::Open)
+}
+
+fn show_notification_window(click: &rune_notify::Click) {
+    let Some(handle) = app_handle() else {
+        return;
+    };
+    match window_activation(click.activation_token()) {
+        WindowActivation::Open => handle.open(),
+        WindowActivation::Activate(token) => handle.activate(token),
+    }
+    handle.wake();
+}
+
+pub(crate) fn handle_notification_click(click: rune_notify::Click) {
+    show_notification_window(&click);
+    if let Some(id) = click.get("mail") {
+        click_queue()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(id.to_string());
+    }
+}
+
 pub fn register_notifications() {
     let identity = rune_notify::Identity::new("com.emc2.mail", "Emc²").activation("emc2");
     let _ = rune_notify::register(&identity);
-    rune_notify::on_click(|click| {
-        if let Some(id) = click.get("mail") {
-            click_queue()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(id.to_string());
-        }
-    });
+    rune_notify::on_click(handle_notification_click);
 }
 
 pub fn drain_notification_clicks() -> Vec<String> {
@@ -274,7 +312,9 @@ pub fn preview_notification(state: &mut AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{notification_audio_kind, track_newly_missed_schedules};
+    use super::{
+        WindowActivation, notification_audio_kind, track_newly_missed_schedules, window_activation,
+    };
     use emc2_core::{OutboxState, OutboxStatus};
     use std::collections::BTreeSet;
 
@@ -292,6 +332,16 @@ mod tests {
             review,
             warning: None,
         }
+    }
+
+    #[test]
+    fn notification_window_activation_uses_nonempty_token() {
+        assert_eq!(window_activation(None), WindowActivation::Open);
+        assert_eq!(window_activation(Some("")), WindowActivation::Open);
+        assert_eq!(
+            window_activation(Some("xdg-token")),
+            WindowActivation::Activate("xdg-token".into())
+        );
     }
 
     #[test]

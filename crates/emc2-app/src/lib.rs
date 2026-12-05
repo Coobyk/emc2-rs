@@ -329,15 +329,27 @@ fn settings_overlay(
         )
 }
 
+fn open_app_url(_state: &mut AppState, url: &str, _tx: &mut Tx) {
+    if let Some(click) = rune_notify::click_from_url(url) {
+        notifications::handle_notification_click(click);
+    }
+}
+
 pub fn run() {
     install_app_icon();
-    notifications::register_notifications();
+    rune::url_schemes(["emc2"]);
+    if !headless_requested() && !rune::single_instance("com.emc2.mail") {
+        return;
+    }
     let (profile, origin) = command_line_profile();
     let _ = PROFILE.set(profile);
     let _ = PROFILE_ORIGIN.set(origin);
     let app = rune::App::new(app_spec())
         .keep_running()
-        .on_close_request(emc2_close_request);
+        .on_close_request(emc2_close_request)
+        .on_open_url(open_app_url);
+    notifications::install_app_handle(app.handle());
+    notifications::register_notifications();
     if !headless_requested() {
         install_tray(&app);
     }

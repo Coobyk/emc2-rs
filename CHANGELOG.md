@@ -30,6 +30,7 @@ unversioned history without treating it as a release record.
 - Appearance controls now use the Electron ordering and labels for mode, transparency, viewport edges, reading layout and reader-toolbar choices.
 - Interaction settings now use the Electron labels and gesture guidance for opening mail and phone mail gestures.
 - Desktop new-mail notifications now play the system sound only for the first message in each batch, matching the Electron notification batching contract.
+- Notification clicks now show and focus the native window through the platform activation-token path, including Windows notification links after relaunch, and the app keeps the original single-instance handoff behavior.
 - Starting the default encrypted profile now performs the one-time legacy “Aggregate Mail” data migration before opening storage, carrying only the original mail store, settings environment and local state entries with the existing no-overwrite safeguards.
 - Appearance settings now present built-in and custom themes in the Electron-style preview radio grid, including custom palette previews and wrapping arrow/Home/End keyboard selection.
 - Theme choice cards now use the settings-specific compact preview dimensions, eight-point spacing, padded radio frames and accent-soft selected treatment from the Electron settings stylesheet.
