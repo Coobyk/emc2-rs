@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use emc2_core::{
-    DraftAttachment, DraftContent, GmailLabel, GmailLabelType, Mail, Provider, StoredAccount,
+    DraftAttachment, DraftContent, GmailLabel, GmailLabelType, Mail, MailAttachment, Provider,
+    StoredAccount,
 };
+use futures_util::StreamExt;
 use lettre::address::{Address, Envelope};
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -23,7 +25,7 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use crate::error::{MailError, MailResult};
-use crate::mime::{decode_gmail_source, parse_raw_message};
+use crate::mime::{GMAIL_RESPONSE_LIMIT, decode_gmail_source, parse_raw_message};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -1441,6 +1443,179 @@ struct GmailMessage {
     raw: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct GmailMetadata {
+    id: String,
+    #[serde(rename = "threadId")]
+    thread_id: Option<String>,
+    #[serde(rename = "labelIds")]
+    label_ids: Option<Vec<String>>,
+    #[serde(rename = "internalDate")]
+    internal_date: Option<String>,
+    payload: Option<GmailPart>,
+}
+
+#[derive(Deserialize)]
+struct GmailPart {
+    #[serde(rename = "mimeType")]
+    mime_type: Option<String>,
+    filename: Option<String>,
+    headers: Option<Vec<GmailHeader>>,
+    body: Option<GmailPartBody>,
+    parts: Option<Vec<GmailPart>>,
+}
+
+#[derive(Deserialize)]
+struct GmailPartBody {
+    #[serde(rename = "attachmentId")]
+    attachment_id: Option<String>,
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct GmailHeader {
+    name: Option<String>,
+    value: Option<String>,
+}
+
+fn gmail_metadata_fields() -> String {
+    let mut part = "partId,mimeType,filename,headers,body(attachmentId,size)".to_string();
+    for _ in 0..16 {
+        part = format!("partId,mimeType,filename,headers,body(attachmentId,size),parts({part})");
+    }
+    format!("id,threadId,labelIds,internalDate,payload({part})")
+}
+
+fn metadata_attachment(
+    account_id: &str,
+    remote_id: &str,
+    attachment_id: &str,
+    filename: &str,
+    content_type: &str,
+    size: u64,
+) -> MailAttachment {
+    let cleaned: String = filename
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch == '\u{7f}' || matches!(ch, '/' | '\\') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .take(255)
+        .collect();
+    let valid_type = content_type.len() <= 127
+        && content_type.split_once('/').is_some_and(|(kind, sub)| {
+            !kind.is_empty()
+                && !sub.is_empty()
+                && kind
+                    .chars()
+                    .chain(sub.chars())
+                    .all(|ch| ch.is_ascii_alphanumeric() || "!#$&^.+-_".contains(ch))
+        });
+    let mut digest = Sha256::new();
+    digest.update(format!("{account_id}:{remote_id}:gmail:{attachment_id}").as_bytes());
+    MailAttachment {
+        id: format!("{:x}", digest.finalize()),
+        filename: if cleaned.is_empty() {
+            "attachment".into()
+        } else {
+            cleaned
+        },
+        content_type: if valid_type {
+            content_type.to_ascii_lowercase()
+        } else {
+            "application/octet-stream".into()
+        },
+        size,
+        unavailable: Some(true),
+        content_id: None,
+        upload_id: None,
+        source_index: None,
+        remote_part: Some(attachment_id.into()),
+        size_is_estimate: None,
+        content: None,
+    }
+}
+
+fn collect_gmail_attachments(
+    account_id: &str,
+    remote_id: &str,
+    part: &GmailPart,
+    depth: usize,
+    files: &mut Vec<MailAttachment>,
+) -> MailResult<()> {
+    if depth > 16 || files.len() >= 128 {
+        return Err(MailError::ParseLimit);
+    }
+    if let (Some(filename), Some(body)) = (&part.filename, &part.body)
+        && !filename.is_empty()
+        && let (Some(attachment_id), Some(size)) = (&body.attachment_id, body.size)
+    {
+        files.push(metadata_attachment(
+            account_id,
+            remote_id,
+            attachment_id,
+            filename,
+            part.mime_type
+                .as_deref()
+                .unwrap_or("application/octet-stream"),
+            size,
+        ));
+    }
+    for child in part.parts.as_deref().unwrap_or(&[]) {
+        collect_gmail_attachments(account_id, remote_id, child, depth + 1, files)?;
+    }
+    Ok(())
+}
+
+fn safe_metadata_header(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch == '\r' || ch == '\n' || ch == '\0' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .take(8192)
+        .collect()
+}
+
+fn metadata_body_source(headers: &[GmailHeader]) -> String {
+    const BODY: &str = "Message body was not parsed because the source exceeds the automatic import limit. Attachments can be downloaded separately.";
+    let kept = [
+        "from",
+        "to",
+        "cc",
+        "reply-to",
+        "subject",
+        "date",
+        "message-id",
+        "in-reply-to",
+        "references",
+    ];
+    let mut source = String::new();
+    for header in headers
+        .iter()
+        .filter(|header| {
+            header
+                .name
+                .as_deref()
+                .is_some_and(|name| kept.contains(&name.to_ascii_lowercase().as_str()))
+        })
+        .take(64)
+    {
+        source.push_str(header.name.as_deref().unwrap_or(""));
+        source.push_str(": ");
+        source.push_str(&safe_metadata_header(header.value.as_deref().unwrap_or("")));
+        source.push_str("\r\n");
+    }
+    format!("{source}Content-Type: text/plain; charset=utf-8\r\n\r\n{BODY}")
+}
+
 fn gmail_send_body(draft: &DraftContent, raw: &[u8]) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     body.insert(
@@ -1516,10 +1691,11 @@ impl GmailTransport {
             .map_err(MailError::transport)?
             .access_token)
     }
-    async fn get_json<T: for<'de> Deserialize<'de>>(
+    async fn get_json_limited<T: for<'de> Deserialize<'de>>(
         &self,
         token: &str,
         url: String,
+        limit: usize,
     ) -> MailResult<T> {
         let response = self
             .client
@@ -1531,8 +1707,80 @@ impl GmailTransport {
         if !response.status().is_success() {
             return Err(Self::api_error(response.status(), "read"));
         }
-        response.json().await.map_err(MailError::transport)
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(MailError::transport)?;
+            if bytes.len() + chunk.len() > limit {
+                return Err(MailError::ParseLimit);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(MailError::transport)
     }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        url: String,
+    ) -> MailResult<T> {
+        self.get_json_limited(token, url, GMAIL_RESPONSE_LIMIT)
+            .await
+    }
+    async fn recover_metadata(&self, account: &StoredAccount, remote_id: &str) -> MailResult<Mail> {
+        let token = self.access_token(account).await?;
+        let metadata: GmailMetadata = self
+            .get_json_limited(
+                &token,
+                format!(
+                    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=full&fields={}",
+                    remote_id,
+                    gmail_metadata_fields()
+                ),
+                2 * 1024 * 1024,
+            )
+            .await?;
+        if metadata.id != remote_id {
+            return Err(MailError::rejected("Email identity changed."));
+        }
+        let mut files = Vec::new();
+        if let Some(payload) = &metadata.payload {
+            collect_gmail_attachments(&account.account.id, remote_id, payload, 0, &mut files)?;
+        }
+        let headers = metadata
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.headers.as_deref())
+            .unwrap_or(&[]);
+        let unread = metadata
+            .label_ids
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|label| label == "UNREAD");
+        let mut mail = crate::mime::parse_raw_message(
+            metadata_body_source(headers).as_bytes(),
+            &account.account.id,
+            remote_id,
+            Some("received"),
+        )?;
+        mail.unread = unread;
+        mail.thread_id = metadata.thread_id;
+        mail.label_ids = metadata.label_ids;
+        if let Some(date) = metadata
+            .internal_date
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok())
+        {
+            mail.date = date;
+        }
+        mail.body_unavailable = Some(true);
+        mail.attachments = Some(files);
+        mail.html = None;
+        mail.images = Some(Vec::new());
+        Ok(mail)
+    }
+
     async fn modify(
         &self,
         account: &StoredAccount,
@@ -1588,7 +1836,7 @@ impl MailTransport for GmailTransport {
             let list: GmailList = self.get_json(&token, format!("https://gmail.googleapis.com/gmail/v1/users/me/messages?labelIds=INBOX&maxResults={}", limit.max(1))).await?;
             let mut output = Vec::new();
             for item in list.messages.unwrap_or_default() {
-                let detail: GmailMessage = self
+                let detail: GmailMessage = match self
                     .get_json(
                         &token,
                         format!(
@@ -1596,11 +1844,26 @@ impl MailTransport for GmailTransport {
                             item.id
                         ),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(detail) => detail,
+                    Err(MailError::ParseLimit) => {
+                        output.push(self.recover_metadata(account, &item.id).await?);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let Some(raw) = detail.raw else { continue };
-                let bytes = decode_gmail_source(&raw)?;
-                let mut mail =
-                    parse_raw_message(&bytes, &account.account.id, &detail.id, Some("received"))?;
+                let parsed = decode_gmail_source(&raw).and_then(|bytes| {
+                    parse_raw_message(&bytes, &account.account.id, &detail.id, Some("received"))
+                });
+                let mut mail = match parsed {
+                    Ok(mail) => mail,
+                    Err(MailError::ParseLimit) => {
+                        self.recover_metadata(account, &detail.id).await?
+                    }
+                    Err(error) => return Err(error),
+                };
                 let labels = detail.label_ids.unwrap_or_default();
                 mail.unread = labels.iter().any(|label| label == "UNREAD");
                 mail.thread_id = detail.thread_id.or(mail.thread_id);
@@ -2451,6 +2714,58 @@ mod tests {
                 "HTTP {status} must remain uncertain"
             );
         }
+    }
+
+    #[test]
+    fn gmail_metadata_recovery_builds_remote_attachment_records() {
+        let part = GmailPart {
+            mime_type: Some("multipart/mixed".into()),
+            filename: None,
+            headers: None,
+            body: None,
+            parts: Some(vec![GmailPart {
+                mime_type: Some("Application/PDF".into()),
+                filename: Some("bad/name\u{0}.pdf".into()),
+                headers: None,
+                body: Some(GmailPartBody {
+                    attachment_id: Some("part-1".into()),
+                    size: Some(1234),
+                }),
+                parts: None,
+            }]),
+        };
+        let mut files = Vec::new();
+        collect_gmail_attachments("account-1", "remote-1", &part, 0, &mut files).unwrap();
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.filename, "bad_name_.pdf");
+        assert_eq!(file.content_type, "application/pdf");
+        assert_eq!(file.size, 1234);
+        assert_eq!(file.remote_part.as_deref(), Some("part-1"));
+        assert_eq!(file.unavailable, Some(true));
+        assert_eq!(file.size_is_estimate, None);
+        let mut digest = Sha256::new();
+        digest.update(b"account-1:remote-1:gmail:part-1");
+        assert_eq!(file.id, format!("{:x}", digest.finalize()));
+    }
+
+    #[test]
+    fn gmail_metadata_headers_are_bounded_and_inert() {
+        let headers = vec![
+            GmailHeader {
+                name: Some("Subject".into()),
+                value: Some("hello\r\nInjected: yes".repeat(600)),
+            },
+            GmailHeader {
+                name: Some("X-Other".into()),
+                value: Some("ignored".into()),
+            },
+        ];
+        let source = metadata_body_source(&headers);
+        assert!(source.contains("Subject: hello  Injected: yes"));
+        assert!(!source.contains("X-Other"));
+        assert!(source.contains("Attachments can be downloaded separately."));
+        assert!(source.len() < 10240);
     }
 
     #[test]
