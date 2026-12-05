@@ -603,6 +603,9 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
             shell_changed = true;
         }
     }
+    if state.notification_delivery_changed() {
+        notifications::close_desktop_notifications();
+    }
     shell_changed |= state.persist_shell_preferences_if_changed();
     let commands = state.drain_pending_commands();
     let Some((failed, events, snapshot)) = with_backend(|bridge| {

@@ -167,6 +167,48 @@ fn click_queue() -> &'static Mutex<Vec<String>> {
 
 static APP_HANDLE: OnceLock<rune::AppHandle<AppState>> = OnceLock::new();
 
+#[derive(Default)]
+struct NotificationRegistry {
+    ids: std::collections::VecDeque<String>,
+}
+
+impl NotificationRegistry {
+    fn record(&mut self, id: String) {
+        if self.ids.iter().any(|existing| existing == &id) {
+            return;
+        }
+        self.ids.push_back(id);
+        while self.ids.len() > 512 {
+            self.ids.pop_front();
+        }
+    }
+
+    fn drain(&mut self) -> Vec<String> {
+        self.ids.drain(..).collect()
+    }
+}
+
+fn notification_registry() -> &'static Mutex<NotificationRegistry> {
+    static REGISTRY: OnceLock<Mutex<NotificationRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(NotificationRegistry::default()))
+}
+
+fn record_posted_notification(id: String) {
+    notification_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .record(id);
+}
+
+pub fn close_desktop_notifications() {
+    let ids = notification_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .drain();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    rune_notify::remove(&refs);
+}
+
 fn app_handle() -> Option<rune::AppHandle<AppState>> {
     APP_HANDLE.get().cloned()
 }
@@ -234,11 +276,15 @@ pub fn post_desktop_mail(
         return false;
     }
     let body = emc2_core::mail_notice(mail.into(), preferences, privacy);
-    let notification = rune_notify::Notification::new(format!("mail-{}", mail.id), "Emc²")
+    let id = format!("mail-{}", mail.id);
+    let notification = rune_notify::Notification::new(id.clone(), "Emc²")
         .body(body)
         .info("mail", mail.id.clone())
         .sound(!silent && preferences.sound == NotificationSound::System);
-    rune_notify::post(&notification)
+    if rune_notify::post(&notification) {
+        record_posted_notification(id);
+    }
+    true
 }
 
 pub fn notify_new_mail_batch(state: &mut AppState, mails: &[Mail]) {
@@ -267,10 +313,14 @@ pub fn post_missed_schedule(preferences: &NotificationPreferences, count: usize)
     if !preferences.desktop || count == 0 {
         return false;
     }
-    let notification = rune_notify::Notification::new("missed-scheduled-sends", "Emc²")
+    let id = "missed-scheduled-sends".to_string();
+    let notification = rune_notify::Notification::new(id.clone(), "Emc²")
         .body(emc2_core::missed_schedule_notice(count))
         .sound(preferences.sound == NotificationSound::System);
-    rune_notify::post(&notification)
+    if rune_notify::post(&notification) {
+        record_posted_notification(id);
+    }
+    true
 }
 
 pub fn track_newly_missed_schedules(
@@ -313,7 +363,8 @@ pub fn preview_notification(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::{
-        WindowActivation, notification_audio_kind, track_newly_missed_schedules, window_activation,
+        NotificationRegistry, WindowActivation, notification_audio_kind,
+        track_newly_missed_schedules, window_activation,
     };
     use emc2_core::{OutboxState, OutboxStatus};
     use std::collections::BTreeSet;
@@ -342,6 +393,20 @@ mod tests {
             window_activation(Some("xdg-token")),
             WindowActivation::Activate("xdg-token".into())
         );
+    }
+
+    #[test]
+    fn notification_registry_dedupes_bounds_and_drains() {
+        let mut registry = NotificationRegistry::default();
+        registry.record("one".into());
+        registry.record("one".into());
+        assert_eq!(registry.ids.len(), 1);
+        for index in 0..600 {
+            registry.record(index.to_string());
+        }
+        assert_eq!(registry.ids.len(), 512);
+        assert_eq!(registry.drain().len(), 512);
+        assert!(registry.ids.is_empty());
     }
 
     #[test]

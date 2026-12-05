@@ -1754,6 +1754,12 @@ impl AppState {
         }
     }
 
+    pub fn notification_delivery_changed(&self) -> bool {
+        self.saved_preferences.as_ref().is_some_and(|saved| {
+            saved.notifications != self.notifications || saved.privacy_mode != self.privacy_mode
+        })
+    }
+
     pub fn persist_shell_preferences_if_changed(&mut self) -> bool {
         self.interaction.opening_single_click = self.single_click_open;
         let snapshot = self.shell_preference_snapshot();
