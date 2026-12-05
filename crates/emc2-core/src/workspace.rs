@@ -2459,6 +2459,20 @@ pub struct CalendarOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
     pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<CalendarResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<CalendarEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_mail_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

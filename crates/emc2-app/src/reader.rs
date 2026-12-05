@@ -1001,6 +1001,7 @@ fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<
                     .iter()
                     .filter(|event| {
                         event.work_session.is_none()
+                            && event.source == emc2_core::CalendarEventSource::Local
                             && event.account_id.as_deref() == Some(account.id.as_str())
                             && event.uid.as_deref() == Some(invitation.uid.as_str())
                             && event.organizer.as_deref().is_some_and(|organizer| {
@@ -1028,6 +1029,38 @@ fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<
                 invitation.organizer.eq_ignore_ascii_case(&mail.address) && own
             }
         });
+        let google_match = account
+            .filter(|account| account.provider == Provider::Gmail)
+            .filter(|account| {
+                state
+                    .google_calendars
+                    .iter()
+                    .any(|connection| connection.account_id == account.id && connection.access)
+            })
+            .and_then(|account| {
+                let mut matches = std::collections::BTreeMap::new();
+                for window in state
+                    .google_calendar_windows
+                    .iter()
+                    .filter(|window| window.account_id == account.id && !window.stale)
+                {
+                    for event in &window.events {
+                        if event.uid.as_deref() == Some(invitation.uid.as_str())
+                            && event.organizer.as_deref().is_some_and(|organizer| {
+                                organizer.eq_ignore_ascii_case(&invitation.organizer)
+                            })
+                            && event.sequence.unwrap_or(0) == invitation.sequence
+                            && event.attendees.iter().any(|person| {
+                                person.self_person == Some(true)
+                                    && person.email.eq_ignore_ascii_case(&account.email)
+                            })
+                        {
+                            matches.insert(event.id.clone(), event.clone());
+                        }
+                    }
+                }
+                (matches.len() == 1).then(|| matches.into_values().next().expect("one match"))
+            });
         if matches.len() > 1 {
             content = content.child(
                 text("More than one event matches this message. Review the calendar.")
@@ -1097,9 +1130,18 @@ fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<
                     .gap(6.0);
                 if invitation.method == InvitationMethod::Request {
                     for (response, label) in [
-                        (InvitationResponse::Accepted, "Accept"),
-                        (InvitationResponse::Tentative, "Maybe"),
-                        (InvitationResponse::Declined, "Decline"),
+                        (
+                            InvitationResponse::Accepted,
+                            "Accept and prepare reply draft",
+                        ),
+                        (
+                            InvitationResponse::Tentative,
+                            "Maybe and prepare reply draft",
+                        ),
+                        (
+                            InvitationResponse::Declined,
+                            "Decline and prepare reply draft",
+                        ),
                     ] {
                         let mail_id = mail.id.clone();
                         let fp = fingerprint.clone();
@@ -1120,8 +1162,112 @@ fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<
                             },
                         ));
                     }
+                    if let Some(google_event) = google_match.clone() {
+                        let operations: Vec<_> = state
+                            .calendar_operations
+                            .iter()
+                            .filter(|operation| {
+                                operation.kind == "google-rsvp"
+                                    && operation.account_id
+                                        == google_event.account_id.as_deref().unwrap_or_default()
+                                    && operation.event_id == google_event.id
+                            })
+                            .collect();
+                        let unknown = operations
+                            .iter()
+                            .find(|operation| operation.state == "unknown")
+                            .copied();
+                        if let Some(operation) = unknown {
+                            let source_matches = operation.source_mail_id.as_deref()
+                                == Some(mail.id.as_str())
+                                && operation.source_fingerprint.as_deref()
+                                    == Some(fingerprint.as_str());
+                            let op_request = operation.request_id.clone().unwrap_or_default();
+                            let op_response = operation.response;
+                            let mail_id = mail.id.clone();
+                            let fp = fingerprint.clone();
+                            content = content
+                                .child(
+                                    text("A Google action has an unknown outcome. No automatic retry is allowed.")
+                                        .font(TextStyle::new(12.0, 500.0))
+                                        .color(theme.danger)
+                                        .wrap(),
+                                )
+                                .child(
+                                    invitation_action_button(
+                                        theme,
+                                        format!("google-rsvp-reconcile-{}", mail.id),
+                                        "Check submitted Google action",
+                                        move |state: &mut AppState| {
+                                            let Some(response) = op_response.and_then(|response| match response {
+                                                emc2_core::CalendarResponse::Accepted => Some(InvitationResponse::Accepted),
+                                                emc2_core::CalendarResponse::Tentative => Some(InvitationResponse::Tentative),
+                                                emc2_core::CalendarResponse::Declined => Some(InvitationResponse::Declined),
+                                                emc2_core::CalendarResponse::NeedsAction => None,
+                                            }) else {
+                                                state.status_note = Some("Submitted Google action details are incomplete.".into());
+                                                return;
+                                            };
+                                            state.pending_commands.push(BackendCommand::GoogleInvitationRsvp {
+                                                mail_id: mail_id.clone(),
+                                                fingerprint: fp.clone(),
+                                                response,
+                                                request_id: op_request.clone(),
+                                                reconcile: true,
+                                            });
+                                        },
+                                    )
+                                    .disabled(!source_matches),
+                                );
+                        } else {
+                            let mut google_actions = row()
+                                .key(format!("google-invitation-actions-{}", mail.id))
+                                .gap(6.0);
+                            for (response, label) in [
+                                (
+                                    InvitationResponse::Accepted,
+                                    "Accept on Google and notify organizer",
+                                ),
+                                (
+                                    InvitationResponse::Tentative,
+                                    "Maybe on Google and notify organizer",
+                                ),
+                                (
+                                    InvitationResponse::Declined,
+                                    "Decline on Google and notify organizer",
+                                ),
+                            ] {
+                                let mail_id = mail.id.clone();
+                                let fp = fingerprint.clone();
+                                google_actions = google_actions.child(invitation_action_button(
+                                    theme,
+                                    format!("google-invitation-{label}-{}", mail.id),
+                                    label,
+                                    move |state: &mut AppState| {
+                                        state.pending_commands.push(
+                                            BackendCommand::GoogleInvitationRsvp {
+                                                mail_id: mail_id.clone(),
+                                                fingerprint: fp.clone(),
+                                                response,
+                                                request_id: uuid::Uuid::new_v4().to_string(),
+                                                reconcile: false,
+                                            },
+                                        );
+                                    },
+                                ));
+                            }
+                            content = content.child(google_actions);
+                        }
+                    } else {
+                        content = content.child(
+                            text("No unique cached Google event matches. You can prepare a local response draft.")
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(theme.text_muted)
+                                .wrap(),
+                        );
+                    }
                     content = content.child(actions).child(
-                        text("Creates a local reply draft. Review it and press Send to notify the organizer.")
+                        text("Local response saves an Emc² event and opens a reply for review. Nothing is sent automatically.")
                             .font(TextStyle::new(11.5, 400.0))
                             .color(theme.text_muted)
                             .wrap(),

@@ -1034,6 +1034,7 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.calendar_events = snapshot.calendar_events;
     state.google_calendars = snapshot.google_calendars;
     state.google_calendar_windows = snapshot.google_calendar_windows;
+    state.calendar_operations = snapshot.calendar_operations;
     state.contacts = snapshot.contacts;
     state.recent_recipients = snapshot.recent_recipients;
     state.proposals = snapshot.proposals;

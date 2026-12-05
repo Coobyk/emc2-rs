@@ -503,6 +503,7 @@ pub(crate) struct StateSnapshot {
     pub calendar_events: Vec<CalendarEvent>,
     pub google_calendars: Vec<emc2_core::GoogleCalendarConnection>,
     pub google_calendar_windows: Vec<emc2_core::GoogleCalendarWindow>,
+    pub calendar_operations: Vec<emc2_core::CalendarOperation>,
     pub contacts: Vec<SavedContact>,
     pub recent_recipients: Vec<RecentRecipient>,
     pub proposals: Vec<AgentProposal>,
@@ -1494,6 +1495,8 @@ fn capture_state_snapshot(
     let mut calendar_events = store.list_calendar_events().ok()?;
     let google_calendar_windows: Vec<emc2_core::GoogleCalendarWindow> =
         store.list_records("googleCalendarWindow").ok()?;
+    let calendar_operations: Vec<emc2_core::CalendarOperation> =
+        store.list_records("calendarOperation").ok()?;
     for window in &google_calendar_windows {
         if !window.stale {
             calendar_events.extend(window.events.iter().cloned());
@@ -1519,6 +1522,7 @@ fn capture_state_snapshot(
         calendar_events,
         google_calendars: store.list_records("googleCalendar").ok()?,
         google_calendar_windows,
+        calendar_operations,
         contacts: store.list_contacts().ok()?,
         recent_recipients: store.list_recent_recipients(None).ok()?,
         proposals: workspace.proposals,
@@ -1713,6 +1717,23 @@ impl BackendWorker {
             } => self
                 .update_google_calendar_selection(&account_id, selected_ids)
                 .map_err(BackendError::from),
+            BackendCommand::GoogleInvitationRsvp {
+                mail_id,
+                fingerprint,
+                response,
+                request_id,
+                reconcile,
+            } => {
+                self.google_invitation_rsvp(
+                    &mail_id,
+                    &fingerprint,
+                    response,
+                    &request_id,
+                    reconcile,
+                )
+                .await;
+                return;
+            }
             BackendCommand::CancelGmailOAuth => {
                 self.cancel_gmail_oauth();
                 Ok(())
@@ -2616,6 +2637,488 @@ impl BackendWorker {
         }
         stored.account.name = normalized.map(str::to_string);
         self.store.save_account(&stored).map_err(BackendError::from)
+    }
+
+    fn google_invitation_source(
+        &self,
+        mail_id: &str,
+        fingerprint: &str,
+    ) -> Result<(StoredAccount, Mail, emc2_core::Invitation), BackendError> {
+        let mail = self
+            .store
+            .get_mail(mail_id)?
+            .ok_or_else(|| BackendError("Receiving account or source email unavailable.".into()))?;
+        let account = self
+            .store
+            .get_account(&mail.account_id)?
+            .ok_or_else(|| BackendError("Receiving account or source email unavailable.".into()))?;
+        if mail.direction == Some(MailDirection::Sent) {
+            return Err(BackendError(
+                "Receiving account or source email unavailable.".into(),
+            ));
+        }
+        if emc2_core::invitation_fingerprint(&mail) != fingerprint {
+            return Err(BackendError(
+                "Source email changed. Reopen it before responding.".into(),
+            ));
+        }
+        let Some(emc2_core::MailInvitation::Ok { invitation: value }) = mail.invitation.clone()
+        else {
+            return Err(BackendError(
+                "This calendar message is unsupported. No response was prepared.".into(),
+            ));
+        };
+        let invitation: emc2_core::Invitation = serde_json::from_value(value)
+            .map_err(|_| BackendError("This calendar message is unsupported.".into()))?;
+        if invitation.organizer.to_lowercase() != mail.address.to_lowercase()
+            || !invitation
+                .attendees
+                .iter()
+                .any(|person| person.email.eq_ignore_ascii_case(&account.account.email))
+        {
+            return Err(BackendError(
+                "This account is not an identified attendee or the organizer does not match the sender."
+                    .into(),
+            ));
+        }
+        Ok((account, mail, invitation))
+    }
+
+    fn google_source_current(
+        &self,
+        account: &StoredAccount,
+        connection: &emc2_core::GoogleCalendarConnection,
+        mail_id: &str,
+        fingerprint: &str,
+    ) -> bool {
+        let account_current = self
+            .store
+            .get_account(&account.account.id)
+            .ok()
+            .flatten()
+            .is_some_and(|current| {
+                current
+                    .account
+                    .email
+                    .eq_ignore_ascii_case(&account.account.email)
+                    && current.credentials.refresh_token == account.credentials.refresh_token
+            });
+        let generation_current = self
+            .store
+            .get_record::<emc2_core::GoogleCalendarConnection>(
+                "googleCalendar",
+                &account.account.id,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.generation == connection.generation);
+        let source_current = self
+            .store
+            .get_mail(mail_id)
+            .ok()
+            .flatten()
+            .is_some_and(|mail| emc2_core::invitation_fingerprint(&mail) == fingerprint);
+        account_current && generation_current && source_current
+    }
+
+    fn unique_google_invitation_match(
+        &self,
+        account: &StoredAccount,
+        invitation: &emc2_core::Invitation,
+    ) -> Result<Option<CalendarEvent>, BackendError> {
+        let windows: Vec<emc2_core::GoogleCalendarWindow> =
+            self.store.list_records("googleCalendarWindow")?;
+        let mut matches = std::collections::BTreeMap::new();
+        for window in windows
+            .iter()
+            .filter(|window| window.account_id == account.account.id && !window.stale)
+        {
+            for event in &window.events {
+                if event.uid.as_deref() == Some(invitation.uid.as_str())
+                    && event.organizer.as_deref().is_some_and(|organizer| {
+                        organizer.eq_ignore_ascii_case(&invitation.organizer)
+                    })
+                    && event.sequence.unwrap_or(0) == invitation.sequence
+                    && event.attendees.iter().any(|person| {
+                        person.self_person == Some(true)
+                            && person.email.eq_ignore_ascii_case(&account.account.email)
+                    })
+                {
+                    matches.insert(event.id.clone(), event.clone());
+                }
+            }
+        }
+        Ok((matches.len() == 1).then(|| matches.into_values().next().expect("one match")))
+    }
+
+    fn cache_written_google_event(
+        &self,
+        session: &emc2_store::StoreSession<'_, '_>,
+        event: &CalendarEvent,
+    ) -> Result<(), StoreError> {
+        let parse = |value: &str, all_day: bool| {
+            if all_day {
+                chrono::DateTime::parse_from_rfc3339(&format!("{value}T00:00:00Z"))
+                    .ok()
+                    .map(|value| value.timestamp_millis())
+            } else {
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .ok()
+                    .map(|value| value.timestamp_millis())
+            }
+        };
+        let Some(start) = parse(&event.start, event.all_day) else {
+            return Ok(());
+        };
+        let Some(end) = parse(&event.end, event.all_day) else {
+            return Ok(());
+        };
+        for window_id in session.list_record_ids("googleCalendarWindow")? {
+            let Some(window) = session.get_record::<emc2_core::GoogleCalendarWindow>(
+                "googleCalendarWindow",
+                &window_id,
+            )?
+            else {
+                continue;
+            };
+            if window.account_id != event.account_id.as_deref().unwrap_or_default() {
+                continue;
+            }
+            let Some(window_start) = chrono::DateTime::parse_from_rfc3339(&window.from)
+                .ok()
+                .map(|value| value.timestamp_millis())
+            else {
+                continue;
+            };
+            let Some(window_end) = chrono::DateTime::parse_from_rfc3339(&window.to)
+                .ok()
+                .map(|value| value.timestamp_millis())
+            else {
+                continue;
+            };
+            let mut events: Vec<_> = window
+                .events
+                .into_iter()
+                .filter(|existing| existing.id != event.id)
+                .collect();
+            if start < window_end && end > window_start {
+                events.push(event.clone());
+            }
+            session.put_record(
+                "googleCalendarWindow",
+                &window_id,
+                &emc2_core::GoogleCalendarWindow { events, ..window },
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn google_invitation_rsvp(
+        &mut self,
+        mail_id: &str,
+        fingerprint: &str,
+        response: emc2_core::InvitationResponse,
+        request_id: &str,
+        reconcile: bool,
+    ) {
+        let result = self
+            .google_invitation_rsvp_inner(mail_id, fingerprint, response, request_id, reconcile)
+            .await;
+        match result {
+            Ok(state) => self.sink.notice(
+                if state == "complete" {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Warning
+                },
+                if state == "complete" {
+                    "Google accepted the calendar change and attendee notification request."
+                } else {
+                    "Google outcome unknown. Do not resend. Check the submitted action to reconcile."
+                },
+            ),
+            Err(error) => self.sink.error(error),
+        }
+        self.publish_snapshot();
+    }
+
+    async fn google_invitation_rsvp_inner(
+        &mut self,
+        mail_id: &str,
+        fingerprint: &str,
+        response: emc2_core::InvitationResponse,
+        request_id: &str,
+        reconcile: bool,
+    ) -> Result<String, BackendError> {
+        let request = emc2_core::RsvpRequest {
+            fingerprint: fingerprint.into(),
+            response,
+            request_id: request_id.into(),
+            reconcile,
+        };
+        emc2_core::validate_rsvp_request(&request).map_err(BackendError)?;
+        let (account, _mail, invitation) = self.google_invitation_source(mail_id, fingerprint)?;
+        if invitation.method != emc2_core::InvitationMethod::Request {
+            return Err(BackendError("Only invitation requests accept RSVP.".into()));
+        }
+        if account.account.provider != emc2_core::Provider::Gmail {
+            return Err(BackendError(
+                "Connect Google Calendar for this Gmail account first.".into(),
+            ));
+        }
+        let connection = self
+            .store
+            .get_record::<emc2_core::GoogleCalendarConnection>(
+                "googleCalendar",
+                &account.account.id,
+            )?
+            .filter(|connection| connection.access)
+            .ok_or_else(|| {
+                BackendError("Connect Google Calendar for this Gmail account first.".into())
+            })?;
+        let cached = self
+            .unique_google_invitation_match(&account, &invitation)?
+            .ok_or_else(|| {
+                BackendError(
+                    "No unique Google event matches. Prepare a local reply draft instead.".into(),
+                )
+            })?;
+        let (Some(calendar_id), Some(remote_id), Some(uid)) = (
+            cached.calendar_id.clone(),
+            cached.remote_id.clone(),
+            cached.uid.clone(),
+        ) else {
+            return Err(BackendError(
+                "No unique cached Google event is available. Prepare a local reply draft instead."
+                    .into(),
+            ));
+        };
+        let answer = emc2_core::invitation_local_response(response);
+        let answer_text = match answer {
+            emc2_core::CalendarResponse::Accepted => "accepted",
+            emc2_core::CalendarResponse::Tentative => "tentative",
+            emc2_core::CalendarResponse::Declined => "declined",
+            emc2_core::CalendarResponse::NeedsAction => "needsAction",
+        };
+        let operation_id = emc2_core::sha256_hex(
+            serde_json::to_string(&serde_json::json!([
+                "google-rsvp",
+                account.account.id,
+                request_id
+            ]))
+            .unwrap_or_default()
+            .as_bytes(),
+        );
+        let input = serde_json::to_string(&serde_json::json!([
+            calendar_id,
+            remote_id,
+            uid,
+            answer_text,
+            mail_id,
+            fingerprint
+        ]))
+        .unwrap_or_default();
+        let saved = self
+            .store
+            .get_record::<emc2_core::CalendarOperation>("calendarOperation", &operation_id)?;
+        if let Some(saved_operation) = &saved {
+            if saved_operation.input.as_deref() != Some(input.as_str()) {
+                return Err(BackendError(
+                    "This RSVP request was used for different details.".into(),
+                ));
+            }
+            if saved_operation.state == "complete" {
+                return Ok("complete".into());
+            }
+            if !reconcile {
+                return Ok(saved_operation.state.clone());
+            }
+        } else {
+            let operations: Vec<emc2_core::CalendarOperation> =
+                self.store.list_records("calendarOperation")?;
+            if operations.iter().any(|operation| {
+                operation.account_id == account.account.id
+                    && operation.event_id == cached.id
+                    && operation.state == "unknown"
+            }) {
+                return Err(BackendError(
+                    "The previous response has an unknown outcome. Reconcile it before another response."
+                        .into(),
+                ));
+            }
+        }
+
+        let Some(config) = self
+            .store
+            .get_config()
+            .ok()
+            .and_then(|config| GoogleOAuthConfig::from_config(&config))
+            .or_else(GoogleOAuthConfig::from_env)
+        else {
+            return Err(BackendError(
+                "Save your Google client ID and secret first.".into(),
+            ));
+        };
+        let client = emc2_mail::google_calendar::GoogleCalendarClient::new(config);
+        let writer = client.writer(&account).await.map_err(BackendError::from)?;
+        let identity = writer.gmail_identity().await.map_err(BackendError::from)?;
+        if !identity.eq_ignore_ascii_case(&account.account.email)
+            || !self.google_source_current(&account, &connection, mail_id, fingerprint)
+        {
+            return Err(BackendError(
+                "Google identity changed. Reconnect the selected account.".into(),
+            ));
+        }
+        let remote = writer
+            .read_event(&calendar_id, &remote_id)
+            .await
+            .map_err(BackendError::from)?;
+        if !self.google_source_current(&account, &connection, mail_id, fingerprint) {
+            return Err(BackendError(
+                "Source email changed. Reopen it before responding.".into(),
+            ));
+        }
+        let attendees = remote.attendees.clone().unwrap_or_default();
+        let own_positions: Vec<_> = attendees
+            .iter()
+            .enumerate()
+            .filter(|(_, person)| {
+                person.self_person == Some(true)
+                    && person
+                        .email
+                        .as_deref()
+                        .is_some_and(|email| email.eq_ignore_ascii_case(&identity))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if remote.id.as_deref() != Some(remote_id.as_str())
+            || remote.i_cal_uid.as_deref() != Some(uid.as_str())
+            || cached
+                .sequence
+                .is_some_and(|sequence| remote.sequence.unwrap_or(0) != sequence)
+            || remote
+                .organizer
+                .as_ref()
+                .and_then(|person| person.email.as_deref())
+                .map(str::to_lowercase)
+                != cached.organizer.as_deref().map(str::to_lowercase)
+            || remote.status.as_deref() == Some("cancelled")
+            || remote.recurring_event_id.is_some()
+            || remote
+                .recurrence
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            || remote.attendees_omitted == Some(true)
+            || remote.etag.is_none()
+            || attendees.len() > 50
+            || own_positions.len() != 1
+        {
+            return Err(BackendError(
+                "Google event identity or attendee list changed. Sync and review before responding."
+                    .into(),
+            ));
+        }
+        let own = own_positions[0];
+
+        if reconcile {
+            let Some(saved_operation) = saved else {
+                return Err(BackendError("No submitted response to reconcile.".into()));
+            };
+            if attendees[own].response_status.as_deref() != Some(answer_text) {
+                return Ok(saved_operation.state);
+            }
+            let result = emc2_mail::google_calendar::google_event(
+                &remote,
+                &account.account.id,
+                &emc2_core::GoogleCalendarInfo {
+                    id: calendar_id.clone(),
+                    name: "Google Calendar".into(),
+                    selected: true,
+                },
+            )
+            .ok_or_else(|| {
+                BackendError(
+                    "Google returned an unsupported event. Keep the operation for review.".into(),
+                )
+            })?;
+            let next = emc2_core::CalendarOperation {
+                state: "complete".into(),
+                result: Some(result.clone()),
+                ..saved_operation
+            };
+            self.store.with_transaction(|session| {
+                session.put_record("calendarOperation", &operation_id, &next)?;
+                self.cache_written_google_event(session, &result)?;
+                Ok(())
+            })?;
+            return Ok("complete".into());
+        }
+
+        let operation = emc2_core::CalendarOperation {
+            id: operation_id.clone(),
+            account_id: account.account.id.clone(),
+            event_id: cached.id.clone(),
+            revision: cached.revision,
+            kind: "google-rsvp".into(),
+            draft_id: None,
+            state: "unknown".into(),
+            remote_id: Some(remote_id.clone()),
+            input: Some(input),
+            request_id: Some(request_id.into()),
+            response: Some(answer),
+            result: None,
+            source_mail_id: Some(mail_id.into()),
+            source_fingerprint: Some(fingerprint.into()),
+        };
+        if saved.is_none() {
+            self.store
+                .put_record("calendarOperation", &operation_id, &operation)?;
+        }
+        if !self.google_source_current(&account, &connection, mail_id, fingerprint) {
+            return Ok("unknown".into());
+        }
+        let mut updated_attendees = attendees;
+        updated_attendees[own].response_status = Some(answer_text.into());
+        let updated = match writer
+            .patch_rsvp(
+                &calendar_id,
+                &remote_id,
+                remote.etag.as_deref().expect("etag validated"),
+                &updated_attendees,
+            )
+            .await
+        {
+            Ok(updated) => updated,
+            Err(_) => return Ok("unknown".into()),
+        };
+        if !self.google_source_current(&account, &connection, mail_id, fingerprint) {
+            return Ok("unknown".into());
+        }
+        let result = emc2_mail::google_calendar::google_event(
+            &updated,
+            &account.account.id,
+            &emc2_core::GoogleCalendarInfo {
+                id: calendar_id,
+                name: "Google Calendar".into(),
+                selected: true,
+            },
+        )
+        .ok_or_else(|| {
+            BackendError(
+                "Google returned an unsupported event. Keep the operation for review.".into(),
+            )
+        })?;
+        let next = emc2_core::CalendarOperation {
+            state: "complete".into(),
+            result: Some(result.clone()),
+            ..operation
+        };
+        self.store.with_transaction(|session| {
+            session.put_record("calendarOperation", &operation_id, &next)?;
+            self.cache_written_google_event(session, &result)?;
+            Ok(())
+        })?;
+        Ok("complete".into())
     }
 
     fn update_google_calendar_selection(

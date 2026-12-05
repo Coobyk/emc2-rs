@@ -2101,6 +2101,13 @@ impl MailStore {
                     kind: if method == InvitationMethod::Cancel { "CANCEL" } else { "REQUEST" }.into(),
                     draft_id: Some(draft.id.clone()),
                     state: "complete".into(),
+                    remote_id: None,
+                    input: None,
+                    request_id: None,
+                    response: None,
+                    result: None,
+                    source_mail_id: None,
+                    source_fingerprint: None,
                 },
             )?;
             let mut next = event;
@@ -2300,6 +2307,13 @@ impl MailStore {
                     kind: "REPLY".into(),
                     draft_id: Some(draft.id.clone()),
                     state: "complete".into(),
+                    remote_id: None,
+                    input: None,
+                    request_id: None,
+                    response: None,
+                    result: None,
+                    source_mail_id: None,
+                    source_fingerprint: None,
                 },
             )?;
             Ok(draft)
@@ -2392,6 +2406,13 @@ impl MailStore {
                     kind: "apply".into(),
                     draft_id: None,
                     state: "complete".into(),
+                    remote_id: None,
+                    input: None,
+                    request_id: None,
+                    response: None,
+                    result: None,
+                    source_mail_id: None,
+                    source_fingerprint: None,
                 },
             )?;
             Ok(next)

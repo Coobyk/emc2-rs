@@ -5,7 +5,7 @@ use emc2_core::{
     CalendarEvent, CalendarEventSource, CalendarPerson, CalendarResponse, GoogleCalendarConnection,
     GoogleCalendarError, GoogleCalendarInfo, sha256_hex,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::provider::GoogleOAuthConfig;
 use crate::{MailError, MailResult};
@@ -96,6 +96,13 @@ impl GoogleCalendarClient {
             return Err(calendar_error(status, "calendar read", &body));
         }
         response.json().await.map_err(MailError::transport)
+    }
+
+    pub async fn writer(&self, account: &StoredAccount) -> MailResult<GoogleCalendarWriter> {
+        Ok(GoogleCalendarWriter {
+            client: self.client.clone(),
+            token: self.access_token(account).await?,
+        })
     }
 
     pub async fn sync(
@@ -294,10 +301,11 @@ struct ApiEvents {
     next_page_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiEvent {
     pub id: Option<String>,
+    pub etag: Option<String>,
     pub status: Option<String>,
     pub summary: Option<String>,
     pub description: Option<String>,
@@ -305,6 +313,9 @@ pub struct ApiEvent {
     pub start: Option<ApiEventDateTime>,
     pub end: Option<ApiEventDateTime>,
     pub attendees: Option<Vec<ApiPerson>>,
+    pub attendees_omitted: Option<bool>,
+    pub recurrence: Option<Vec<String>>,
+    pub recurring_event_id: Option<String>,
     pub organizer: Option<ApiPerson>,
     pub hangout_link: Option<String>,
     pub html_link: Option<String>,
@@ -315,35 +326,121 @@ pub struct ApiEvent {
     pub updated: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiEventDateTime {
     pub date: Option<String>,
     pub date_time: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiPerson {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub response_status: Option<String>,
-    #[serde(rename = "self")]
+    #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
     pub self_person: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub organizer: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiConferenceData {
     pub entry_points: Option<Vec<ApiEntryPoint>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiEntryPoint {
     pub entry_point_type: Option<String>,
     pub uri: Option<String>,
+}
+
+pub struct GoogleCalendarWriter {
+    client: reqwest::Client,
+    token: String,
+}
+
+impl GoogleCalendarWriter {
+    pub async fn gmail_identity(&self) -> MailResult<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Profile {
+            email_address: Option<String>,
+        }
+        let profile: Profile = self
+            .get_json("https://gmail.googleapis.com/gmail/v1/users/me/profile?fields=emailAddress")
+            .await?;
+        profile
+            .email_address
+            .filter(|value| valid_email(value))
+            .ok_or_else(|| MailError::rejected("Google identity unavailable"))
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> MailResult<T> {
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(calendar_error(status, "calendar read", &body));
+        }
+        response.json().await.map_err(MailError::transport)
+    }
+
+    pub async fn read_event(&self, calendar_id: &str, remote_id: &str) -> MailResult<ApiEvent> {
+        self.get_json(&format!(
+            "https://www.googleapis.com/calendar/v3/calendars/{}/events/{}",
+            encode_query(calendar_id),
+            encode_query(remote_id)
+        ))
+        .await
+    }
+
+    pub async fn patch_rsvp(
+        &self,
+        calendar_id: &str,
+        remote_id: &str,
+        etag: &str,
+        attendees: &[ApiPerson],
+    ) -> MailResult<ApiEvent> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Patch {
+            attendees: Vec<ApiPerson>,
+        }
+        let response = self
+            .client
+            .patch(format!(
+                "https://www.googleapis.com/calendar/v3/calendars/{}/events/{}?sendUpdates=all",
+                encode_query(calendar_id),
+                encode_query(remote_id)
+            ))
+            .bearer_auth(&self.token)
+            .header("If-Match", etag)
+            .json(&Patch {
+                attendees: attendees.to_vec(),
+            })
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(calendar_error(status, "calendar write", &body));
+        }
+        response.json().await.map_err(MailError::transport)
+    }
 }
 
 fn encode_query(value: &str) -> String {
