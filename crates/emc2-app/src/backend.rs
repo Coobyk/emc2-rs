@@ -270,6 +270,8 @@ pub enum BackendEvent {
         result: Result<Draft, String>,
     },
     OutboxUpdated(Vec<OutboxStatus>),
+    InvitationReplyFinished(Result<Draft, String>),
+    CalendarMessageApplied(Result<CalendarEvent, String>),
     McpStatus {
         endpoint: Option<String>,
         error: Option<String>,
@@ -1650,6 +1652,37 @@ impl BackendWorker {
             BackendCommand::SaveCommitment(commitment) => self.save_commitment(&commitment),
             BackendCommand::SaveProject(project) => self.save_project(&project),
             BackendCommand::SaveCalendarEvent(event) => self.save_calendar_event(&event),
+            BackendCommand::PrepareInvitationReply {
+                mail_id,
+                fingerprint,
+                response,
+                review_token,
+            } => {
+                let result = self
+                    .store
+                    .prepare_invitation_reply(
+                        &mail_id,
+                        &fingerprint,
+                        response,
+                        review_token.as_deref(),
+                    )
+                    .map_err(|error| error.to_string());
+                self.sink
+                    .emit(BackendEvent::InvitationReplyFinished(result));
+                Ok(())
+            }
+            BackendCommand::ApplyCalendarMessage {
+                mail_id,
+                fingerprint,
+                review_token,
+            } => {
+                let result = self
+                    .store
+                    .apply_calendar_message(&mail_id, &fingerprint, review_token.as_deref())
+                    .map_err(|error| error.to_string());
+                self.sink.emit(BackendEvent::CalendarMessageApplied(result));
+                Ok(())
+            }
             BackendCommand::SaveContact(contact) => self
                 .store
                 .save_contact(&contact)
@@ -3766,7 +3799,9 @@ mod tests {
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
                 | BackendEvent::LogoSyncFinished(_)
-                | BackendEvent::NotificationSoundFinished { .. } => {}
+                | BackendEvent::NotificationSoundFinished { .. }
+                | BackendEvent::InvitationReplyFinished(_)
+                | BackendEvent::CalendarMessageApplied(_) => {}
             }
         }
         assert!(saw_connect);
@@ -3893,7 +3928,9 @@ mod tests {
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
                 | BackendEvent::LogoSyncFinished(_)
-                | BackendEvent::NotificationSoundFinished { .. } => {}
+                | BackendEvent::NotificationSoundFinished { .. }
+                | BackendEvent::InvitationReplyFinished(_)
+                | BackendEvent::CalendarMessageApplied(_) => {}
             }
         }
 
@@ -4156,7 +4193,9 @@ mod tests {
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
                 | BackendEvent::LogoSyncFinished(_)
-                | BackendEvent::NotificationSoundFinished { .. } => {}
+                | BackendEvent::NotificationSoundFinished { .. }
+                | BackendEvent::InvitationReplyFinished(_)
+                | BackendEvent::CalendarMessageApplied(_) => {}
             }
         }
 
@@ -4231,7 +4270,9 @@ mod tests {
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
                 | BackendEvent::LogoSyncFinished(_)
-                | BackendEvent::NotificationSoundFinished { .. } => {}
+                | BackendEvent::NotificationSoundFinished { .. }
+                | BackendEvent::InvitationReplyFinished(_)
+                | BackendEvent::CalendarMessageApplied(_) => {}
             }
         }
 
@@ -4481,7 +4522,9 @@ mod tests {
                 | BackendEvent::NewMailArrived(_)
                 | BackendEvent::LogoLoaded { .. }
                 | BackendEvent::LogoSyncFinished(_)
-                | BackendEvent::NotificationSoundFinished { .. } => {}
+                | BackendEvent::NotificationSoundFinished { .. }
+                | BackendEvent::InvitationReplyFinished(_)
+                | BackendEvent::CalendarMessageApplied(_) => {}
             }
         }
 
@@ -5670,5 +5713,125 @@ mod tests {
             .expect("read mail")
             .expect("fresh mail stored");
         assert_eq!(repeat.handled, stored.handled);
+    }
+    fn invitation_source_mail(method: emc2_core::InvitationMethod) -> Mail {
+        let invitation = emc2_core::Invitation {
+            uid: "invite-1".into(),
+            sequence: 2,
+            method,
+            organizer: "organizer@example.com".into(),
+            attendees: vec![emc2_core::InvitationAttendee {
+                email: "owner@gmail.com".into(),
+                response: emc2_core::InvitationResponse::NeedsAction,
+            }],
+            title: "Planning".into(),
+            start: "2026-12-10T10:00:00Z".into(),
+            end: "2026-12-10T11:00:00Z".into(),
+            all_day: false,
+            location: None,
+            notes: None,
+            meet_link: None,
+        };
+        let mut mail = Mail::new(
+            "mail-invite",
+            "acct-invite",
+            "remote-invite",
+            "Organizer",
+            "organizer@example.com",
+            "owner@gmail.com",
+            "Invitation: Planning",
+            "Planning",
+            "Invitation body",
+            1_000,
+        );
+        mail.message_id = Some("<invite@example.com>".into());
+        mail.thread_id = Some("thread-invite".into());
+        mail.invitation = Some(emc2_core::MailInvitation::Ok {
+            invitation: serde_json::to_value(invitation).expect("serialize invitation"),
+        });
+        mail
+    }
+
+    #[test]
+    fn invitation_reply_creates_idempotent_local_draft_and_event() {
+        let (store, _dir) = empty_store("invitation-reply");
+        store
+            .save_account(&gmail_stored_account(
+                "acct-invite",
+                "owner@gmail.com",
+                "token",
+            ))
+            .expect("save account");
+        let mail = invitation_source_mail(emc2_core::InvitationMethod::Request);
+        store.save_mail(&mail).expect("save invitation mail");
+        let fingerprint = emc2_core::invitation_fingerprint(&mail);
+
+        let draft = store
+            .prepare_invitation_reply(
+                &mail.id,
+                &fingerprint,
+                emc2_core::InvitationResponse::Accepted,
+                None,
+            )
+            .expect("prepare reply");
+        assert_eq!(draft.subject, "ACCEPTED: Planning");
+        assert_eq!(draft.to, vec!["organizer@example.com"]);
+        assert!(draft.calendar_context.is_some());
+        let repeated = store
+            .prepare_invitation_reply(
+                &mail.id,
+                &fingerprint,
+                emc2_core::InvitationResponse::Accepted,
+                None,
+            )
+            .expect("repeat reply preparation");
+        assert_eq!(repeated.id, draft.id);
+        let events = store.list_calendar_events().expect("calendar events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uid.as_deref(), Some("invite-1"));
+        assert_eq!(
+            events[0].my_response,
+            Some(emc2_core::CalendarResponse::Accepted)
+        );
+    }
+
+    #[test]
+    fn invitation_cancel_requires_review_then_updates_event() {
+        let (store, _dir) = empty_store("invitation-cancel");
+        store
+            .save_account(&gmail_stored_account(
+                "acct-invite",
+                "owner@gmail.com",
+                "token",
+            ))
+            .expect("save account");
+        let mail = invitation_source_mail(emc2_core::InvitationMethod::Request);
+        store.save_mail(&mail).expect("save invitation mail");
+        let fingerprint = emc2_core::invitation_fingerprint(&mail);
+        store
+            .prepare_invitation_reply(
+                &mail.id,
+                &fingerprint,
+                emc2_core::InvitationResponse::Accepted,
+                None,
+            )
+            .expect("prepare reply");
+        let mut cancel = invitation_source_mail(emc2_core::InvitationMethod::Cancel);
+        cancel.id = "mail-cancel".into();
+        cancel.remote_id = "remote-cancel".into();
+        store.save_mail(&cancel).expect("save cancellation");
+        let cancel_fingerprint = emc2_core::invitation_fingerprint(&cancel);
+        assert!(
+            store
+                .apply_calendar_message(&cancel.id, &cancel_fingerprint, None)
+                .is_err()
+        );
+        let current = store.list_calendar_events().expect("calendar events")[0].clone();
+        let token = emc2_core::invitation_review_token(&cancel_fingerprint, Some(&current));
+        let updated = store
+            .apply_calendar_message(&cancel.id, &cancel_fingerprint, Some(&token))
+            .expect("apply cancellation");
+        assert_eq!(updated.cancelled, Some(true));
+        assert_eq!(updated.sequence, Some(2));
     }
 }

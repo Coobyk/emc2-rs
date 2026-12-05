@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Calendar invitations now expose local RSVP and cancellation/reply application actions in the reader: identity and fingerprint checks are enforced, existing events require explicit unverified-sender review, RSVP preparation is idempotent and creates the matching local event plus reply draft, and cancellation/reply application updates the unique matching event.
 - About storage copy now exactly reflects whether the profile is protected by system credential encryption or the weaker Linux local-key/file-permission fallback.
 - Workspace backup contents are now collapsed behind the original “Backup contents” disclosure instead of always occupying the About/backup settings page.
 - In-app-only system notification sound now produces a short native fallback tone when desktop notifications are disabled, instead of being silent; desktop notifications still use the operating-system notification sound.

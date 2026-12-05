@@ -1,10 +1,11 @@
 use chrono::{Local, TimeZone, Utc};
 use emc2_core::{
-    CASCADE_ATTRIBUTE, Commitment, CommitmentChange, CommitmentStatus, INBOX_TABS, InboxTab, Mail,
-    MailContentNode, MailHandledBy, MailInvitation, PlainTextBlock, Provider, Unsubscribe,
-    conversation_gaps, conversation_members, embedded_attachment, image_source, inbox_tab,
-    is_formatted_content, mail_link, mail_style, parse_plain_text_quotes,
-    parse_styled_mail_content, private_mail_link, renders_formatted,
+    CASCADE_ATTRIBUTE, Commitment, CommitmentChange, CommitmentStatus, INBOX_TABS, InboxTab,
+    Invitation, InvitationMethod, InvitationResponse, Mail, MailContentNode, MailDirection,
+    MailHandledBy, MailInvitation, PlainTextBlock, Provider, Unsubscribe, conversation_gaps,
+    conversation_members, embedded_attachment, image_source, inbox_tab, is_formatted_content,
+    mail_link, mail_style, parse_plain_text_quotes, parse_styled_mail_content, private_mail_link,
+    renders_formatted,
 };
 use rune::{
     Align, Color, El, FileDialogOptions, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
@@ -867,9 +868,41 @@ fn selected_for_actions(theme: &Emc2Theme) -> El {
         .color(theme.accent)
 }
 
+fn invitation_action_button(
+    theme: &Emc2Theme,
+    key: String,
+    label: &'static str,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .fill(theme.surface)
+        .border(1.0, theme.line)
+        .hover(theme.hover)
+        .on_press(action)
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, 600.0))
+                .color(theme.text),
+        )
+}
+
 fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<El> {
     let invitation = mail.invitation.as_ref()?;
-    let (heading, lines) = match invitation {
+    let typed = match invitation {
+        MailInvitation::Ok { invitation } => {
+            serde_json::from_value::<Invitation>(invitation.clone()).ok()
+        }
+        _ => None,
+    };
+    let (heading, mut lines) = match invitation {
         MailInvitation::Ok { invitation } => {
             let get = |key: &str| {
                 invitation
@@ -888,6 +921,19 @@ fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<
                 lines.push(format!(
                     "Location: {}",
                     state.display_text(get("location"), Some(mail))
+                ));
+            }
+            if let Some(invitation) = typed.as_ref()
+                && !invitation.attendees.is_empty()
+            {
+                lines.push(format!(
+                    "Attendees: {}",
+                    invitation
+                        .attendees
+                        .iter()
+                        .map(|person| person.email.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
             if !get("notes").is_empty() {
@@ -933,13 +979,173 @@ fn invitation_panel(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<
             .font(TextStyle::new(13.0, 600.0))
             .color(theme.text),
     );
-    for line in lines {
+    for line in lines.drain(..) {
         content = content.child(
             text(line)
                 .font(TextStyle::new(12.0, 400.0))
                 .color(theme.text_secondary)
                 .wrap(),
         );
+    }
+
+    if let Some(invitation) = typed {
+        let fingerprint = emc2_core::invitation_fingerprint(mail);
+        let account = state
+            .accounts
+            .iter()
+            .find(|account| account.id == mail.account_id);
+        let matches = account
+            .map(|account| {
+                state
+                    .calendar_events
+                    .iter()
+                    .filter(|event| {
+                        event.work_session.is_none()
+                            && event.account_id.as_deref() == Some(account.id.as_str())
+                            && event.uid.as_deref() == Some(invitation.uid.as_str())
+                            && event.organizer.as_deref().is_some_and(|organizer| {
+                                organizer.eq_ignore_ascii_case(&invitation.organizer)
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let current = (matches.len() == 1).then_some(matches[0]);
+        let token = emc2_core::invitation_review_token(&fingerprint, current);
+        let eligible = account.is_some_and(|account| {
+            let own = account.email.eq_ignore_ascii_case(&account.email)
+                && invitation
+                    .attendees
+                    .iter()
+                    .any(|person| person.email.eq_ignore_ascii_case(&account.email));
+            if invitation.method == InvitationMethod::Reply {
+                invitation.organizer.eq_ignore_ascii_case(&account.email)
+                    && invitation.attendees.len() == 1
+                    && invitation.attendees[0]
+                        .email
+                        .eq_ignore_ascii_case(&mail.address)
+            } else {
+                invitation.organizer.eq_ignore_ascii_case(&mail.address) && own
+            }
+        });
+        if matches.len() > 1 {
+            content = content.child(
+                text("More than one event matches this message. Review the calendar.")
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.danger),
+            );
+        } else if !eligible {
+            content = content.child(
+                text("The invitation identity does not match this account and sender.")
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.danger),
+            );
+        } else if mail.direction == Some(MailDirection::Sent) {
+            content = content.child(
+                text("Sent calendar messages cannot be applied here.")
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(theme.danger),
+            );
+        } else {
+            let needs_review = current.is_some() || invitation.method != InvitationMethod::Request;
+            let reviewed = state.invitation_reviewed.contains(&fingerprint);
+            if needs_review {
+                let toggle_key = fingerprint.clone();
+                let checked = reviewed;
+                content = content.child(
+                    row()
+                        .key(format!("invitation-review-{}", mail.id))
+                        .role("button")
+                        .label("I reviewed this event and the proposed changes from an unverified sender.")
+                        .focusable(true)
+                        .gap(7.0)
+                        .center_y()
+                        .min_h(28.0)
+                        .on_press(move |state: &mut AppState| {
+                            if checked {
+                                state.invitation_reviewed.remove(&toggle_key);
+                            } else {
+                                state.invitation_reviewed.insert(toggle_key.clone());
+                            }
+                        })
+                        .child(
+                            el().size(14.0, 14.0)
+                                .radius(3.0)
+                                .fill(if reviewed { theme.accent } else { theme.surface })
+                                .border(1.0, if reviewed { theme.accent } else { theme.line })
+                                .center()
+                                .child(if reviewed {
+                                    text("✓")
+                                        .font(TextStyle::new(10.0, 700.0))
+                                        .color(theme.accent_ink)
+                                        .a11y_hidden()
+                                } else {
+                                    text("")
+                                }),
+                        )
+                        .child(
+                            text("I reviewed this event and the proposed changes from an unverified sender.")
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(theme.text_secondary)
+                                .wrap(),
+                        ),
+                );
+            }
+            if !needs_review || reviewed {
+                let mut actions = row()
+                    .key(format!("invitation-actions-{}", mail.id))
+                    .gap(6.0);
+                if invitation.method == InvitationMethod::Request {
+                    for (response, label) in [
+                        (InvitationResponse::Accepted, "Accept"),
+                        (InvitationResponse::Tentative, "Maybe"),
+                        (InvitationResponse::Declined, "Decline"),
+                    ] {
+                        let mail_id = mail.id.clone();
+                        let fp = fingerprint.clone();
+                        let review = needs_review.then(|| token.clone());
+                        actions = actions.child(invitation_action_button(
+                            theme,
+                            format!("invitation-{label}-{}", mail.id),
+                            label,
+                            move |state: &mut AppState| {
+                                state.pending_commands.push(
+                                    BackendCommand::PrepareInvitationReply {
+                                        mail_id: mail_id.clone(),
+                                        fingerprint: fp.clone(),
+                                        response,
+                                        review_token: review.clone(),
+                                    },
+                                );
+                            },
+                        ));
+                    }
+                    content = content.child(actions).child(
+                        text("Creates a local reply draft. Review it and press Send to notify the organizer.")
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(theme.text_muted)
+                            .wrap(),
+                    );
+                } else {
+                    let mail_id = mail.id.clone();
+                    let fp = fingerprint.clone();
+                    content = content.child(invitation_action_button(
+                        theme,
+                        format!("invitation-apply-{}", mail.id),
+                        "Apply to calendar",
+                        move |state: &mut AppState| {
+                            state
+                                .pending_commands
+                                .push(BackendCommand::ApplyCalendarMessage {
+                                    mail_id: mail_id.clone(),
+                                    fingerprint: fp.clone(),
+                                    review_token: Some(token.clone()),
+                                });
+                        },
+                    ));
+                }
+            }
+        }
     }
     Some(
         col()

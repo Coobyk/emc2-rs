@@ -2129,6 +2129,47 @@ pub struct RsvpRequest {
     pub reconcile: bool,
 }
 
+pub fn invitation_fingerprint(mail: &Mail) -> String {
+    sha256_hex(
+        serde_json::to_string(&serde_json::json!([
+            mail.id,
+            mail.account_id,
+            mail.remote_id,
+            mail.message_id,
+            mail.address,
+            mail.invitation
+        ]))
+        .unwrap_or_default()
+        .as_bytes(),
+    )
+}
+
+pub fn invitation_review_token(fingerprint: &str, current: Option<&CalendarEvent>) -> String {
+    sha256_hex(
+        serde_json::to_string(&serde_json::json!([fingerprint, current]))
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+}
+
+pub fn invitation_response_name(response: InvitationResponse) -> &'static str {
+    match response {
+        InvitationResponse::Accepted => "ACCEPTED",
+        InvitationResponse::Tentative => "TENTATIVE",
+        InvitationResponse::Declined => "DECLINED",
+        InvitationResponse::NeedsAction => "NEEDS-ACTION",
+    }
+}
+
+pub fn invitation_local_response(response: InvitationResponse) -> CalendarResponse {
+    match response {
+        InvitationResponse::Accepted => CalendarResponse::Accepted,
+        InvitationResponse::Tentative => CalendarResponse::Tentative,
+        InvitationResponse::Declined => CalendarResponse::Declined,
+        InvitationResponse::NeedsAction => CalendarResponse::NeedsAction,
+    }
+}
+
 pub fn validate_rsvp_request(request: &RsvpRequest) -> Result<(), String> {
     if request.fingerprint.len() != 64
         || !request.fingerprint.chars().all(|ch| ch.is_ascii_hexdigit())
@@ -2139,6 +2180,19 @@ pub fn validate_rsvp_request(request: &RsvpRequest) -> Result<(), String> {
         return Err("Calendar request identity is invalid.".into());
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarOperation {
+    pub id: String,
+    pub account_id: String,
+    pub event_id: String,
+    pub revision: u32,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1224,6 +1224,17 @@ pub enum BackendCommand {
     SaveCommitment(Commitment),
     SaveProject(Project),
     SaveCalendarEvent(CalendarEvent),
+    PrepareInvitationReply {
+        mail_id: String,
+        fingerprint: String,
+        response: emc2_core::InvitationResponse,
+        review_token: Option<String>,
+    },
+    ApplyCalendarMessage {
+        mail_id: String,
+        fingerprint: String,
+        review_token: Option<String>,
+    },
     SaveContact(SavedContact),
     SaveComposePreferences(ComposePreferences),
     SaveConnectionSettings {
@@ -1398,6 +1409,7 @@ pub struct AppState {
     pub open_mail_id: Option<String>,
     pub selected_mail_ids: BTreeSet<String>,
     pub expanded_thread_ids: BTreeSet<String>,
+    pub invitation_reviewed: BTreeSet<String>,
     /// Messages the user explicitly collapsed while they were the open
     /// (selected) message, which wins over the default expanded state.
     pub collapsed_thread_ids: BTreeSet<String>,
@@ -1588,6 +1600,7 @@ impl AppState {
             open_mail_id: None,
             selected_mail_ids: BTreeSet::new(),
             expanded_thread_ids: BTreeSet::new(),
+            invitation_reviewed: BTreeSet::new(),
             collapsed_thread_ids: BTreeSet::new(),
             expanded_quote_ids: BTreeSet::new(),
             privacy_mode: false,

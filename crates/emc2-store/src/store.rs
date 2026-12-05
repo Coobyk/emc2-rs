@@ -6,14 +6,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::TimeZone;
 use emc2_core::{
-    Account, AgentGrant, AgentProposal, CalendarEvent, CalendarEventSource, CalendarResponse,
-    Commitment, CommitmentChange, ComposePreferences, ContactImportFormat, ContactImportPreview,
-    Draft, DraftContent, DraftSummary, GmailLabel, InboxAutopilotSettings, Mail, MailSearchMatch,
-    MailSearchResult, MailSummary, McpSettings, OutboxRecord, OutboxState, OutboxStatus,
-    PrivacyWords, Project, ProjectDecision, RecentRecipient, RecentRecipientKind, Rule,
-    SavedContact, SavedView, SavedViewDefinition, SendPayload, SentCoverage, StoredAccount,
-    SyntheticDataset, Workspace, compile_mail_search, contact_revision, mail_summary,
-    parse_contact_import, rules_digest, sha256_hex,
+    Account, AgentGrant, AgentProposal, CalendarEvent, CalendarEventSource, CalendarOperation,
+    CalendarPerson, CalendarResponse, Commitment, CommitmentChange, ComposePreferences,
+    ContactImportFormat, ContactImportPreview, Draft, DraftCalendarContext, DraftContent,
+    DraftSummary, GmailLabel, InboxAutopilotSettings, Invitation, InvitationMethod,
+    InvitationResponse, Mail, MailDirection, MailInvitation, MailSearchMatch, MailSearchResult,
+    MailSummary, McpSettings, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project,
+    ProjectDecision, RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView,
+    SavedViewDefinition, SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace,
+    compile_mail_search, contact_revision, mail_summary, parse_contact_import, rules_digest,
+    sha256_hex,
 };
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
@@ -42,6 +44,7 @@ pub(crate) const KIND_COVERAGE: &str = "coverage";
 pub(crate) const KIND_PROPOSAL: &str = "proposal";
 pub const KIND_AGENT: &str = "agent";
 pub(crate) const KIND_CALENDAR_EVENT: &str = "calendarEvent";
+pub(crate) const KIND_CALENDAR_OPERATION: &str = "calendarOperation";
 pub(crate) const KIND_MCP: &str = "mcp";
 pub(crate) const KIND_COMPOSE: &str = "compose";
 pub(crate) const KIND_INBOX_AUTOPILOT: &str = "inboxAutopilot";
@@ -336,6 +339,183 @@ struct MetaSync {
 pub struct StoreSession<'a, 'conn> {
     pub(crate) tx: &'a Transaction<'conn>,
     pub(crate) key: &'a DataKey,
+}
+
+fn create_draft_tx(
+    session: &StoreSession<'_, '_>,
+    account_id: &str,
+    content: DraftContent,
+    calendar_context: Option<DraftCalendarContext>,
+) -> Result<Draft, StoreError> {
+    let mut validation_content = content.clone();
+    if calendar_context.is_some() {
+        validation_content.invitation = None;
+    }
+    validate_draft_content(&validation_content, true)?;
+    require_account_tx(session.tx, session.key, account_id)?;
+    if let Some(attachments) = content.attachments.as_deref() {
+        crate::attachments::validate_attachment_refs_tx(
+            session.tx,
+            session.key,
+            account_id,
+            attachments,
+        )?;
+    }
+    let existing: Vec<Draft> = list_records_tx(session.tx, session.key, KIND_DRAFT)?;
+    if existing
+        .iter()
+        .filter(|draft| draft.account_id == account_id)
+        .count()
+        >= MAX_DRAFTS_PER_ACCOUNT
+    {
+        return Err(StoreError::conflict(
+            "Draft limit reached. Explicitly delete a draft before creating another.",
+        ));
+    }
+    let draft = Draft {
+        calendar_context,
+        id: Uuid::new_v4().to_string(),
+        account_id: account_id.into(),
+        revision: 1,
+        updated_at: now_ms(),
+        send_unknown: content.send_unknown == Some(true),
+        html: content.html,
+        invitation: content.invitation,
+        cc: content.cc,
+        bcc: content.bcc,
+        attachments: content.attachments,
+        to: content.to,
+        subject: content.subject,
+        body: content.body,
+        in_reply_to: content.in_reply_to,
+        thread_id: content.thread_id,
+        references: content.references,
+    };
+    session.put_record(KIND_DRAFT, &draft.id, &draft)?;
+    Ok(draft)
+}
+
+fn invitation_hash(value: &serde_json::Value) -> String {
+    sha256_hex(serde_json::to_string(value).unwrap_or_default().as_bytes())
+}
+
+fn invitation_ms(value: &str) -> Option<i64> {
+    if let Ok(value) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(value.timestamp_millis());
+    }
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(0, 0, 0)?
+        .and_utc()
+        .timestamp_millis()
+        .into()
+}
+
+fn supported_invitation_tx(
+    session: &StoreSession<'_, '_>,
+    mail_id: &str,
+    expected_fingerprint: &str,
+) -> Result<(StoredAccount, Mail, Invitation), StoreError> {
+    let mail: Mail = session
+        .get_record(KIND_MAIL, mail_id)?
+        .ok_or_else(|| StoreError::not_found("Receiving account or source email unavailable."))?;
+    let account: StoredAccount = session
+        .get_record(KIND_ACCOUNT, &mail.account_id)?
+        .ok_or_else(|| StoreError::not_found("Receiving account or source email unavailable."))?;
+    if mail.direction == Some(MailDirection::Sent) {
+        return Err(StoreError::not_found(
+            "Receiving account or source email unavailable.",
+        ));
+    }
+    if emc2_core::invitation_fingerprint(&mail) != expected_fingerprint {
+        return Err(StoreError::conflict(
+            "Source email changed. Reopen it before responding.",
+        ));
+    }
+    let Some(MailInvitation::Ok { invitation: value }) = &mail.invitation else {
+        return Err(StoreError::conflict(
+            "This calendar message is unsupported. No response was prepared.",
+        ));
+    };
+    let invitation: Invitation = serde_json::from_value(value.clone()).map_err(|_| {
+        StoreError::conflict("This calendar message is unsupported. No response was prepared.")
+    })?;
+    let own = account.account.email.to_ascii_lowercase();
+    let organizer = invitation.organizer.to_ascii_lowercase();
+    if invitation.method == InvitationMethod::Reply {
+        if organizer != own
+            || invitation.attendees.len() != 1
+            || !invitation.attendees[0]
+                .email
+                .eq_ignore_ascii_case(&mail.address)
+        {
+            return Err(StoreError::conflict(
+                "The response identity does not match this account and sender.",
+            ));
+        }
+    } else if organizer != mail.address.to_ascii_lowercase()
+        || !invitation
+            .attendees
+            .iter()
+            .any(|person| person.email.to_ascii_lowercase() == own)
+    {
+        return Err(StoreError::conflict(
+            "This account is not an identified attendee or the organizer does not match the sender.",
+        ));
+    }
+    Ok((account, mail, invitation))
+}
+
+fn local_invitation_matches(
+    session: &StoreSession<'_, '_>,
+    account_id: &str,
+    invitation: &Invitation,
+) -> Result<Vec<CalendarEvent>, StoreError> {
+    Ok(session
+        .list_records::<CalendarEvent>(KIND_CALENDAR_EVENT)?
+        .into_iter()
+        .filter(|event| {
+            event.work_session.is_none()
+                && event.account_id.as_deref() == Some(account_id)
+                && event.uid.as_deref() == Some(invitation.uid.as_str())
+                && event
+                    .organizer
+                    .as_deref()
+                    .is_some_and(|organizer| organizer.eq_ignore_ascii_case(&invitation.organizer))
+        })
+        .collect())
+}
+
+fn invitation_review_token_tx(
+    session: &StoreSession<'_, '_>,
+    mail_id: &str,
+    fingerprint: &str,
+) -> Result<String, StoreError> {
+    let (account, _mail, invitation) = supported_invitation_tx(session, mail_id, fingerprint)?;
+    let matches = local_invitation_matches(session, &account.account.id, &invitation)?;
+    if matches.len() > 1 {
+        return Err(StoreError::conflict(
+            "More than one event matches. Review the calendar.",
+        ));
+    }
+    Ok(emc2_core::invitation_review_token(
+        fingerprint,
+        matches.first(),
+    ))
+}
+
+fn require_invitation_review(
+    session: &StoreSession<'_, '_>,
+    mail_id: &str,
+    fingerprint: &str,
+    token: Option<&str>,
+) -> Result<(), StoreError> {
+    if token != Some(invitation_review_token_tx(session, mail_id, fingerprint)?.as_str()) {
+        return Err(StoreError::conflict(
+            "Review the unverified sender, current event and proposed changes before confirming.",
+        ));
+    }
+    Ok(())
 }
 
 impl StoreSession<'_, '_> {
@@ -728,51 +908,7 @@ impl MailStore {
         account_id: &str,
         content: DraftContent,
     ) -> Result<Draft, StoreError> {
-        validate_draft_content(&content, true)?;
-        self.with_transaction(|session| {
-            require_account_tx(session.tx, session.key, account_id)?;
-            if let Some(attachments) = content.attachments.as_deref() {
-                crate::attachments::validate_attachment_refs_tx(
-                    session.tx,
-                    session.key,
-                    account_id,
-                    attachments,
-                )?;
-            }
-            let existing: Vec<Draft> = list_records_tx(session.tx, session.key, KIND_DRAFT)?;
-            if existing
-                .iter()
-                .filter(|draft| draft.account_id == account_id)
-                .count()
-                >= MAX_DRAFTS_PER_ACCOUNT
-            {
-                return Err(StoreError::conflict(
-                    "Draft limit reached. Explicitly delete a draft before creating another.",
-                ));
-            }
-            let now = now_ms();
-            let draft = Draft {
-                calendar_context: None,
-                id: Uuid::new_v4().to_string(),
-                account_id: account_id.into(),
-                revision: 1,
-                updated_at: now,
-                send_unknown: content.send_unknown == Some(true),
-                html: content.html,
-                invitation: content.invitation,
-                cc: content.cc,
-                bcc: content.bcc,
-                attachments: content.attachments,
-                to: content.to,
-                subject: content.subject,
-                body: content.body,
-                in_reply_to: content.in_reply_to,
-                thread_id: content.thread_id,
-                references: content.references,
-            };
-            session.put_record(KIND_DRAFT, &draft.id, &draft)?;
-            Ok(draft)
-        })
+        self.with_transaction(|session| create_draft_tx(session, account_id, content, None))
     }
 
     pub fn get_draft(&self, account_id: &str, id: &str) -> Result<Option<Draft>, StoreError> {
@@ -1749,6 +1885,291 @@ impl MailStore {
             next.revision = current.revision + 1;
             next.updated_at = now_ms();
             session.put_record(KIND_CALENDAR_EVENT, id, &next)?;
+            Ok(next)
+        })
+    }
+
+    pub fn prepare_invitation_reply(
+        &self,
+        mail_id: &str,
+        fingerprint: &str,
+        answer: InvitationResponse,
+        review_token: Option<&str>,
+    ) -> Result<Draft, StoreError> {
+        self.with_transaction(|session| {
+            let (account, mail, invitation) =
+                supported_invitation_tx(session, mail_id, fingerprint)?;
+            if invitation.method != InvitationMethod::Request {
+                return Err(StoreError::conflict(
+                    "Only an invitation request can receive an RSVP draft.",
+                ));
+            }
+            let matches = local_invitation_matches(session, &account.account.id, &invitation)?;
+            if matches.len() > 1 {
+                return Err(StoreError::conflict(
+                    "More than one event matches this invitation. Review the calendar.",
+                ));
+            }
+            let current = matches.first();
+            if current.is_some_and(|event| {
+                event.cancelled == Some(true)
+                    || event.sequence.unwrap_or(0) > invitation.sequence
+            }) {
+                return Err(StoreError::conflict(
+                    "A newer invitation or cancellation is already saved.",
+                ));
+            }
+            let local_answer = emc2_core::invitation_local_response(answer);
+            let key = invitation_hash(&serde_json::json!([
+                "reply",
+                account.account.id,
+                invitation.uid,
+                invitation.sequence,
+                fingerprint,
+                answer
+            ]));
+            if let Some(old) = session.get_record::<CalendarOperation>(KIND_CALENDAR_OPERATION, &key)?
+                && let Some(draft_id) = old.draft_id
+            {
+                if current.and_then(|event| event.my_response) != Some(local_answer) {
+                    return Err(StoreError::conflict(
+                        "A later response is already saved. Review the current event and drafts.",
+                    ));
+                }
+                return session
+                    .get_record::<Draft>(KIND_DRAFT, &draft_id)?
+                    .filter(|draft| draft.account_id == account.account.id)
+                    .ok_or_else(|| StoreError::not_found("Draft not found."));
+            }
+            if current.is_some() {
+                require_invitation_review(session, mail_id, fingerprint, review_token)?;
+            }
+            let (Some(start), Some(end)) = (
+                invitation_ms(&invitation.start),
+                invitation_ms(&invitation.end),
+            ) else {
+                return Err(StoreError::conflict(
+                    "This calendar message is unsupported. No response was prepared.",
+                ));
+            };
+            if end - start > 14 * DAY_MS {
+                return Err(StoreError::conflict(
+                    "This invitation exceeds the local 14-day event limit.",
+                ));
+            }
+            let own = invitation
+                .attendees
+                .iter()
+                .find(|person| {
+                    person.email.eq_ignore_ascii_case(&account.account.email)
+                })
+                .ok_or_else(|| {
+                    StoreError::conflict(
+                        "This account is not an identified attendee or the organizer does not match the sender.",
+                    )
+                })?;
+            let mut reply = invitation.clone();
+            reply.method = InvitationMethod::Reply;
+            reply.attendees = vec![emc2_core::InvitationAttendee {
+                email: own.email.clone(),
+                response: answer,
+            }];
+            let event_id = current.map(|event| event.id.clone()).unwrap_or_else(|| {
+                format!(
+                    "invite:{}",
+                    invitation_hash(&serde_json::json!([
+                        account.account.id,
+                        invitation.uid,
+                        invitation.organizer.to_ascii_lowercase()
+                    ]))
+                )
+            });
+            let revision = current.map_or(0, |event| event.revision) + 1;
+            let context = DraftCalendarContext {
+                event_id: event_id.clone(),
+                revision,
+                source_mail_id: Some(mail.id.clone()),
+                source_fingerprint: Some(fingerprint.to_string()),
+            };
+            let references = mail.message_id.as_ref().map(|id| vec![id.clone()]);
+            let draft = create_draft_tx(
+                session,
+                &account.account.id,
+                DraftContent {
+                    html: None,
+                    invitation: serde_json::to_value(&reply).ok(),
+                    cc: Some(Vec::new()),
+                    bcc: None,
+                    attachments: None,
+                    to: vec![invitation.organizer.clone()],
+                    subject: format!(
+                        "{}: {}",
+                        emc2_core::invitation_response_name(answer),
+                        invitation.title
+                    ),
+                    body: format!(
+                        "{}: {}\n{} to {}\n\nSent from Emc²",
+                        emc2_core::invitation_response_name(answer),
+                        invitation.title,
+                        invitation.start,
+                        invitation.end
+                    ),
+                    in_reply_to: mail.message_id.clone(),
+                    thread_id: mail.thread_id.clone(),
+                    references,
+                    send_unknown: None,
+                },
+                Some(context),
+            )?;
+            let attendees = invitation
+                .attendees
+                .iter()
+                .map(|person| CalendarPerson {
+                    email: person.email.clone(),
+                    name: None,
+                    response: Some(if person.email.eq_ignore_ascii_case(&own.email) {
+                        local_answer
+                    } else {
+                        emc2_core::invitation_local_response(person.response)
+                    }),
+                    self_person: None,
+                    organizer: None,
+                })
+                .collect();
+            let event = CalendarEvent {
+                id: event_id.clone(),
+                source: CalendarEventSource::Local,
+                title: invitation.title.clone(),
+                start: invitation.start.clone(),
+                end: invitation.end.clone(),
+                all_day: invitation.all_day,
+                account_id: Some(account.account.id.clone()),
+                location: invitation.location.clone(),
+                description: invitation.notes.clone(),
+                meet_link: invitation.meet_link.clone(),
+                attendees,
+                source_mail_id: Some(mail.id.clone()),
+                remote_id: None,
+                calendar_id: None,
+                calendar_name: None,
+                color: None,
+                html_link: None,
+                my_response: Some(local_answer),
+                uid: Some(invitation.uid.clone()),
+                sequence: Some(invitation.sequence),
+                organizer: Some(invitation.organizer.clone()),
+                cancelled: None,
+                revision,
+                updated_at: now_ms(),
+                work_session: None,
+            };
+            validate_event_bounds(&event)?;
+            session.put_record(KIND_CALENDAR_EVENT, &event.id, &event)?;
+            session.put_record(
+                KIND_CALENDAR_OPERATION,
+                &key,
+                &CalendarOperation {
+                    id: key.clone(),
+                    account_id: account.account.id.clone(),
+                    event_id,
+                    revision,
+                    kind: "REPLY".into(),
+                    draft_id: Some(draft.id.clone()),
+                    state: "complete".into(),
+                },
+            )?;
+            Ok(draft)
+        })
+    }
+
+    pub fn apply_calendar_message(
+        &self,
+        mail_id: &str,
+        fingerprint: &str,
+        review_token: Option<&str>,
+    ) -> Result<CalendarEvent, StoreError> {
+        self.with_transaction(|session| {
+            let (account, _mail, invitation) =
+                supported_invitation_tx(session, mail_id, fingerprint)?;
+            if invitation.method == InvitationMethod::Request {
+                return Err(StoreError::conflict("Choose an RSVP instead."));
+            }
+            let matches = local_invitation_matches(session, &account.account.id, &invitation)?;
+            if matches.len() != 1 {
+                return Err(StoreError::conflict(
+                    "No unique local event matches this message.",
+                ));
+            }
+            let event = matches[0].clone();
+            require_invitation_review(session, mail_id, fingerprint, review_token)?;
+            if event.sequence.unwrap_or(0) > invitation.sequence
+                || (invitation.method == InvitationMethod::Reply
+                    && event.sequence != Some(invitation.sequence))
+            {
+                return Err(StoreError::conflict(
+                    "This message does not match the current event sequence.",
+                ));
+            }
+            let key = invitation_hash(&serde_json::json!([
+                "apply",
+                account.account.id,
+                fingerprint
+            ]));
+            if session
+                .get_record::<CalendarOperation>(KIND_CALENDAR_OPERATION, &key)?
+                .is_some()
+            {
+                return Ok(event);
+            }
+            let mut next = event.clone();
+            if invitation.method == InvitationMethod::Cancel {
+                next.cancelled = Some(true);
+                next.sequence = Some(invitation.sequence);
+            } else {
+                let Some(reply_person) = invitation.attendees.first() else {
+                    return Err(StoreError::conflict(
+                        "The sender is not an attendee of this event.",
+                    ));
+                };
+                if !event
+                    .attendees
+                    .iter()
+                    .any(|person| person.email.eq_ignore_ascii_case(&reply_person.email))
+                {
+                    return Err(StoreError::conflict(
+                        "The sender is not an attendee of this event.",
+                    ));
+                }
+                next.attendees = event
+                    .attendees
+                    .iter()
+                    .map(|person| {
+                        let mut person = person.clone();
+                        if person.email.eq_ignore_ascii_case(&reply_person.email) {
+                            person.response =
+                                Some(emc2_core::invitation_local_response(reply_person.response));
+                        }
+                        person
+                    })
+                    .collect();
+            }
+            next.revision = event.revision + 1;
+            next.updated_at = now_ms();
+            validate_event_bounds(&next)?;
+            session.put_record(KIND_CALENDAR_EVENT, &next.id, &next)?;
+            session.put_record(
+                KIND_CALENDAR_OPERATION,
+                &key,
+                &CalendarOperation {
+                    id: key.clone(),
+                    account_id: account.account.id.clone(),
+                    event_id: event.id.clone(),
+                    revision: event.revision,
+                    kind: "apply".into(),
+                    draft_id: None,
+                    state: "complete".into(),
+                },
+            )?;
             Ok(next)
         })
     }

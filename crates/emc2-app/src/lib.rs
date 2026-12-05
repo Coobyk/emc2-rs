@@ -22,8 +22,9 @@ use backend::{BackendBridge, BackendEvent, ProfileConfig, StateSnapshot, default
 use emc2_core::Provider;
 use rune::{AppSpec, CloseResponse, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use state::{
-    AppState, AppToast, BackendCommand, DialogKind, MailView, NavRoute, OutboxCancelCompletion,
-    ReadingLayout, SettingsSection, ShellPreferenceStore, ToastKind, WindowControlStyle, WorkView,
+    AppState, AppToast, BackendCommand, ComposeState, DialogKind, MailView, NavRoute,
+    OutboxCancelCompletion, ReadingLayout, SettingsSection, ShellPreferenceStore, ToastKind,
+    WindowControlStyle, WorkView,
 };
 use theme::{AppearanceMode, Emc2Theme, TOOLBAR_HEIGHT};
 
@@ -818,6 +819,26 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     ToastKind::Error,
                     format!("Draft could not be saved: {error}"),
                 );
+            }
+        },
+        BackendEvent::InvitationReplyFinished(result) => match result {
+            Ok(draft) => {
+                state.compose = Some(ComposeState::from_draft(&draft));
+                state.status_note = Some(
+                    "Response saved locally. Review the reply draft and press Send to notify the organizer.".into(),
+                );
+            }
+            Err(error) => {
+                push_backend_toast(state, ToastKind::Error, error);
+            }
+        },
+        BackendEvent::CalendarMessageApplied(result) => match result {
+            Ok(_) => {
+                state.status_note =
+                    Some("Calendar message applied to the matching local event.".into());
+            }
+            Err(error) => {
+                push_backend_toast(state, ToastKind::Error, error);
             }
         },
         BackendEvent::OutboxEnqueueFinished {
