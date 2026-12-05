@@ -954,30 +954,6 @@ fn mailbox_infos(
     Ok(names.iter().map(MailboxInfo::from_imap).collect())
 }
 
-fn mailbox_names(
-    session: &mut imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
-) -> MailResult<Vec<String>> {
-    Ok(mailbox_infos(session)?
-        .into_iter()
-        .map(|mailbox| mailbox.name)
-        .collect())
-}
-
-fn special_mailbox(names: &[String], candidates: &[&str], contains: &[&str]) -> Option<String> {
-    let lower: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
-    for candidate in candidates {
-        if let Some(index) = lower.iter().position(|name| name == candidate) {
-            return Some(names[index].clone());
-        }
-    }
-    for needle in contains {
-        if let Some(index) = lower.iter().position(|name| name.contains(needle)) {
-            return Some(names[index].clone());
-        }
-    }
-    None
-}
-
 fn mailbox_for_operation(mail: &Mail, fallback: &str) -> String {
     mail.mailbox
         .as_ref()
@@ -1202,6 +1178,18 @@ fn resolve_sent_folder(folders: &[MailboxInfo]) -> SentFolderResolution {
     SentFolderResolution::Create("Sent".into())
 }
 
+fn unique_declared_mailbox(folders: &[MailboxInfo], attribute: &str) -> Option<String> {
+    let matches: Vec<&MailboxInfo> = folders
+        .iter()
+        .filter(|folder| {
+            folder.selectable()
+                && folder.has_attribute(attribute)
+                && !folder.name.eq_ignore_ascii_case("INBOX")
+        })
+        .collect();
+    (matches.len() == 1).then(|| matches[0].name.clone())
+}
+
 fn append_sent_copy(account: &StoredAccount, raw: &[u8]) -> MailResult<()> {
     let mut session = imap_session(account)?;
     let folders = mailbox_infos(&mut session)?;
@@ -1269,22 +1257,99 @@ fn smtp_transport(account: &StoredAccount) -> MailResult<AsyncSmtpTransport<Toki
 }
 
 type TlsSession = imap::Session<native_tls::TlsStream<std::net::TcpStream>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImapCopyIdentity {
+    uid_validity: u32,
+    uid: u32,
+}
+
+fn parse_copyuid(response: &[u8], source_uid: u32) -> MailResult<Option<ImapCopyIdentity>> {
+    let text = String::from_utf8_lossy(response);
+    for line in text.lines() {
+        let upper = line.to_ascii_uppercase();
+        let Some(start) = upper.find("[COPYUID ") else {
+            continue;
+        };
+        let Some(end) = line[start..].find(']').map(|offset| start + offset) else {
+            return Err(MailError::Transport("Invalid COPYUID response.".into()));
+        };
+        let fields: Vec<&str> = line[start + 9..end].split_whitespace().collect();
+        if fields.len() != 3 {
+            return Err(MailError::Transport("Invalid COPYUID response.".into()));
+        }
+        let uid_validity = fields[0]
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| MailError::Transport("Invalid COPYUID response.".into()))?;
+        let source = fields[1]
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value == source_uid)
+            .ok_or_else(|| MailError::Transport("Invalid COPYUID response.".into()))?;
+        let uid = fields[2]
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| MailError::Transport("Invalid COPYUID response.".into()))?;
+        let _ = source;
+        return Ok(Some(ImapCopyIdentity { uid_validity, uid }));
+    }
+    Ok(None)
+}
+
+fn imap_uid_copy_or_move(
+    session: &mut TlsSession,
+    verb: &str,
+    uid: u32,
+    target: &str,
+) -> MailResult<Option<ImapCopyIdentity>> {
+    let response = session
+        .run_command_and_read_response(format!("UID {verb} {uid} {}", imap_quote(target)))
+        .map_err(MailError::transport)?;
+    parse_copyuid(&response, uid)
+}
+
+fn imap_copy_or_move(
+    session: &mut TlsSession,
+    uid: u32,
+    target: &str,
+    atomic_move: bool,
+) -> MailResult<Option<ImapCopyIdentity>> {
+    if atomic_move {
+        imap_uid_copy_or_move(session, "MOVE", uid, target)
+    } else {
+        imap_uid_copy_or_move(session, "COPY", uid, target)
+    }
+}
+
+fn imap_has_move(session: &mut TlsSession) -> bool {
+    session
+        .capabilities()
+        .map(|caps| {
+            caps.has_str("MOVE") || (caps.has_str("IMAP4rev2") && !caps.has_str("IMAP4rev1"))
+        })
+        .unwrap_or(false)
+}
+
+fn imap_has_uidplus(session: &mut TlsSession) -> bool {
+    session
+        .capabilities()
+        .map(|caps| caps.has_str("UIDPLUS"))
+        .unwrap_or(false)
+}
+
 fn imap_move(session: &mut TlsSession, uid: u32, target: &str) -> MailResult<()> {
     // COPY + \Deleted + EXPUNGE is never a safe fallback: EXPUNGE can remove
     // unrelated messages in the selected mailbox.
-    if !session
-        .capabilities()
-        .map(|caps| caps.has_str("MOVE"))
-        .unwrap_or(false)
-    {
+    if !imap_has_move(session) {
         return Err(MailError::Unavailable(
             "This server does not support safe atomic MOVE. Change this email in your provider."
                 .into(),
         ));
     }
-    session
-        .uid_mv(uid.to_string(), target)
-        .map_err(MailError::transport)
+    imap_copy_or_move(session, uid, target, true).map(|_| ())
 }
 
 fn validated_imap_message_id(mail: &Mail) -> MailResult<&str> {
@@ -1364,49 +1429,36 @@ fn validate_bound_imap_message(
     Ok(uid)
 }
 
-fn confirm_imap_message_in_mailbox(
+fn validate_operation_uid(
     session: &mut TlsSession,
-    mailbox: &str,
-    message_id: &str,
-) -> MailResult<emc2_core::MailMailbox> {
-    let selected = select_mailbox(session, mailbox)?;
-    let escaped = message_id.replace('\\', "\\\\").replace('"', "\\\"");
-    let uids = session
-        .uid_search(format!("HEADER Message-ID \"{escaped}\""))
-        .map_err(MailError::transport)?;
-    if uids.len() != 1 {
-        return Err(MailError::Conflict(
-            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
-                .into(),
-        ));
+    mailbox: &imap::types::Mailbox,
+    mail: &Mail,
+) -> MailResult<u32> {
+    if mail.archived
+        && let Some(binding) = mail.mailbox.as_ref()
+    {
+        let message_id = validated_imap_message_id(mail)?;
+        return validate_bound_imap_message(session, binding, message_id);
     }
-    let uid = *uids.iter().next().expect("one uid checked");
-    let fetched = session
-        .uid_fetch(uid.to_string(), "(UID ENVELOPE)")
-        .map_err(MailError::transport)?;
-    let Some(metadata) = fetched.iter().find(|fetch| fetch.uid == Some(uid)) else {
-        return Err(MailError::Conflict(
-            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
-                .into(),
-        ));
-    };
-    if envelope_message_id(metadata).as_deref() != Some(message_id) {
-        return Err(MailError::Conflict(
-            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
-                .into(),
-        ));
+    let uid = validate_uid(mailbox, mail)?;
+    if let Some(message_id) = mail.message_id.as_deref() {
+        let fetched = session
+            .uid_fetch(uid.to_string(), "(UID ENVELOPE)")
+            .map_err(MailError::transport)?;
+        let Some(metadata) = fetched.iter().find(|fetch| fetch.uid == Some(uid)) else {
+            return Err(MailError::Conflict(
+                "Email identity changed. It was not moved.".into(),
+            ));
+        };
+        if envelope_message_id(metadata).as_deref()
+            != Some(message_id.trim().trim_matches(['<', '>']))
+        {
+            return Err(MailError::Conflict(
+                "Email identity changed. It was not moved.".into(),
+            ));
+        }
     }
-    let validity = selected.uid_validity.ok_or_else(|| {
-        MailError::Conflict(
-            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
-                .into(),
-        )
-    })?;
-    Ok(emc2_core::MailMailbox {
-        path: mailbox.into(),
-        uid_validity: validity.to_string(),
-        uid: u64::from(uid),
-    })
+    Ok(uid)
 }
 
 fn imap_quote(value: &str) -> String {
@@ -1937,21 +1989,37 @@ impl MailTransport for ImapSmtpTransport {
                 let mut session = imap_session(&account)?;
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
-                let uid = validate_uid(&selected, &mail)?;
-                let message_id = validated_imap_message_id(&mail)?;
-                let names = mailbox_names(&mut session)?;
-                let target = special_mailbox(
-                    &names,
-                    &["[gmail]/all mail", "archive", "archives"],
-                    &["all mail", "archive"],
-                )
-                .ok_or_else(|| MailError::Unavailable("Archive folder not found".into()))?;
-                imap_move(&mut session, uid, &target)?;
-                let binding = confirm_imap_message_in_mailbox(&mut session, &target, message_id)?;
+                let uid = validate_operation_uid(&mut session, &selected, &mail)?;
+                let folders = mailbox_infos(&mut session)?;
+                let google_imap = account.account.provider == Provider::GmailImap;
+                let attribute = if google_imap { "\\all" } else { "\\archive" };
+                let declared = unique_declared_mailbox(&folders, attribute);
+                let target = match declared.or_else(|| (!google_imap).then(|| "Archive".to_string())) {
+                    Some(target) => target,
+                    None => {
+                        return Err(MailError::Unavailable(
+                            "Gmail All Mail is unavailable. Enable it in IMAP before archiving.".into(),
+                        ));
+                    }
+                };
+                if !imap_has_move(&mut session) {
+                    return Err(MailError::Unavailable(
+                        "This server does not support safe Archive. Archive this email in your provider.".into(),
+                    ));
+                }
+                if !folders.iter().any(|folder| folder.name == target) {
+                    session.create(&target).map_err(MailError::transport)?;
+                }
+                let moved = imap_copy_or_move(&mut session, uid, &target, true)?;
+                let binding = moved.map(|identity| emc2_core::MailMailbox {
+                    path: target.clone(),
+                    uid_validity: identity.uid_validity.to_string(),
+                    uid: u64::from(identity.uid),
+                });
                 let _ = session.logout();
                 Ok(RemoteMoveIdentity {
                     remote_id: None,
-                    mailbox: Some(binding),
+                    mailbox: binding,
                 })
             })
             .await
@@ -1970,7 +2038,7 @@ impl MailTransport for ImapSmtpTransport {
                 let mut session = imap_session(&account)?;
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
-                let uid = validate_uid(&selected, &mail)?;
+                let uid = validate_operation_uid(&mut session, &selected, &mail)?;
                 session
                     .uid_store(
                         uid.to_string(),
@@ -2004,17 +2072,21 @@ impl MailTransport for ImapSmtpTransport {
                 let message_id = validated_imap_message_id(&mail)?;
                 let mut session = imap_session(&account)?;
                 let uid = validate_bound_imap_message(&mut session, binding, message_id)?;
-                if account.account.provider == Provider::GmailImap {
-                    session
-                        .uid_copy(uid.to_string(), "INBOX")
-                        .map_err(MailError::transport)?;
-                } else {
-                    imap_move(&mut session, uid, "INBOX")?;
+                let gmail_copy = account.account.provider == Provider::GmailImap;
+                if (!gmail_copy && !imap_has_move(&mut session)) || !imap_has_uidplus(&mut session) {
+                    return Err(MailError::Unavailable(
+                        "This server does not support safe Move to Inbox with confirmed identifiers. Move it in your provider.".into(),
+                    ));
                 }
-                let restored = confirm_imap_message_in_mailbox(&mut session, "INBOX", message_id)?;
+                let moved = imap_copy_or_move(&mut session, uid, "INBOX", !gmail_copy)?;
+                let Some(identity) = moved else {
+                    return Err(MailError::Conflict(
+                        "Email moved to Inbox, but its new identifiers are unavailable. Sync before changing it again.".into(),
+                    ));
+                };
                 let _ = session.logout();
                 Ok(RemoteMoveIdentity {
-                    remote_id: Some(format!("{}:{}", restored.uid_validity, restored.uid)),
+                    remote_id: Some(format!("{}:{}", identity.uid_validity, identity.uid)),
                     mailbox: None,
                 })
             })
@@ -2033,14 +2105,20 @@ impl MailTransport for ImapSmtpTransport {
                 let mut session = imap_session(&account)?;
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
-                let uid = validate_uid(&selected, &mail)?;
-                let names = mailbox_names(&mut session)?;
-                let target = special_mailbox(
-                    &names,
-                    &["[gmail]/trash", "trash", "deleted items", "bin"],
-                    &["trash", "deleted", "bin"],
-                )
-                .ok_or_else(|| MailError::Unavailable("Trash folder not found".into()))?;
+                let uid = validate_operation_uid(&mut session, &selected, &mail)?;
+                let folders = mailbox_infos(&mut session)?;
+                let target = unique_declared_mailbox(&folders, "\\trash").ok_or_else(|| {
+                    MailError::Unavailable(
+                        "A unique Trash folder is unavailable. Move this email in your provider."
+                            .into(),
+                    )
+                })?;
+                let source = mailbox_for_operation(&mail, "INBOX");
+                if target == source || target.eq_ignore_ascii_case("INBOX") {
+                    return Err(MailError::Unavailable(
+                        "The Trash folder is unsafe. Move this email in your provider.".into(),
+                    ));
+                }
                 imap_move(&mut session, uid, &target)?;
                 let _ = session.logout();
                 Ok(())
@@ -4205,6 +4283,44 @@ mod tests {
             assert!(imap.contains(expected), "{imap} missing {expected}");
         }
         assert_eq!(imap_narrowed, vec!["is:pinned"]);
+    }
+
+    #[test]
+    fn copyuid_response_requires_the_single_source_and_positive_destination() {
+        let response = b"* OK [COPYUID 777 42 108] copy completed
+";
+        assert_eq!(
+            parse_copyuid(response, 42).unwrap(),
+            Some(ImapCopyIdentity {
+                uid_validity: 777,
+                uid: 108,
+            })
+        );
+        assert_eq!(
+            parse_copyuid(
+                b"* OK copy completed
+",
+                42
+            )
+            .unwrap(),
+            None
+        );
+        for invalid in [
+            b"* OK [COPYUID 0 42 108]
+"
+            .as_slice(),
+            b"* OK [COPYUID 777 43 108]
+"
+            .as_slice(),
+            b"* OK [COPYUID 777 42 0]
+"
+            .as_slice(),
+            b"* OK [COPYUID 777 42]
+"
+            .as_slice(),
+        ] {
+            assert!(parse_copyuid(invalid, 42).is_err());
+        }
     }
 
     #[test]

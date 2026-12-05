@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- IMAP archive, trash, read-state and inbox restoration now follow the Electron identity contract more closely: declared unique special-use folders, safe Archive creation, atomic MOVE/IMAP4rev2 checks, archived-message mailbox bindings, Message-ID validation, UIDPLUS requirements and native COPYUID destination identity instead of post-move Message-ID searches.
 - Availability offers now resolve arbitrary IANA time zones in the core implementation, including exact wall-time slot grids, elapsed-duration checks across daylight-saving transitions, ambiguous/nonexistent local-time exclusion, UTC instant output and the original 31-local-date/200-slot bounds.
 - Mail search now supports the Electron provider-history action inside the filter popover when exactly one account is selected: explicit Gmail/IMAP older-mail search, up to 100 matches, encrypted import of uncached results, exact coverage/operator-narrowing copy, cancellation and query/account-change invalidation.
 - Contacts now support adding, editing, confirmed deletion and recent-recipient removal in the native workspace, using encrypted account-scoped contact writes and the original single-line/name/address validation.
