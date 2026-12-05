@@ -103,7 +103,7 @@ pub fn view_sidebar(state: &AppState, theme: &Emc2Theme, kit: &Kit, maximized: b
             navigation = navigation.child(account_item(state, None, theme, kit));
         }
         for (index, account) in state.accounts.iter().enumerate() {
-            navigation = navigation.child(account_item(state, Some((index, account)), theme, kit));
+            navigation = navigation.child(account_entry(state, index, account, theme, kit));
         }
         navigation = navigation.child(
             row()
@@ -855,6 +855,9 @@ fn fold_heading(
     kit: &Kit,
 ) -> El {
     let folded = state.sidebar_folded.contains(id);
+    let reveal = folded
+        || state.sidebar_heading_hovered.as_deref() == Some(id)
+        || state.sidebar_heading_focused.as_deref() == Some(id);
     row()
         .key(format!("sidebar-fold-{id}"))
         .label(if folded {
@@ -885,8 +888,22 @@ fn fold_heading(
                 11.0,
             )
             .color(theme.text_faint)
-            .opacity(if folded { 1.0 } else { 0.0 }),
+            .opacity(if reveal { 1.0 } else { 0.0 }),
         )
+        .on_hover_change(move |s: &mut AppState, inside, _| {
+            if inside {
+                s.sidebar_heading_hovered = Some(id.to_string());
+            } else if s.sidebar_heading_hovered.as_deref() == Some(id) {
+                s.sidebar_heading_hovered = None;
+            }
+        })
+        .on_focus_within_change(move |s: &mut AppState, within, tx: &mut rune::Tx| {
+            if within && tx.focus_visible() {
+                s.sidebar_heading_focused = Some(id.to_string());
+            } else if !within && s.sidebar_heading_focused.as_deref() == Some(id) {
+                s.sidebar_heading_focused = None;
+            }
+        })
         .on_press(move |s: &mut AppState| s.toggle_sidebar_fold(id))
 }
 
@@ -1189,44 +1206,60 @@ fn account_item(
                 .a11y_hidden(),
         );
     }
-    if let Some((index, account)) = account
-        && (account.error.is_some()
-            || account.sync_failure.is_some()
-            || account.sync_warning.is_some()
-            || account.sync_status.is_some())
-    {
-        let account_id_for_settings = account.id.clone();
-        let busy = account.sync_status.is_some()
-            && account.error.is_none()
-            && account.sync_failure.is_none()
-            && account.sync_warning.is_none();
-        item = item.child(
-            el().key(format!("account-warning-{}", account.id))
-                .label(format!(
-                    "{}: {} Open account settings.",
-                    account_label(state, index, account),
-                    account_status_copy(account)
-                ))
-                .size(24.0, 24.0)
-                .center()
-                .focusable(true)
-                .child(
-                    el().size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(if busy { theme.text_faint } else { theme.danger })
-                        .a11y_hidden(),
-                )
-                .on_press(move |s: &mut AppState| {
-                    let _ = &account_id_for_settings;
-                    s.open_settings(SettingsSection::Accounts);
-                    s.mobile_sidebar_open = false;
-                }),
-        );
-    }
     item.on_press(move |s: &mut AppState| {
         s.set_account_filter_nav(account_id.clone());
         s.mobile_sidebar_open = false;
     })
+}
+
+fn account_entry(
+    state: &AppState,
+    index: usize,
+    account: &Account,
+    theme: &Emc2Theme,
+    kit: &Kit,
+) -> El {
+    let item = account_item(state, Some((index, account)), theme, kit);
+    if account.error.is_none()
+        && account.sync_failure.is_none()
+        && account.sync_warning.is_none()
+        && account.sync_status.is_none()
+    {
+        return item;
+    }
+    row()
+        .w_full()
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).child(item))
+        .child(account_warning(state, index, account, theme))
+}
+
+fn account_warning(state: &AppState, index: usize, account: &Account, theme: &Emc2Theme) -> El {
+    let account_id = account.id.clone();
+    let busy = account.sync_status.is_some()
+        && account.error.is_none()
+        && account.sync_failure.is_none()
+        && account.sync_warning.is_none();
+    el().key(format!("account-warning-{}", account.id))
+        .label(format!(
+            "{}: {} Open account settings.",
+            account_label(state, index, account),
+            account_status_copy(account)
+        ))
+        .size(24.0, 24.0)
+        .center()
+        .focusable(true)
+        .child(
+            el().size(5.0, 5.0)
+                .radius(2.5)
+                .fill(if busy { theme.text_faint } else { theme.danger })
+                .a11y_hidden(),
+        )
+        .on_press_tx(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.open_settings(SettingsSection::Accounts);
+            s.mobile_sidebar_open = false;
+            tx.focus_when_shown(format!("settings-account-{account_id}"), tx.focus_visible());
+        })
 }
 
 fn account_status_copy(account: &Account) -> String {
@@ -1327,6 +1360,7 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     } else {
         format!("{connected} connected accounts")
     };
+    let footer_target = selected.map(|(_, account)| account.id.clone());
     let account_card = row()
         .key("sidebar-account-card")
         .label(format!(
@@ -1338,7 +1372,7 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             }
         ))
         .w_full()
-        .h(44.0)
+        .min_h(44.0)
         .padding(4.0)
         .items_start()
         .gap(10.0)
@@ -1380,9 +1414,12 @@ fn sidebar_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                         .wrap(),
                 ),
         )
-        .on_press(|s: &mut AppState| {
+        .on_press_tx(move |s: &mut AppState, tx: &mut rune::Tx| {
             s.open_settings(SettingsSection::Accounts);
             s.mobile_sidebar_open = false;
+            if let Some(id) = footer_target.clone() {
+                tx.focus_when_shown(format!("settings-account-{id}"), tx.focus_visible());
+            }
         });
 
     let attention = state.account_attention_count();
@@ -1901,6 +1938,37 @@ mod tests {
         settle(&mut rt);
         assert!(!rt.state.sidebar_folded.contains("mail"));
         assert!(find_node(&rt.accessibility_json(), "nav-inbox").is_some());
+    }
+
+    #[test]
+    fn account_warning_is_a_separate_control_that_focuses_its_settings_row() {
+        fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            crate::view(state, cx)
+        }
+
+        let mut rt = mount(app_view, (1100.0, 720.0));
+        let Some(account_id) = rt.state.accounts.first().map(|account| account.id.clone()) else {
+            panic!("demo state has accounts");
+        };
+        rt.update(|state, _| state.accounts[0].error = Some("connection failed".into()));
+        rt.frame(0.0);
+        let warning = format!("account-warning-{account_id}");
+        assert_node(&rt.accessibility_json(), &warning);
+        assert!(rt.accessibility_action(&warning, Action::Click, None));
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.route,
+            NavRoute::Settings(SettingsSection::Accounts)
+        );
+        let focused = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .and_then(|element| element.key);
+        assert_eq!(
+            focused.as_deref(),
+            Some(format!("settings-account-{account_id}").as_str())
+        );
     }
 
     #[test]

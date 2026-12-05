@@ -1152,6 +1152,8 @@ mod tests {
         click_key(&mut rt, &format!("disconnect-account-{id}"));
         assert_key(&mut rt, &format!("confirm-disconnect-account-{id}"));
         assert!(rt.state.accounts.iter().any(|account| account.id == id));
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
         click_key(&mut rt, &format!("confirm-remove-account-{id}"));
         assert!(rt.state.accounts.iter().any(|account| account.id == id));
         assert!(rt.state.pending_commands.iter().any(|command| matches!(

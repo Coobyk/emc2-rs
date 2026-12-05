@@ -54,7 +54,11 @@ fn account_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, account: &emc2_co
     let renaming = settings_ui(|ui| ui.renaming_account.as_deref() == Some(id.as_str()));
     let confirming = settings_ui(|ui| ui.disconnect_confirm.as_deref() == Some(id.as_str()));
     let main = row()
-        .key("account-main-row")
+        .key(format!("settings-account-{id}"))
+        .label(account_display_name(state, account))
+        .focusable(true)
+        .keyboard_focus_only()
+        .tab_index(-1)
         .w_full()
         .min_h(44.0)
         .center_y()
@@ -140,7 +144,7 @@ fn account_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, account: &emc2_co
             .key(format!("disconnect-account-{id}")),
         );
     let mut panel = col()
-        .key(format!("account-row-{id}"))
+        .key(format!("account-panel-{id}"))
         .w_full()
         .gap(6.0)
         .child(main);
