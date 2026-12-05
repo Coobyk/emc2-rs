@@ -1504,37 +1504,69 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                     .font(TextStyle::new(12.5, 600.0))
                     .color(theme.text),
             );
+            let zone = offer
+                .settings
+                .time_zone
+                .parse::<chrono_tz::Tz>()
+                .unwrap_or(chrono_tz::UTC);
+            let mut grouped: std::collections::BTreeMap<
+                String,
+                Vec<(usize, &emc2_core::BusyPeriod)>,
+            > = std::collections::BTreeMap::new();
             for (index, slot) in offer.slots.iter().enumerate() {
-                let selected = state.offer_times.selected.contains(&index);
-                results = results.child(
-                    row()
-                        .key(format!("offer-choice-{index}"))
-                        .w_full()
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            Checkbox::new(selected)
-                                .label(emc2_core::offered_time(slot, &offer.settings.time_zone))
-                                .on_toggle(move |s: &mut AppState| {
-                                    if s.offer_times.selected.contains(&index) {
-                                        s.offer_times.selected.retain(|value| *value != index);
-                                    } else if s.offer_times.selected.len() < 10 {
-                                        s.offer_times.selected.push(index);
-                                        s.offer_times.selected.sort_unstable();
-                                    }
-                                })
-                                .build(kit)
-                                .key(format!("offer-choice-check-{index}")),
-                        )
-                        .children(display_zone.iter().map(|zone| {
-                            text(format!(
-                                "Recipient display: {}",
-                                emc2_core::offered_time(slot, zone)
-                            ))
-                            .font(TextStyle::new(11.0, 400.0))
-                            .color(theme.text_faint)
-                        })),
-                );
+                let day = chrono::DateTime::parse_from_rfc3339(&slot.start)
+                    .map(|value| {
+                        value
+                            .with_timezone(&zone)
+                            .format("%A, %B %-d, %Y")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| "Offered times".into());
+                grouped.entry(day).or_default().push((index, slot));
+            }
+            for (day, slots) in grouped {
+                let mut day_block = col()
+                    .key(format!("offer-day-{}", day.replace(' ', "-")))
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(day)
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(theme.text_secondary),
+                    );
+                for (index, slot) in slots {
+                    let selected = state.offer_times.selected.contains(&index);
+                    day_block = day_block.child(
+                        row()
+                            .key(format!("offer-choice-{index}"))
+                            .w_full()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                Checkbox::new(selected)
+                                    .label(emc2_core::offered_time(slot, &offer.settings.time_zone))
+                                    .on_toggle(move |s: &mut AppState| {
+                                        if s.offer_times.selected.contains(&index) {
+                                            s.offer_times.selected.retain(|value| *value != index);
+                                        } else if s.offer_times.selected.len() < 10 {
+                                            s.offer_times.selected.push(index);
+                                            s.offer_times.selected.sort_unstable();
+                                        }
+                                    })
+                                    .build(kit)
+                                    .key(format!("offer-choice-check-{index}")),
+                            )
+                            .children(display_zone.iter().map(|zone| {
+                                text(format!(
+                                    "Recipient display: {}",
+                                    emc2_core::offered_time(slot, zone)
+                                ))
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(theme.text_faint)
+                            })),
+                    );
+                }
+                results = results.child(day_block);
             }
         }
         let offer_id = offer.id.clone();
@@ -5084,6 +5116,73 @@ mod tests {
                             && source_mail_id == "work-001"
                             && fp == &fingerprint
                             && *slot == 0
+                ))
+        );
+    }
+
+    #[test]
+    fn offer_times_google_calendar_selection_is_explicit() {
+        let settings = emc2_core::AvailabilitySettings {
+            days: vec![1, 2, 3, 4, 5],
+            start: "09:00".into(),
+            end: "17:00".into(),
+            duration_minutes: 30,
+            buffer_minutes: 0,
+            time_zone: "UTC".into(),
+        };
+        let mut state = AppState::demo();
+        state.availability_settings = Some(settings);
+        state.google_calendars = vec![emc2_core::GoogleCalendarConnection {
+            account_id: "acct-work".into(),
+            access: true,
+            free_busy_access: true,
+            generation: "generation".into(),
+            calendars: vec![emc2_core::GoogleCalendarInfo {
+                id: "primary".into(),
+                name: "Private calendar".into(),
+                selected: true,
+            }],
+            selected_ids: None,
+            error: None,
+        }];
+        state.open_mail("work-001");
+        state.offer_times.open = true;
+        state.offer_times.mail_id = Some("work-001".into());
+        state.apply_offer_settings_to_form();
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 1600.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .iter()
+            .find(|element| {
+                element.key.as_deref() == Some("offer-google-calendar-acct-work-primary")
+            })
+            .expect("Google calendar choice")
+            .rect;
+        runtime.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.offer_times.included.len(), 1);
+        let rect = runtime
+            .elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("check-free-times"))
+            .expect("check action")
+            .rect;
+        runtime.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::CheckOfferTimes(input)
+                        if input.google.len() == 1
+                            && input.google[0].account_id == "acct-work"
+                            && input.google[0].calendar_ids == vec!["primary".to_string()]
                 ))
         );
     }

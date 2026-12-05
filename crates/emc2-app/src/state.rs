@@ -5196,6 +5196,11 @@ impl AppState {
                 self.search_edit.focused = false;
                 return true;
             }
+            if self.offer_times.open && self.offer_times.pending.is_none() {
+                self.offer_times.open = false;
+                self.offer_times.mail_id = None;
+                return true;
+            }
             if self.compose.is_some() {
                 if self.compose_send_frozen() {
                     self.status_note =

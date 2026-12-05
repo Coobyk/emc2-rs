@@ -169,9 +169,19 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         })
         .on_key(|s: &mut AppState, ev, tx| {
             let key = ev.key.clone();
+            let offer_mail = (key == rune::Key::Escape && s.offer_times.open)
+                .then(|| s.offer_times.mail_id.clone())
+                .flatten();
             let handled = s.handle_key_shortcut(key.clone(), ev.mods);
             if handled && matches!(key, rune::Key::Function(6)) {
                 tx.focus(s.focus_key_for_region(), true);
+            }
+            if handled
+                && key == rune::Key::Escape
+                && !s.offer_times.open
+                && let Some(mail_id) = offer_mail
+            {
+                tx.focus(format!("offer-times-toggle-{mail_id}"), true);
             }
             handled
         });
