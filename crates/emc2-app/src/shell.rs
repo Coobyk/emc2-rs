@@ -632,6 +632,12 @@ pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &
     if !matches!(state.route, NavRoute::Mail(_)) {
         return col().key("toolbar-search-options-hidden");
     }
+    let reset_visible = state.account_filter.is_some()
+        || state.label_filter.is_some()
+        || !state.search_applied.trim().is_empty()
+        || state.read_filter != crate::state::ReadFilter::All
+        || state.relevance_filter != crate::state::RelevanceFilter::All
+        || state.mail_sort != crate::state::MailSort::Newest;
 
     fn option_button(
         key: impl Into<String>,
@@ -672,7 +678,7 @@ pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &
             .on_press(action)
     }
 
-    col()
+    let mut popover = col()
         .key("toolbar-search-options")
         .role("dialog")
         .label("Search filters")
@@ -688,14 +694,14 @@ pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &
             row()
                 .gap(5.0)
                 .child(
-                    text("Read")
+                    text("Show")
                         .font(type_style(kit, 11.0, 650.0, theme))
                         .color(theme.text_faint)
                         .w(64.0),
                 )
                 .child(option_button(
                     "filter-read-all",
-                    "All",
+                    "All mail",
                     state.read_filter == crate::state::ReadFilter::All,
                     theme,
                     kit,
@@ -774,7 +780,7 @@ pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &
             row()
                 .gap(5.0)
                 .child(
-                    text("Sort")
+                    text("Sort by")
                         .font(type_style(kit, 11.0, 650.0, theme))
                         .color(theme.text_faint)
                         .w(64.0),
@@ -813,6 +819,83 @@ pub(crate) fn search_options_popover(state: &AppState, theme: &Emc2Theme, kit: &
                     },
                 )),
         )
+        .child(
+            row()
+                .gap(5.0)
+                .child(
+                    text("Pinned")
+                        .font(type_style(kit, 11.0, 650.0, theme))
+                        .color(theme.text_faint)
+                        .w(64.0),
+                )
+                .child(option_button(
+                    "filter-pinned-view",
+                    "In this view",
+                    false,
+                    theme,
+                    kit,
+                    |s| {
+                        let route = s.route;
+                        let account_filter = s.account_filter.clone();
+                        let label_filter = s.label_filter.clone();
+                        let read_filter = s.read_filter;
+                        let relevance_filter = s.relevance_filter;
+                        s.set_search_text_programmatic("is:pinned");
+                        s.route = route;
+                        s.account_filter = account_filter;
+                        s.label_filter = label_filter;
+                        s.read_filter = read_filter;
+                        s.relevance_filter = relevance_filter;
+                        s.search_options_open = false;
+                        s.record_navigation_visit(true);
+                    },
+                ))
+                .child(option_button(
+                    "filter-pinned-all",
+                    "All cached",
+                    false,
+                    theme,
+                    kit,
+                    |s| {
+                        let account_filter = s.account_filter.clone();
+                        let label_filter = s.label_filter.clone();
+                        let read_filter = s.read_filter;
+                        let relevance_filter = s.relevance_filter;
+                        s.set_search_text_programmatic("is:pinned");
+                        s.route = NavRoute::Mail(MailView::AllCached);
+                        s.account_filter = account_filter;
+                        s.label_filter = label_filter;
+                        s.read_filter = read_filter;
+                        s.relevance_filter = relevance_filter;
+                        s.search_options_open = false;
+                        s.record_navigation_visit(true);
+                    },
+                )),
+        );
+
+    if reset_visible {
+        popover = popover.child(row().key("filter-reset-row").w_full().justify_end().child(
+            option_button(
+                "filter-reset-all",
+                "Reset filters and sort",
+                false,
+                theme,
+                kit,
+                |s| {
+                    s.account_filter = None;
+                    s.label_filter = None;
+                    s.read_filter = crate::state::ReadFilter::All;
+                    s.relevance_filter = crate::state::RelevanceFilter::All;
+                    s.mail_sort = crate::state::MailSort::Newest;
+                    s.clear_search();
+                },
+            ),
+        ));
+    }
+
+    popover.modal(true, |s: &mut AppState| {
+        s.search_options_open = false;
+    })
 }
 
 pub fn wrap_viewport(content: El, theme: &Emc2Theme, sidebar_open: bool, window_width: f32) -> El {
@@ -1953,6 +2036,70 @@ mod tests {
         assert!(rt.accessibility_action("toolbar-commands", Action::Click, None));
         settle(&mut rt);
         assert_eq!(rt.state.dialog, Some(DialogKind::CommandPalette));
+    }
+
+    #[test]
+    fn filter_popover_finds_pinned_mail_in_view_or_all_cached() {
+        fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            crate::view(state, cx)
+        }
+
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Archive);
+        state.search_options_open = true;
+        let mut rt = mount_with_state(state, app_view, (1100.0, 720.0));
+        assert_node(&rt.accessibility_json(), "filter-pinned-view");
+        assert!(rt.accessibility_action("filter-pinned-view", Action::Click, None));
+        settle(&mut rt);
+        assert_eq!(rt.state.search_applied, "is:pinned");
+        assert_eq!(rt.state.route, NavRoute::Mail(MailView::Archive));
+        assert!(!rt.state.search_options_open);
+
+        rt.update(|state, _| {
+            state.clear_search();
+            state.route = NavRoute::Mail(MailView::Inbox);
+            state.search_options_open = true;
+        });
+        settle(&mut rt);
+        assert!(rt.accessibility_action("filter-pinned-all", Action::Click, None));
+        settle(&mut rt);
+        assert_eq!(rt.state.search_applied, "is:pinned");
+        assert_eq!(rt.state.route, NavRoute::Mail(MailView::AllCached));
+        assert!(!rt.state.search_options_open);
+    }
+
+    #[test]
+    fn filter_popover_resets_list_controls_and_closes_outside() {
+        fn app_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            crate::view(state, cx)
+        }
+
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.account_filter = Some("acct-work".into());
+        state.read_filter = crate::state::ReadFilter::Unread;
+        state.relevance_filter = crate::state::RelevanceFilter::High;
+        state.mail_sort = crate::state::MailSort::Oldest;
+        state.search_options_open = true;
+        let mut rt = mount_with_state(state, app_view, (1100.0, 720.0));
+        assert_node(&rt.accessibility_json(), "filter-reset-all");
+        assert!(rt.accessibility_action("filter-reset-all", Action::Click, None));
+        settle(&mut rt);
+        assert_eq!(rt.state.account_filter, None);
+        assert_eq!(rt.state.read_filter, crate::state::ReadFilter::All);
+        assert_eq!(
+            rt.state.relevance_filter,
+            crate::state::RelevanceFilter::All
+        );
+        assert_eq!(rt.state.mail_sort, crate::state::MailSort::Newest);
+        assert!(!rt.state.search_options_open);
+
+        rt.update(|state, _| state.search_options_open = true);
+        settle(&mut rt);
+        rt.pointer_down(600.0, 700.0);
+        rt.pointer_up(600.0, 700.0);
+        settle(&mut rt);
+        assert!(!rt.state.search_options_open);
     }
 
     #[test]
