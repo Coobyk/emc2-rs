@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Contacts now support the Electron CSV/vCard import flow: provider export guidance, privacy-safe destination selection, strict UTF-8 file preview, changed-name review/update choice, revision-checked encrypted application, conflict repreview and exact completion counts.
 - Saved views now support the full Electron command flow: save the current search/filter/sort state from the toolbar or Commands, open, rename and delete saved views with exact name/definition validation, revision-checked encrypted persistence, privacy-masked command names and unavailable account/label handling.
 - Saved views now restore Gmail label and relevance filters as well as sort, and unavailable saved account/label references fail without changing the current location.
 - Match the Electron mail filter popover more closely with dropdown controls for read status, relevance and sort, exact option labels/order, and popovers that stay open after a choice.

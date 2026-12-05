@@ -5,15 +5,15 @@ use std::sync::Arc;
 use chrono::{Datelike, TimeZone, Utc};
 use emc2_core::{
     Account, AgentProposal, AgentProposalStatus, CalendarEvent, CalendarPerson, Category,
-    Commitment, CommitmentChange, CommitmentStatus, ComposePreferences, Draft, DraftContent,
-    InboxTab, Mail, MailContentNode, MailDirection, MailHandled, MailHandledBy, MailMailbox,
-    MailPrivacyInput, McpSettings, OutboxState, OutboxStatus, PrivacyAccount, PrivacyWords,
-    Project, ProjectDecision, Provider, RecentRecipient, Rule, SavedContact, SavedView,
-    SavedViewDefinition, SavedViewKind, SavedViewSort, SyntheticDataset, apply_privacy_words,
-    blank_event_fields, collect_mail_private_names, compile_mail_search, compose_markup,
-    embedded_attachment, event_fields, event_input, image_source, inbox_tab, learned_owner_names,
-    meeting_fields, move_event_start, parse_mail_content, redact_private_text,
-    scoped_message_names,
+    Commitment, CommitmentChange, CommitmentStatus, ComposePreferences, ContactImportFormat,
+    ContactImportPreview, Draft, DraftContent, InboxTab, Mail, MailContentNode, MailDirection,
+    MailHandled, MailHandledBy, MailMailbox, MailPrivacyInput, McpSettings, OutboxState,
+    OutboxStatus, PrivacyAccount, PrivacyWords, Project, ProjectDecision, Provider,
+    RecentRecipient, Rule, SavedContact, SavedView, SavedViewDefinition, SavedViewKind,
+    SavedViewSort, SyntheticDataset, apply_privacy_words, blank_event_fields,
+    collect_mail_private_names, compile_mail_search, compose_markup, embedded_attachment,
+    event_fields, event_input, image_source, inbox_tab, learned_owner_names, meeting_fields,
+    move_event_start, parse_mail_content, redact_private_text, scoped_message_names,
 };
 use rune::{Image, ImageCache, Key, Mods, TextEdit};
 
@@ -1068,6 +1068,60 @@ impl CalendarEventForm {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContactImportState {
+    pub provider: String,
+    pub account_id: String,
+    pub format: Option<ContactImportFormat>,
+    pub content: String,
+    pub preview: Option<ContactImportPreview>,
+    pub update_names: bool,
+    pub pending: bool,
+    pub provider_open: bool,
+    pub account_open: bool,
+    pub changes_open: bool,
+    pub visible: bool,
+    pub error: Option<String>,
+    pub status: Option<String>,
+}
+
+impl Default for ContactImportState {
+    fn default() -> Self {
+        Self {
+            provider: "google".into(),
+            account_id: String::new(),
+            format: None,
+            content: String::new(),
+            preview: None,
+            update_names: false,
+            pending: false,
+            provider_open: false,
+            account_open: false,
+            changes_open: false,
+            visible: false,
+            error: None,
+            status: None,
+        }
+    }
+}
+
+impl ContactImportState {
+    pub fn reset_file(&mut self) {
+        self.format = None;
+        self.content.clear();
+        self.preview = None;
+        self.update_names = false;
+        self.changes_open = false;
+        self.error = None;
+        self.status = None;
+    }
+
+    pub fn close_dropdowns(&mut self) {
+        self.provider_open = false;
+        self.account_open = false;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavedViewEditKind {
     Create,
@@ -1380,6 +1434,13 @@ pub enum BackendCommand {
         fingerprint: String,
         review_token: Option<String>,
     },
+    ApplyContactImport {
+        content: String,
+        format: ContactImportFormat,
+        account_id: String,
+        update_names: bool,
+        revision: String,
+    },
     SaveContact(SavedContact),
     SaveComposePreferences(ComposePreferences),
     SaveConnectionSettings {
@@ -1554,6 +1615,7 @@ pub struct AppState {
     pub calendar_operations: Vec<emc2_core::CalendarOperation>,
     pub contacts: Vec<SavedContact>,
     pub recent_recipients: Vec<RecentRecipient>,
+    pub contact_import: ContactImportState,
     pub proposals: Vec<AgentProposal>,
     pub saved_views: Vec<SavedView>,
     pub saved_view_edit: Option<SavedViewEditState>,
@@ -1759,6 +1821,7 @@ impl AppState {
             calendar_operations: Vec::new(),
             contacts: Vec::new(),
             recent_recipients: Vec::new(),
+            contact_import: ContactImportState::default(),
             proposals: Vec::new(),
             saved_views: Vec::new(),
             saved_view_edit: None,

@@ -281,6 +281,10 @@ pub enum BackendEvent {
     BackupExportFinished(Result<String, String>),
     BackupPreviewFinished(Result<BackupPreviewState, String>),
     BackupImportFinished(Result<String, String>),
+    ContactImportFinished {
+        result: Result<emc2_core::ContactImportPreview, String>,
+        refreshed: Option<emc2_core::ContactImportPreview>,
+    },
     SecretReadyForClipboard {
         label: String,
         secret: String,
@@ -1918,6 +1922,45 @@ impl BackendWorker {
                     .apply_calendar_message(&mail_id, &fingerprint, review_token.as_deref())
                     .map_err(|error| error.to_string());
                 self.sink.emit(BackendEvent::CalendarMessageApplied(result));
+                Ok(())
+            }
+            BackendCommand::ApplyContactImport {
+                content,
+                format,
+                account_id,
+                update_names,
+                revision,
+            } => {
+                let outcome = self.store.apply_contact_import(
+                    &content,
+                    format,
+                    &account_id,
+                    update_names,
+                    &revision,
+                );
+                let (result, refreshed) = match outcome {
+                    Ok(preview) => (Ok(preview), None),
+                    Err(error) => {
+                        let message = error.to_string();
+                        let refreshed = if message.contains("Contacts changed since") {
+                            self.store.list_contacts().ok().and_then(|existing| {
+                                emc2_core::preview_contact_import(
+                                    &content,
+                                    format,
+                                    &account_id,
+                                    &existing,
+                                    false,
+                                )
+                                .ok()
+                            })
+                        } else {
+                            None
+                        };
+                        (Err(message), refreshed)
+                    }
+                };
+                self.sink
+                    .emit(BackendEvent::ContactImportFinished { result, refreshed });
                 Ok(())
             }
             BackendCommand::SaveContact(contact) => self
@@ -5526,6 +5569,7 @@ mod tests {
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
+                | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -5658,6 +5702,7 @@ mod tests {
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
+                | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -5938,6 +5983,7 @@ mod tests {
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
+                | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -6018,6 +6064,7 @@ mod tests {
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
+                | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }
@@ -6437,6 +6484,7 @@ mod tests {
                 | BackendEvent::InvitationReplyFinished(_)
                 | BackendEvent::CalendarMessageApplied(_)
                 | BackendEvent::AttachmentDownloadFinished { .. }
+                | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_) => {}
             }
         }

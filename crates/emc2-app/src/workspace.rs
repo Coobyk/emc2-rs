@@ -3,16 +3,35 @@ use emc2_core::{
     AgentAction, AgentApprovalContext, AgentProposalPayload, AgentProposalStatus,
     CalendarEntryItem, CalendarEvent, CalendarEventSource, CalendarResponse, Commitment,
     CommitmentPatch, CommitmentStatus, InvitationMethod, LOCAL_EVIDENCE_CAVEAT,
-    MAX_CONTACT_FILE_BYTES, MAX_SAVED_CONTACTS_PER_ACCOUNT, WorkSession, WorkSessionStatus,
-    apply_commitment_patch, assess_agent_proposal_approval, calendar_entries,
-    transition_work_session, validate_commitment_text,
+    MAX_CONTACT_FILE_BYTES, WorkSession, WorkSessionStatus, apply_commitment_patch,
+    assess_agent_proposal_approval, calendar_entries, transition_work_session,
+    validate_commitment_text,
 };
-use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, TextInput};
+use std::cell::RefCell;
+
+use rune::{Color, El, FileDialogOptions, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, Collapsible, ControlSize, Kit, SegmentedControl, Select,
+    SelectAppearance, TextInput,
+};
 
 use crate::icons;
 use crate::state::{AppState, BackendCommand, MailView, NavRoute, TodayFilter, WorkView};
 use crate::theme::{Emc2Theme, RADIUS_CONTROL, RADIUS_PANE};
+
+thread_local! {
+    static WORKSPACE_MODAL_LAYER: RefCell<Vec<El>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn take_workspace_modal_layer() -> Vec<El> {
+    WORKSPACE_MODAL_LAYER.with(|layer| std::mem::take(&mut *layer.borrow_mut()))
+}
+
+fn push_workspace_modal_layer(layer: Vec<El>) {
+    if !layer.is_empty() {
+        WORKSPACE_MODAL_LAYER.with(|target| target.borrow_mut().extend(layer));
+    }
+}
 
 pub fn view_workspace(state: &AppState, theme: &Emc2Theme, kit: &Kit, view: WorkView) -> El {
     match view {
@@ -2534,7 +2553,483 @@ fn recipient_row(
         ))
 }
 
+const CONTACT_IMPORT_SOURCES: [(&str, &str, &str, &str); 5] = [
+    (
+        "google",
+        "Google Contacts / Gmail",
+        "https://contacts.google.com/",
+        "In Google Contacts, select the people to bring over, choose Export, then Google CSV or vCard.",
+    ),
+    (
+        "yahoo",
+        "Yahoo",
+        "https://mail.yahoo.com/",
+        "In Yahoo Mail, open Contacts and export your contacts as a CSV file.",
+    ),
+    (
+        "outlook",
+        "Outlook / Microsoft",
+        "https://outlook.live.com/people/",
+        "In People, choose Manage contacts, then Export contacts to download a CSV file.",
+    ),
+    (
+        "icloud",
+        "iCloud / Apple Contacts",
+        "https://www.icloud.com/contacts/",
+        "In iCloud Contacts, select your contacts and choose Export vCard. Apple Contacts can also export a vCard.",
+    ),
+    (
+        "other",
+        "Another contacts provider",
+        "",
+        "Export a UTF-8 vCard (.vcf) or a Google, Yahoo or Outlook-compatible CSV from your address book.",
+    ),
+];
+
+fn contact_import_account_id(state: &AppState) -> String {
+    if state
+        .accounts
+        .iter()
+        .any(|account| account.id == state.contact_import.account_id)
+    {
+        state.contact_import.account_id.clone()
+    } else if state
+        .account_filter
+        .as_deref()
+        .is_some_and(|id| state.accounts.iter().any(|account| account.id == id))
+    {
+        state.account_filter.clone().unwrap_or_default()
+    } else {
+        state
+            .accounts
+            .first()
+            .map(|account| account.id.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn contact_import_error(state: &mut AppState) {
+    state.contact_import.error = Some(
+        "Could not preview this file. Use a UTF-8 CSV or vCard, up to 512 KB, 5000 addresses and 1000 saved contacts per account. Existing contacts are unchanged."
+            .into(),
+    );
+}
+
+fn choose_contact_import_file(_: &mut AppState, tx: &mut rune::Tx) {
+    let options = FileDialogOptions {
+        title: "Choose contact file".into(),
+        ..Default::default()
+    }
+    .filter("Contacts", &["csv", "vcf"]);
+    tx.open_files(options, |state: &mut AppState, result, _| {
+        let Ok(Some(paths)) = result else {
+            if let Err(error) = result {
+                state.contact_import.error =
+                    Some(format!("Could not open the contact file dialog: {error}"));
+            }
+            return;
+        };
+        let Some(path) = paths.first() else { return };
+        state.contact_import.reset_file();
+        let account_id = contact_import_account_id(state);
+        let valid_file = (|| {
+            let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+            let format = match extension.as_str() {
+                "csv" => emc2_core::ContactImportFormat::Csv,
+                "vcf" => emc2_core::ContactImportFormat::Vcf,
+                _ => return None,
+            };
+            let bytes = std::fs::read(path).ok()?;
+            if bytes.len() > MAX_CONTACT_FILE_BYTES {
+                return None;
+            }
+            let content = String::from_utf8(bytes).ok()?;
+            Some((format, content))
+        })();
+        let Some((format, content)) = valid_file else {
+            contact_import_error(state);
+            return;
+        };
+        match emc2_core::preview_contact_import(
+            &content,
+            format,
+            &account_id,
+            &state.contacts,
+            false,
+        ) {
+            Ok(preview) => {
+                state.contact_import.account_id = account_id;
+                state.contact_import.format = Some(format);
+                state.contact_import.content = content;
+                state.contact_import.preview = Some(preview);
+            }
+            Err(_) => contact_import_error(state),
+        }
+    });
+}
+
+fn apply_contact_import(state: &mut AppState) {
+    if state.contact_import.pending {
+        return;
+    }
+    let (Some(format), Some(preview)) = (
+        state.contact_import.format,
+        state.contact_import.preview.clone(),
+    ) else {
+        return;
+    };
+    if preview.added == 0 && !(state.contact_import.update_names && preview.changed > 0) {
+        return;
+    }
+    state.contact_import.pending = true;
+    state.contact_import.error = None;
+    state.contact_import.status = None;
+    state
+        .pending_commands
+        .push(BackendCommand::ApplyContactImport {
+            content: state.contact_import.content.clone(),
+            format,
+            account_id: contact_import_account_id(state),
+            update_names: state.contact_import.update_names,
+            revision: preview.revision,
+        });
+}
+
+fn cancel_contact_import(state: &mut AppState) {
+    if !state.contact_import.pending {
+        state.contact_import.reset_file();
+    }
+}
+
+fn contact_import_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let import = &state.contact_import;
+    let disabled = import.pending;
+    let source = CONTACT_IMPORT_SOURCES
+        .iter()
+        .find(|(value, _, _, _)| *value == import.provider)
+        .unwrap_or(&CONTACT_IMPORT_SOURCES[0]);
+    let provider_options = CONTACT_IMPORT_SOURCES
+        .iter()
+        .map(|(_, label, _, _)| *label)
+        .collect::<Vec<_>>();
+    let provider_entries = CONTACT_IMPORT_SOURCES
+        .iter()
+        .map(|(value, label, _, _)| (*value, *label))
+        .collect::<Vec<_>>();
+    let provider_select = Select::new("contacts-import-provider-select", &provider_options)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .label("Contacts provider")
+        .current(Some(source.1))
+        .open(import.provider_open)
+        .disabled(disabled)
+        .on_toggle(|s: &mut AppState| {
+            s.contact_import.provider_open = !s.contact_import.provider_open;
+            s.contact_import.account_open = false;
+        })
+        .on_close(|s: &mut AppState| s.contact_import.provider_open = false)
+        .on_choose(move |s: &mut AppState, value: &str, _| {
+            if let Some((provider, _)) = provider_entries.iter().find(|(_, label)| *label == value)
+            {
+                s.contact_import.provider = (*provider).into();
+                s.contact_import.reset_file();
+            }
+            s.contact_import.provider_open = false;
+        })
+        .build(kit, layer);
+
+    let account_entries = state
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(index, account)| {
+            (
+                account.id.clone(),
+                crate::shell::account_label(state, index, account),
+            )
+        })
+        .collect::<Vec<_>>();
+    let account_options = account_entries
+        .iter()
+        .map(|(_, label)| label.clone())
+        .collect::<Vec<_>>();
+    let selected_account = contact_import_account_id(state);
+    let current_account = account_entries
+        .iter()
+        .find(|(id, _)| *id == selected_account)
+        .map(|(_, label)| label.clone());
+    let account_select = Select::new("contacts-import-account-select", &account_options)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .label("Destination account")
+        .current(current_account.as_deref())
+        .placeholder("Destination account")
+        .open(import.account_open)
+        .disabled(disabled)
+        .on_toggle(|s: &mut AppState| {
+            s.contact_import.account_open = !s.contact_import.account_open;
+            s.contact_import.provider_open = false;
+        })
+        .on_close(|s: &mut AppState| s.contact_import.account_open = false)
+        .on_choose(move |s: &mut AppState, value: &str, _| {
+            if let Some((id, _)) = account_entries.iter().find(|(_, label)| label == value) {
+                s.contact_import.account_id = id.clone();
+                s.contact_import.reset_file();
+            }
+            s.contact_import.account_open = false;
+        })
+        .build(kit, layer);
+
+    let mut panel = col()
+        .key("contacts-import-panel")
+        .w_full()
+        .gap(12.0)
+        .padding(12.0)
+        .radius(RADIUS_CONTROL)
+        .fill(theme.raised)
+        .child(heading("1. Export from your provider", theme))
+        .child(
+            row()
+                .key("contacts-provider-row")
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    text("Import from")
+                        .font(kit.ty.ui)
+                        .color(theme.text_secondary)
+                        .w(120.0),
+                )
+                .child(el().grow(1.0).min_w(0.0).child(provider_select)),
+        )
+        .child(muted(source.3, theme));
+    if !source.2.is_empty() {
+        let url = source.2.to_string();
+        let label = format!("Open {}", source.1);
+        panel = panel.child(
+            Button::new(label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |_: &mut AppState, tx| {
+                    let _ = tx.open_url(&url);
+                })
+                .build(kit)
+                .key("contacts-import-open-provider"),
+        );
+    }
+    panel = panel
+        .child(heading("2. Choose where to save", theme))
+        .child(
+            row().key("contacts-destination-row").w_full().center_y().gap(10.0)
+                .child(text("Destination account").font(kit.ty.ui).color(theme.text_secondary).w(120.0))
+                .child(el().grow(1.0).min_w(0.0).child(account_select)),
+        )
+        .child(heading("3. Preview and import", theme))
+        .child(
+            row().key("contacts-import-file-row").gap(8.0).center_y()
+                .child(
+                    Button::new("Choose contact file")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(disabled || state.accounts.is_empty())
+                        .on_press_tx(choose_contact_import_file)
+                        .build(kit)
+                        .key("choose-contact-file-button"),
+                )
+                .child(if import.pending { muted("Processing contacts…", theme) } else { col().key("contacts-import-not-pending") }),
+        )
+        .child(muted(
+            "Names and email addresses only. Saved on this device, encrypted with your mail. Existing contacts are never removed; their names change only if you choose to update them. This is a one-time import, not ongoing sync.",
+            theme,
+        ));
+
+    if let Some(preview) = &import.preview {
+        let mut preview_el = col()
+            .key("contacts-import-preview")
+            .w_full()
+            .gap(8.0)
+            .child(body(
+                format!(
+                    "{} new, {} with a changed name, {} unchanged, {} not in this file. {} invalid or repeated addresses skipped.",
+                    preview.added, preview.changed, preview.unchanged, preview.missing, preview.skipped
+                ),
+                theme,
+            ));
+        if !preview.sample.is_empty() {
+            let mut sample = col().key("contacts-import-sample").gap(3.0);
+            for contact in &preview.sample {
+                let name = if contact.name.is_empty() {
+                    &contact.email
+                } else {
+                    &contact.name
+                };
+                let line = if contact.name.is_empty() {
+                    state.display_text(&contact.email, None)
+                } else {
+                    format!(
+                        "{} · {}",
+                        state.display_text(name, None),
+                        state.display_text(&contact.email, None)
+                    )
+                };
+                sample = sample.child(muted(line, theme));
+            }
+            preview_el = preview_el.child(sample);
+        }
+        if !preview.changes.is_empty() {
+            let mut changes = col().key("contacts-import-changes").gap(3.0);
+            for change in preview.changes.iter().take(5) {
+                let previous = if change.previous_name.is_empty() {
+                    "No name".into()
+                } else {
+                    state.display_text(&change.previous_name, None)
+                };
+                changes = changes.child(muted(
+                    format!(
+                        "{} → {} · {}",
+                        previous,
+                        state.display_text(&change.name, None),
+                        state.display_text(&change.email, None)
+                    ),
+                    theme,
+                ));
+            }
+            preview_el = preview_el.child(changes);
+            if preview.changes.len() > 5 {
+                let mut rest = col().key("contacts-import-changes-rest").gap(3.0);
+                for change in preview.changes.iter().skip(5) {
+                    let previous = if change.previous_name.is_empty() {
+                        "No name".into()
+                    } else {
+                        state.display_text(&change.previous_name, None)
+                    };
+                    rest = rest.child(muted(
+                        format!(
+                            "{} → {} · {}",
+                            previous,
+                            state.display_text(&change.name, None),
+                            state.display_text(&change.email, None)
+                        ),
+                        theme,
+                    ));
+                }
+                preview_el = preview_el.child(
+                    Collapsible::new(
+                        format!("Show all {} changed names", preview.changes.len()),
+                        import.changes_open,
+                    )
+                    .arrow_always()
+                    .on_toggle(|s: &mut AppState| {
+                        s.contact_import.changes_open = !s.contact_import.changes_open
+                    })
+                    .child(rest)
+                    .build(kit)
+                    .key("contacts-import-changes-disclosure"),
+                );
+            }
+        }
+        if preview.changed > 0 {
+            preview_el = preview_el.child(
+                Checkbox::new(import.update_names)
+                    .label(format!(
+                        "Update {} existing {} from this file",
+                        preview.changed,
+                        if preview.changed == 1 {
+                            "name"
+                        } else {
+                            "names"
+                        }
+                    ))
+                    .disabled(disabled)
+                    .on_toggle(|s: &mut AppState| {
+                        s.contact_import.update_names = !s.contact_import.update_names
+                    })
+                    .build(kit)
+                    .key("contacts-import-update-names"),
+            );
+        }
+        if preview.missing > 0 {
+            preview_el = preview_el.child(muted(
+                "Saved contacts that are missing from the file stay saved.",
+                theme,
+            ));
+        }
+        let action_label = if preview.added > 0 && import.update_names && preview.changed > 0 {
+            format!("Import {} and update {}", preview.added, preview.changed)
+        } else if import.update_names && preview.changed > 0 {
+            format!(
+                "Update {} {}",
+                preview.changed,
+                if preview.changed == 1 {
+                    "name"
+                } else {
+                    "names"
+                }
+            )
+        } else {
+            format!(
+                "Import {} {}",
+                preview.added,
+                if preview.added == 1 {
+                    "contact"
+                } else {
+                    "contacts"
+                }
+            )
+        };
+        preview_el = preview_el.child(
+            row()
+                .key("contacts-import-actions")
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new(action_label)
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(
+                            disabled
+                                || (preview.added == 0
+                                    && !(import.update_names && preview.changed > 0)),
+                        )
+                        .on_press(apply_contact_import)
+                        .build(kit)
+                        .key("apply-contact-import-button"),
+                )
+                .child(
+                    Button::new("Cancel import")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(disabled)
+                        .on_press(cancel_contact_import)
+                        .build(kit)
+                        .key("cancel-contact-import-button"),
+                ),
+        );
+        panel = panel.child(preview_el);
+    }
+    if let Some(error) = &import.error {
+        panel = panel.child(
+            text(error.clone())
+                .font(kit.ty.ui)
+                .color(theme.danger)
+                .wrap()
+                .key("contacts-import-error"),
+        );
+    }
+    if let Some(status) = &import.status {
+        panel = panel.child(
+            text(status.clone())
+                .font(kit.ty.ui)
+                .color(theme.success)
+                .wrap()
+                .key("contacts-import-status"),
+        );
+    }
+    panel
+}
+
 fn contacts_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let mut modal_layer = Vec::new();
     let query = state.contacts_search_edit.text.trim().to_lowercase();
     let matches = |name: &str, email: &str, account_id: &str| {
         state
@@ -2587,27 +3082,49 @@ fn contacts_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .key(format!("contacts-filter-{}", account.id)),
         );
     }
-    let header = col().key("contacts-header").w_full().gap(10.0)
-        .child(row().center_y().justify_between().gap(10.0).child(title("Contacts", theme))
-            .child(row().gap(8.0).center_y()
-                .child(TextInput::new(&state.contacts_search_edit).placeholder("Find contacts…").label("Find contacts").leading_icon(&icons::SEARCH).width(Some(240.0))
-                    .on_edit(|s: &mut AppState| &mut s.contacts_search_edit).build(kit).key("contacts-search"))
-                .child(Button::new("Import CSV / vCard").variant(ButtonVariant::Outline).icon(&icons::UPLOAD).disabled(true).help("Import is not available in this workspace yet").build(kit).key("contacts-import-toggle"))))
-        .child(filters)
-        .child(mutation_lifecycle_notice(theme))
-        .child(col().key("contacts-import-preview").w_full().padding(10.0).gap(3.0).radius(RADIUS_CONTROL).fill(theme.raised)
-            .child(heading("Import preview", theme))
-            .child(muted(
-                format!(
-                    "CSV and vCard import is unavailable in this workspace yet. When available, files up to {} bytes and {} contacts per account will be checked before anything changes.",
-                    MAX_CONTACT_FILE_BYTES,
-                    MAX_SAVED_CONTACTS_PER_ACCOUNT
+    let header = col()
+        .key("contacts-header")
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .center_y()
+                .justify_between()
+                .gap(10.0)
+                .child(title("Contacts", theme))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&state.contacts_search_edit)
+                                .placeholder("Find contacts…")
+                                .label("Find contacts")
+                                .leading_icon(&icons::SEARCH)
+                                .width(Some(240.0))
+                                .on_edit(|s: &mut AppState| &mut s.contacts_search_edit)
+                                .build(kit)
+                                .key("contacts-search"),
+                        )
+                        .child(
+                            Button::new("Import CSV / vCard")
+                                .variant(if state.contact_import.visible {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .icon(&icons::UPLOAD)
+                                .on_press(|s: &mut AppState| {
+                                    s.contact_import.visible = !s.contact_import.visible;
+                                    s.contact_import.close_dropdowns();
+                                })
+                                .build(kit)
+                                .key("contacts-import-toggle"),
+                        ),
                 ),
-                theme,
-            ))
-            .child(row().key("contacts-import-actions").gap(8.0).center_y()
-                .child(Button::new("Choose contact file").variant(ButtonVariant::Outline).control_size(ControlSize::Small).disabled(true).build(kit).key("contacts-import-file-disabled"))
-                .child(Button::new("Apply import").variant(ButtonVariant::Submit).control_size(ControlSize::Small).disabled(true).build(kit).key("contacts-import-apply-disabled"))));
+        )
+        .child(filters)
+        .child(mutation_lifecycle_notice(theme));
     let mut saved = col().key("saved-contacts-section").w_full().gap(7.0).child(
         row()
             .center_y()
@@ -2678,12 +3195,23 @@ fn contacts_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             recent = recent.child(recipient_row(state, theme, kit, recipient));
         }
     }
-    page("workspace-contacts").child(
+    let import_panel = if state.contact_import.visible {
+        contact_import_panel(state, theme, kit, &mut modal_layer)
+    } else {
+        col()
+            .key("contacts-import-panel-hidden")
+            .h(0.0)
+            .a11y_hidden()
+    };
+    let content = page("workspace-contacts").child(
         scroll("contacts-scroll")
             .child(header)
+            .child(import_panel)
             .child(saved)
             .child(recent),
-    )
+    );
+    push_workspace_modal_layer(modal_layer);
+    content
 }
 
 #[cfg(test)]
@@ -2699,7 +3227,10 @@ mod tests {
             NavRoute::Work(view) => view,
             _ => WorkView::Today,
         };
-        view_workspace(state, &theme, &kit, view)
+        rune_kit::root(
+            view_workspace(state, &theme, &kit, view),
+            take_workspace_modal_layer(),
+        )
     }
 
     fn runtime_for(view: WorkView) -> rune::Runtime<AppState> {
@@ -2947,6 +3478,87 @@ mod tests {
     }
 
     #[test]
+    fn contacts_import_preview_renders_and_queues_revisioned_apply() {
+        let mut rt = runtime_for(WorkView::Contacts);
+        rt.update(|state, _| {
+            let account_id = state.accounts[0].id.clone();
+            state.contacts.push(emc2_core::SavedContact {
+                kind: emc2_core::SavedContactKind::Saved,
+                id: "contact-existing".into(),
+                account_id: account_id.clone(),
+                name: "Old Name".into(),
+                email: "ada@example.com".into(),
+                updated_at: 1,
+            });
+            let content = "Name,Email\nAda Example,ada@example.com\nNew Person,new@example.com\n";
+            let preview = emc2_core::preview_contact_import(
+                content,
+                emc2_core::ContactImportFormat::Csv,
+                &account_id,
+                &state.contacts,
+                false,
+            )
+            .expect("synthetic contact preview");
+            state.contact_import.visible = true;
+            state.contact_import.account_id = account_id;
+            state.contact_import.format = Some(emc2_core::ContactImportFormat::Csv);
+            state.contact_import.content = content.into();
+            state.contact_import.preview = Some(preview);
+        });
+        rt.frame(0.0);
+        for key in [
+            "contacts-import-panel",
+            "contacts-import-provider-select-trigger",
+            "contacts-import-account-select-trigger",
+            "choose-contact-file-button",
+            "contacts-import-preview",
+            "contacts-import-update-names",
+            "apply-contact-import-button",
+            "cancel-contact-import-button",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        let (x, y) = rt
+            .find("contacts-import-update-names")
+            .expect("update checkbox");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.contact_import.update_names);
+        let (x, y) = rt
+            .find("apply-contact-import-button")
+            .expect("apply button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.contact_import.pending);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::ApplyContactImport {
+                format: emc2_core::ContactImportFormat::Csv,
+                update_names: true,
+                revision,
+                content,
+                ..
+            } if revision.len() == 64 && content.contains("new@example.com")
+        )));
+    }
+
+    #[test]
+    fn contacts_import_provider_dropdown_uses_original_sources() {
+        let mut rt = runtime_for(WorkView::Contacts);
+        rt.update(|state, _| state.contact_import.visible = true);
+        rt.frame(0.0);
+        let (x, y) = rt
+            .find("contacts-import-provider-select-trigger")
+            .expect("provider select");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("contacts-import-provider-select-content").is_some());
+    }
+
+    #[test]
     fn agent_review_renders_exact_payloads_and_review_controls() {
         let mut rt = runtime_for(WorkView::AgentReview);
         landmarks(
@@ -2973,14 +3585,24 @@ mod tests {
                 "workspace-contacts",
                 "contacts-search",
                 "contacts-import-toggle",
-                "contacts-import-preview",
-                "contacts-import-file-disabled",
-                "contacts-import-apply-disabled",
+                "contacts-import-panel-hidden",
                 "saved-contacts-section",
                 "recent-recipients-section",
                 "compose-contact-ct-1",
             ],
         );
+        let (x, y) = rt.find("contacts-import-toggle").expect("import toggle");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        for key in [
+            "contacts-import-panel",
+            "choose-contact-file-button",
+            "contacts-import-provider-select-trigger",
+            "contacts-import-account-select-trigger",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
     }
 
     #[test]

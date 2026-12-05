@@ -227,6 +227,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if settings_open && let NavRoute::Settings(section) = state.route {
         overlays.push(settings_overlay(state, &theme, &kit, section));
     }
+    overlays.extend(workspace::take_workspace_modal_layer());
     overlays.extend(dialogs::view_overlays(state, &theme, &kit));
     overlays.extend(settings::theme_editor::view_theme_overlays(
         state, &theme, &kit,
@@ -1066,6 +1067,36 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         }
         BackendEvent::UpdateCheckFinished(status) => {
             state.update_status = status;
+        }
+        BackendEvent::ContactImportFinished { result, refreshed } => {
+            state.contact_import.pending = false;
+            match result {
+                Ok(preview) => {
+                    state.contact_import.reset_file();
+                    state.contact_import.status = Some(format!(
+                        "Added {}, updated {}, skipped {} already saved and {} invalid or repeated. None removed.",
+                        preview.added,
+                        preview.updated,
+                        preview.unchanged + preview.changed - preview.updated,
+                        preview.skipped
+                    ));
+                }
+                Err(message) => {
+                    if let Some(preview) = refreshed {
+                        state.contact_import.preview = Some(preview);
+                        state.contact_import.update_names = false;
+                        state.contact_import.error = Some(
+                            "Contacts changed since your preview. Review the updated preview before importing."
+                                .into(),
+                        );
+                    } else {
+                        let _ = message;
+                        state.contact_import.error = Some(
+                            "Import could not be confirmed. Preview the file again to check what remains; existing contacts are never removed.".into(),
+                        );
+                    }
+                }
+            }
         }
         BackendEvent::Notice { kind, message } => {
             state.status_note = Some(message.clone());
