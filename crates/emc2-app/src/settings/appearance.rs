@@ -618,9 +618,9 @@ mod tests {
                 .iter()
                 .any(|text| text == "User-authored custom themes are not implemented.")
         );
-        assert!(texts.iter().any(
-            |text| text == "Create, import, export and apply complete dark and light palettes."
-        ));
+        assert!(texts.iter().any(|text| {
+            text.contains("edit, duplicate, export and delete apply to the selected custom theme")
+        }));
         assert!(
             !texts
                 .iter()

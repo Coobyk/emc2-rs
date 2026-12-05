@@ -566,7 +566,6 @@ fn library_row(
     kit: &Kit,
     custom: &emc2_core::CustomTheme,
 ) -> El {
-    let id = custom.id.clone();
     let selected = state.theme.selected_custom_theme.as_ref() == Some(&custom.id);
     let confirming = state.custom_theme_delete.as_ref() == Some(&custom.id);
     let palette = if theme.is_dark {
@@ -602,22 +601,6 @@ fn library_row(
         .key("custom-theme-actions")
         .gap(6.0)
         .center_y()
-        .child(
-            Button::new(if selected { "Using" } else { "Use" })
-                .variant(if selected {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .disabled(selected)
-                .on_press(move |s: &mut AppState| {
-                    s.theme.selected_custom_theme = Some(id.clone());
-                    s.custom_theme_feedback = None;
-                })
-                .build(kit)
-                .key("use-custom-theme"),
-        )
         .child(
             Button::new("Edit")
                 .variant(ButtonVariant::Ghost)
@@ -715,18 +698,14 @@ fn library_row(
 
 pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let mut rows = Vec::new();
-    if state.theme.custom_themes.is_empty() {
-        rows.push(setting_row(
-            "custom-theme-empty-row",
-            theme,
-            "No custom themes yet",
-            "Create a theme or import an Emc² version 1 theme file.",
-            text("").font(TextStyle::new(1.0, 1.0)),
-        ));
-    } else {
-        for custom in &state.theme.custom_themes {
-            rows.push(library_row(state, theme, kit, custom));
-        }
+    if let Some(custom) = state.theme.selected_custom_theme.as_ref().and_then(|id| {
+        state
+            .theme
+            .custom_themes
+            .iter()
+            .find(|theme| &theme.id == id)
+    }) {
+        rows.push(library_row(state, theme, kit, custom));
     }
     rows.push(setting_row(
         "custom-theme-create-row",
@@ -790,8 +769,8 @@ pub(crate) fn custom_theme_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) 
     card(
         "custom-theme-library-card",
         theme,
-        "Custom themes",
-        "Create, import, export and apply complete dark and light palettes.",
+        "Theme library",
+        "Create or import themes here; edit, duplicate, export and delete apply to the selected custom theme.",
         rows,
     )
 }
