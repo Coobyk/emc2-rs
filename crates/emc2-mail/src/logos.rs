@@ -614,6 +614,14 @@ async fn read_registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
     Some(Arc::new(build_index(&icons)))
 }
 
+type PendingRegistries =
+    Mutex<HashMap<PathBuf, Arc<tokio::sync::OnceCell<Option<Arc<RegistryIndex>>>>>>;
+
+fn pending_registries() -> &'static PendingRegistries {
+    static PENDING: OnceLock<PendingRegistries> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 async fn registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
     let key = dir.to_path_buf();
     if let Ok(memory) = memory().lock()
@@ -629,14 +637,31 @@ async fn registry(dir: &Path) -> Option<Arc<RegistryIndex>> {
             return value.clone();
         }
     }
-    let value = read_registry(dir).await;
-    if let Ok(mut memory) = memory().lock() {
-        if memory.len() >= 8
-            && let Some(oldest) = memory.keys().next().cloned()
-        {
-            memory.remove(&oldest);
+    let (cell, owner) = {
+        let Ok(mut pending) = pending_registries().lock() else {
+            return None;
+        };
+        if let Some(cell) = pending.get(&key) {
+            (cell.clone(), false)
+        } else {
+            let cell = Arc::new(tokio::sync::OnceCell::new());
+            pending.insert(key.clone(), cell.clone());
+            (cell, true)
         }
-        memory.insert(key, (Instant::now(), value.clone()));
+    };
+    let value = cell.get_or_init(|| read_registry(dir)).await.clone();
+    if owner {
+        if let Ok(mut pending) = pending_registries().lock() {
+            pending.remove(&key);
+        }
+        if let Ok(mut memory) = memory().lock() {
+            if memory.len() >= 8
+                && let Some(oldest) = memory.keys().next().cloned()
+            {
+                memory.remove(&oldest);
+            }
+            memory.insert(key, (Instant::now(), value.clone()));
+        }
     }
     value
 }
@@ -925,12 +950,7 @@ async fn acquire_logo_work() -> Option<tokio::sync::SemaphorePermit<'static>> {
     permit
 }
 
-async fn resolve_registry_logo(
-    dir: &Path,
-    domain: &str,
-    index: Option<Arc<RegistryIndex>>,
-    favicon_fallback: bool,
-) -> LogoOutcome {
+async fn resolve_registry_logo(dir: &Path, domain: &str, favicon_fallback: bool) -> LogoOutcome {
     let key = (dir.to_path_buf(), domain.to_string());
     let (cell, owner) = {
         let Ok(mut pending) = pending_logos().lock() else {
@@ -952,6 +972,7 @@ async fn resolve_registry_logo(
             let Some(_permit) = acquire_logo_work().await else {
                 return (LogoStatus::Failed, None);
             };
+            let index = registry(dir).await;
             resolve_with_registry(dir, domain, index, favicon_fallback).await
         })
         .await
@@ -969,8 +990,7 @@ pub async fn resolve_logo(dir: &Path, value: &str) -> (LogoStatus, Option<LogoIm
     if is_free_mail(&domain) {
         return (LogoStatus::Missing, None);
     }
-    let index = registry(dir).await;
-    resolve_registry_logo(dir, &domain, index, true).await
+    resolve_registry_logo(dir, &domain, true).await
 }
 
 pub async fn sync_logos(dir: &Path, domains: &[String]) -> LogoSummary {
@@ -986,16 +1006,14 @@ pub async fn sync_logos(dir: &Path, domains: &[String]) -> LogoSummary {
         total: domains.len(),
         ..LogoSummary::default()
     };
-    let index = registry(dir).await;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
     let mut tasks = Vec::new();
     for domain in domains {
         let dir = dir.to_path_buf();
-        let index = index.clone();
         let semaphore = Arc::clone(&semaphore);
         tasks.push(tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok()?;
-            Some(resolve_registry_logo(&dir, &domain, index, false).await.0)
+            Some(resolve_registry_logo(&dir, &domain, false).await.0)
         }));
     }
     for task in tasks {
