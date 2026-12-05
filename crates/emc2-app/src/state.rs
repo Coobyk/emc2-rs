@@ -51,6 +51,7 @@ pub enum SettingsSection {
     Sorting,
     Compose,
     Branding,
+    Connection,
     Notifications,
     Privacy,
     Interaction,
@@ -1181,6 +1182,10 @@ pub enum BackendCommand {
     SaveCalendarEvent(CalendarEvent),
     SaveContact(SavedContact),
     SaveComposePreferences(ComposePreferences),
+    SaveConnectionSettings {
+        client_id: Option<String>,
+        client_secret: Option<String>,
+    },
     SaveInboxAutopilotSettings(emc2_core::InboxAutopilotSettings),
     SavePrivacyWords(PrivacyWords),
     UpdateMcp(McpSettings),
@@ -1274,6 +1279,8 @@ pub struct AppState {
     pub backup_export_confirm: TextEdit,
     pub backup_import_passphrase: TextEdit,
     pub ai_sort_api_key: TextEdit,
+    pub connection_client_id: TextEdit,
+    pub connection_client_secret: TextEdit,
     pub agent_grant_name: TextEdit,
 
     pub accounts: Vec<Account>,
@@ -1294,6 +1301,8 @@ pub struct AppState {
     pub inbox_autopilot: emc2_core::InboxAutopilotSettings,
     pub privacy_words: PrivacyWords,
     pub ai_sort: AiSortStatus,
+    pub google_configured: bool,
+    pub google_client_id: Option<String>,
     pub agent_grants: Vec<AgentGrantSummary>,
     pub notified_missed_schedule_keys: BTreeSet<String>,
     pub backup_busy: bool,
@@ -1448,6 +1457,8 @@ impl AppState {
             backup_export_confirm: TextEdit::new(""),
             backup_import_passphrase: TextEdit::new(""),
             ai_sort_api_key: TextEdit::new(""),
+            connection_client_id: TextEdit::new(""),
+            connection_client_secret: TextEdit::new(""),
             agent_grant_name: TextEdit::new(""),
             accounts: Vec::new(),
             messages: Vec::new(),
@@ -1472,6 +1483,8 @@ impl AppState {
             inbox_autopilot: emc2_core::InboxAutopilotSettings::default(),
             privacy_words: PrivacyWords::default(),
             ai_sort: AiSortStatus::default(),
+            google_configured: false,
+            google_client_id: None,
             agent_grants: Vec::new(),
             notified_missed_schedule_keys: BTreeSet::new(),
             backup_busy: false,
@@ -4247,6 +4260,8 @@ impl AppState {
             || self.template_name_edit.focused
             || self.template_body_edit.focused
             || self.ai_sort_api_key.focused
+            || self.connection_client_id.focused
+            || self.connection_client_secret.focused
             || self.agent_grant_name.focused
             || self.connect_form.email.focused
             || self.connect_form.name.focused

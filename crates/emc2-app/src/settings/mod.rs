@@ -5,6 +5,7 @@ mod appearance;
 mod backup;
 mod branding;
 mod compose;
+mod connection;
 mod interaction;
 mod mcp;
 mod notifications;
@@ -25,6 +26,7 @@ use self::appearance::appearance_section;
 use self::backup::backup_section;
 use self::branding::branding_section;
 use self::compose::compose_section;
+use self::connection::connection_section;
 use self::interaction::interaction_section;
 use self::mcp::mcp_section;
 use self::notifications::notifications_section;
@@ -337,6 +339,10 @@ fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
             "Sender logos",
             "Fetch and cache company logos for sender avatars.",
         ),
+        SettingsSection::Connection => (
+            "Google and connections",
+            "Google sign-in and optional sorting-provider connection settings.",
+        ),
         SettingsSection::Notifications => (
             "Notifications",
             "In-app and desktop new-mail notification behavior.",
@@ -369,13 +375,14 @@ fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
 }
 
 #[cfg(test)]
-fn all_sections() -> [SettingsSection; 12] {
+fn all_sections() -> [SettingsSection; 13] {
     [
         SettingsSection::Appearance,
         SettingsSection::Accounts,
         SettingsSection::Sorting,
         SettingsSection::Compose,
         SettingsSection::Branding,
+        SettingsSection::Connection,
         SettingsSection::Notifications,
         SettingsSection::Privacy,
         SettingsSection::Interaction,
@@ -463,7 +470,7 @@ fn section_rail(state: &AppState, theme: &Emc2Theme, kit: &Kit, selected: Settin
         rail_group(
             theme,
             "Connections",
-            &[SettingsSection::Accounts],
+            &[SettingsSection::Accounts, SettingsSection::Connection],
             selected,
             &query,
         ),
@@ -563,6 +570,7 @@ fn settings_content(
         SettingsSection::Sorting => sorting_section(state, theme, kit),
         SettingsSection::Compose => compose_section(state, theme, kit),
         SettingsSection::Branding => branding_section(state, theme, kit),
+        SettingsSection::Connection => connection_section(state, theme, kit),
         SettingsSection::Notifications => notifications_section(state, theme, kit),
         SettingsSection::Privacy => privacy_section(state, theme, kit),
         SettingsSection::Interaction => interaction_section(state, theme, kit),
@@ -778,6 +786,38 @@ mod tests {
     }
 
     #[test]
+    fn connection_save_queues_write_only_google_settings() {
+        let mut rt = runtime_for(SettingsSection::Connection);
+        rt.frame(0.0);
+        rt.state
+            .connection_client_id
+            .replace_text("client.apps.googleusercontent.com");
+        rt.state
+            .connection_client_secret
+            .replace_text("new-client-secret");
+        click_key(&mut rt, "connection-save-button");
+        let command = rt
+            .state
+            .pending_commands
+            .iter()
+            .find_map(|command| match command {
+                BackendCommand::SaveConnectionSettings {
+                    client_id,
+                    client_secret,
+                } => Some((client_id.clone(), client_secret.clone())),
+                _ => None,
+            })
+            .expect("connection settings command queued");
+        assert_eq!(
+            command.0.as_deref(),
+            Some("client.apps.googleusercontent.com")
+        );
+        assert_eq!(command.1.as_deref(), Some("new-client-secret"));
+        assert!(rt.state.connection_client_id.text.is_empty());
+        assert!(rt.state.connection_client_secret.text.is_empty());
+    }
+
+    #[test]
     fn branding_scan_button_queues_one_backend_scan() {
         let mut rt = runtime_for(SettingsSection::Branding);
         rt.frame(0.0);
@@ -888,6 +928,17 @@ mod tests {
                     "notifications-custom-audio-gap",
                     "preview-notification-button",
                     "reset-notification-defaults-button",
+                ],
+            ),
+            (
+                SettingsSection::Connection,
+                vec![
+                    "settings-connection",
+                    "connection-google-card",
+                    "connection-client-id-input",
+                    "connection-client-secret-input",
+                    "connection-save-button",
+                    "connection-provider-location-note",
                 ],
             ),
             (
@@ -1084,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn all_twelve_settings_sections_render_without_panic() {
+    fn all_thirteen_settings_sections_render_without_panic() {
         for (section, key) in all_sections().into_iter().map(|section| {
             let key = match section {
                 SettingsSection::Appearance => "settings-appearance",
@@ -1092,6 +1143,7 @@ mod tests {
                 SettingsSection::Sorting => "settings-sorting",
                 SettingsSection::Compose => "settings-compose",
                 SettingsSection::Branding => "settings-branding",
+                SettingsSection::Connection => "settings-connection",
                 SettingsSection::Notifications => "settings-notifications",
                 SettingsSection::Privacy => "settings-privacy",
                 SettingsSection::Interaction => "settings-interaction",

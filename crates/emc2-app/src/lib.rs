@@ -882,6 +882,8 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.inbox_autopilot = snapshot.inbox_autopilot;
     state.privacy_words = snapshot.privacy_words;
     state.ai_sort = snapshot.ai_sort;
+    state.google_configured = snapshot.google_configured;
+    state.google_client_id = snapshot.google_client_id;
     state.agent_grants = snapshot.agent_grants;
     state.key_source_label = snapshot.key_source_label;
     state.profile_mode_label = snapshot.profile_mode_label;

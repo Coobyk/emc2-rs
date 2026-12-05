@@ -243,7 +243,7 @@ pub(crate) fn about_section(state: &AppState, theme: &Emc2Theme) -> El {
             vec![integration_note(
                 "missing-sections-gap",
                 theme,
-                "Google/connection setup is represented inside Accounts rather than as a separate rail entry. Phone access, notification scheduling and sender-logo/branding controls still have no separate native settings surface; they are not silently omitted or misrepresented.",
+                "Phone access still has no native settings surface. Other original surfaces now have native equivalents, although exact grouping, spacing and some integration details are not yet pixel-identical to the Electron app.",
             )],
         ))
 }

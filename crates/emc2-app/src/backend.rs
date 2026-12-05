@@ -501,6 +501,8 @@ pub(crate) struct StateSnapshot {
     pub inbox_autopilot: emc2_core::InboxAutopilotSettings,
     pub privacy_words: PrivacyWords,
     pub ai_sort: AiSortStatus,
+    pub google_configured: bool,
+    pub google_client_id: Option<String>,
     pub agent_grants: Vec<AgentGrantSummary>,
     pub key_source_label: String,
     pub profile_mode_label: String,
@@ -953,6 +955,11 @@ impl BackendBridge {
         state.inbox_autopilot = self.store.get_inbox_autopilot_settings()?;
         state.privacy_words = self.store.get_privacy_words()?;
         state.ai_sort = ai_sort_status_from_store(&self.store);
+        let connection_config = self.store.get_config()?;
+        state.google_configured = connection_config
+            .get(GOOGLE_CLIENT_SECRET_KEY)
+            .is_some_and(|value| !value.trim().is_empty());
+        state.google_client_id = connection_config.get(GOOGLE_CLIENT_ID_KEY).cloned();
         state.agent_grants = agent_grant_summaries(&self.store);
         state.key_source_label = key_source_label(self.key_source).into();
         state.profile_mode_label = "Encrypted profile".into();
@@ -1426,6 +1433,12 @@ fn capture_state_snapshot(
         inbox_autopilot: store.get_inbox_autopilot_settings().ok()?,
         privacy_words: store.get_privacy_words().ok()?,
         ai_sort: ai_sort_status_from_store(store),
+        google_configured: store
+            .get_config()
+            .ok()?
+            .get(GOOGLE_CLIENT_SECRET_KEY)
+            .is_some_and(|value| !value.trim().is_empty()),
+        google_client_id: store.get_config().ok()?.get(GOOGLE_CLIENT_ID_KEY).cloned(),
         agent_grants: agent_grant_summaries(store),
         key_source_label: key_source_label(key_source).into(),
         profile_mode_label: "Encrypted profile".into(),
@@ -1601,6 +1614,10 @@ impl BackendWorker {
                 .store
                 .save_compose_preferences(&preferences)
                 .map_err(BackendError::from),
+            BackendCommand::SaveConnectionSettings {
+                client_id,
+                client_secret,
+            } => self.save_connection_settings(client_id, client_secret),
             BackendCommand::SaveInboxAutopilotSettings(settings) => {
                 if settings.validate().is_err() {
                     Err(BackendError(
@@ -1879,6 +1896,26 @@ impl BackendWorker {
         })();
         self.sink
             .emit(BackendEvent::RemoteImageLoaded { src: key, result });
+    }
+
+    fn save_connection_settings(
+        &self,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+    ) -> Result<(), BackendError> {
+        let mut config = self.store.get_config()?;
+        if let Some(client_id) = client_id {
+            let client_id =
+                clean_google_oauth_input(&client_id, "client ID").map_err(BackendError)?;
+            config.insert(GOOGLE_CLIENT_ID_KEY.into(), client_id);
+        }
+        if let Some(client_secret) = client_secret {
+            let client_secret =
+                clean_google_oauth_input(&client_secret, "client secret").map_err(BackendError)?;
+            config.insert(GOOGLE_CLIENT_SECRET_KEY.into(), client_secret);
+        }
+        self.store.save_config(&config)?;
+        Ok(())
     }
 
     fn load_logo(&self, domain: String) {

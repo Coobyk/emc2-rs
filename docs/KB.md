@@ -171,8 +171,9 @@ pretending parity:
 - Settings → Backup has no scheduled or automatic backups; export and import
   are manual only, and the wired UI flow is covered by synthetic tests rather
   than an installed or real-account verification.
-- External reply-provider key management and scoped one-click client setup
-  have no backend/UI contract.
+- Scoped one-click external client setup has no backend/UI contract. Typed
+  sorting-provider keys are implemented in Settings → Sorting, but that
+  surface is not yet grouped exactly like the Electron connection card.
 - Settings → About can check GitHub releases manually and verifies
   `SHA256SUMS.txt`, but there is no background auto-installer or
   self-updating binary replacement; downloading and installing an archive
