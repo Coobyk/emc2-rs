@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- IMAP archive and inbox restoration now validate exact mailbox bindings and Message-ID identity, use Gmail COPY semantics where appropriate, and commit confirmed post-move mailbox/UID identity.
 - Calendar event editing now uses a native account dropdown with privacy-safe labels and normalizes disconnected original accounts with the original explanatory guidance.
 - Compose rich-body pastes now insert plain clipboard text as in Electron, while privacy reveal preserves the editor caret and selection.
 - Compose privacy now preserves a focused empty editor while typing, masks an entered link address with “Hidden. Focus to edit.” without discarding it, and restores the saved address when the field receives focus.

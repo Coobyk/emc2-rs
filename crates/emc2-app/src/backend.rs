@@ -451,7 +451,10 @@ impl MailTransport for ProviderDispatch {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a emc2_core::Mail,
-    ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<()>> {
+    ) -> emc2_mail::provider::BoxFuture<
+        'a,
+        emc2_mail::MailResult<emc2_mail::provider::RemoteMoveIdentity>,
+    > {
         Box::pin(async move {
             let transport = self.for_account(account);
             transport.archive_remote(account, mail).await
@@ -598,7 +601,8 @@ impl MailTransport for SerializingTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<()>> {
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::provider::RemoteMoveIdentity>>
+    {
         Box::pin(async move {
             let _permit = self.gate.lock().await;
             self.inner.archive_remote(account, mail).await
@@ -621,7 +625,8 @@ impl MailTransport for SerializingTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<()>> {
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::provider::RemoteMoveIdentity>>
+    {
         Box::pin(async move {
             let _permit = self.gate.lock().await;
             self.inner.restore_remote(account, mail).await
@@ -2354,19 +2359,25 @@ impl BackendWorker {
                 .set_unread_remote(&account, &before, requested.unread)
                 .await?;
         }
-        if archive_changed {
+        let move_identity = if archive_changed {
             if restore_inbox {
-                self.service
-                    .transport()
-                    .restore_remote(&account, &before)
-                    .await?;
+                Some(
+                    self.service
+                        .transport()
+                        .restore_remote(&account, &before)
+                        .await?,
+                )
             } else {
-                self.service
-                    .transport()
-                    .archive_remote(&account, &before)
-                    .await?;
+                Some(
+                    self.service
+                        .transport()
+                        .archive_remote(&account, &before)
+                        .await?,
+                )
             }
-        }
+        } else {
+            None
+        };
 
         // Provider work is complete. Re-read before writing so a concurrent
         // local pin/snooze/handled or sync update is not overwritten by the
@@ -2398,6 +2409,21 @@ impl BackendWorker {
                 updated.label_ids = Some(labels);
             } else if let Some(labels) = updated.label_ids.as_mut() {
                 labels.retain(|label| label != "INBOX");
+            }
+        }
+        if let Some(identity) = move_identity {
+            if let Some(remote_id) = identity.remote_id {
+                updated.remote_id = remote_id;
+            }
+            if restore_inbox {
+                updated.mailbox = None;
+                if let Some(labels) = updated.label_ids.as_mut()
+                    && !labels.iter().any(|label| label == "INBOX")
+                {
+                    labels.push("INBOX".into());
+                }
+            } else if let Some(mailbox) = identity.mailbox {
+                updated.mailbox = Some(mailbox);
             }
         }
         if let Some(label_ids) = provider_label_ids {
@@ -7504,6 +7530,82 @@ mod tests {
                 .as_deref()
                 .is_none_or(|labels| labels.contains(&"INBOX".to_string()))
         );
+    }
+
+    #[test]
+    fn provider_archive_identity_updates_confirmed_mailbox_binding() {
+        let (store, dir) = synthetic_store("archive-identity");
+        let transport = Arc::new(MockTransport::new());
+        transport.set_move_identity(emc2_mail::provider::RemoteMoveIdentity {
+            remote_id: None,
+            mailbox: Some(emc2_core::MailMailbox {
+                path: "Archive".into(),
+                uid_validity: "77".into(),
+                uid: 99,
+            }),
+        });
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| !mail.archived)
+            .expect("inbox mail");
+        mail.archived = true;
+        bridge
+            .send(BackendCommand::SaveMail(mail.clone()))
+            .expect("save command accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mail.id)
+                    .expect("read mail")
+                    .expect("mail exists")
+                    .mailbox
+                    .as_ref()
+                    .is_some_and(|mailbox| mailbox.path == "Archive" && mailbox.uid == 99)
+            },
+            "confirmed archive identity did not commit",
+        );
+    }
+
+    #[test]
+    fn provider_restore_identity_updates_remote_id_and_clears_binding() {
+        let (store, dir) = synthetic_store("restore-identity");
+        let transport = Arc::new(MockTransport::new());
+        transport.set_move_identity(emc2_mail::provider::RemoteMoveIdentity {
+            remote_id: Some("88:123".into()),
+            mailbox: None,
+        });
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| mail.archived)
+            .expect("archived mail");
+        mail.mailbox = Some(emc2_core::MailMailbox {
+            path: "Archive".into(),
+            uid_validity: "77".into(),
+            uid: 99,
+        });
+        mail.archived = false;
+        bridge
+            .send(BackendCommand::SaveMail(mail.clone()))
+            .expect("save command accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mail.id)
+                    .expect("read mail")
+                    .expect("mail exists")
+                    .remote_id
+                    == "88:123"
+            },
+            "confirmed restore identity did not commit",
+        );
+        let current = store.get_mail(&mail.id).unwrap().unwrap();
+        assert!(current.mailbox.is_none());
     }
 
     #[test]

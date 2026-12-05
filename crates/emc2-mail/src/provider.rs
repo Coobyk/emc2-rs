@@ -568,6 +568,12 @@ impl GmailOAuthConnector for LoopbackGmailOAuth {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RemoteMoveIdentity {
+    pub remote_id: Option<String>,
+    pub mailbox: Option<emc2_core::MailMailbox>,
+}
+
 /// Shared contract used by live providers and completely synthetic tests.
 pub trait MailTransport: Send + Sync {
     fn sync_inbox<'a>(
@@ -594,7 +600,7 @@ pub trait MailTransport: Send + Sync {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>>;
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>>;
     fn set_unread_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -605,7 +611,7 @@ pub trait MailTransport: Send + Sync {
         &'a self,
         _account: &'a StoredAccount,
         _mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
         Box::pin(async move {
             Err(MailError::Unavailable(
                 "This provider cannot restore mail to the inbox.".into(),
@@ -1182,6 +1188,128 @@ fn imap_move(session: &mut TlsSession, uid: u32, target: &str) -> MailResult<()>
         .map_err(MailError::transport)
 }
 
+fn validated_imap_message_id(mail: &Mail) -> MailResult<&str> {
+    let Some(message_id) = mail
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(MailError::Conflict(
+            "This archived email has no Message-ID. Change it in your provider.".into(),
+        ));
+    };
+    if message_id.len() > 998
+        || message_id
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(MailError::Conflict(
+            "This archived email has an invalid Message-ID. Move it in your provider.".into(),
+        ));
+    }
+    Ok(message_id)
+}
+
+fn envelope_message_id(fetch: &imap::types::Fetch) -> Option<String> {
+    fetch
+        .envelope()
+        .and_then(|envelope| envelope.message_id)
+        .map(|value| {
+            String::from_utf8_lossy(value)
+                .trim()
+                .trim_matches(['<', '>'])
+                .to_string()
+        })
+}
+
+fn validate_bound_imap_message(
+    session: &mut TlsSession,
+    binding: &emc2_core::MailMailbox,
+    message_id: &str,
+) -> MailResult<u32> {
+    let selected = select_mailbox(session, &binding.path)?;
+    let validity = binding.uid_validity.parse::<u32>().map_err(|_| {
+        MailError::Conflict(
+            "This archived email has no confirmed mailbox binding. Change it in your provider."
+                .into(),
+        )
+    })?;
+    if selected.uid_validity != Some(validity) {
+        return Err(MailError::Conflict(
+            "This archived email has no confirmed mailbox binding. Change it in your provider."
+                .into(),
+        ));
+    }
+    let uid = u32::try_from(binding.uid)
+        .ok()
+        .filter(|uid| *uid > 0)
+        .ok_or_else(|| {
+            MailError::Conflict(
+                "Could not identify this archived email. Move it in your provider.".into(),
+            )
+        })?;
+    let fetched = session
+        .uid_fetch(uid.to_string(), "(UID ENVELOPE)")
+        .map_err(MailError::transport)?;
+    let Some(metadata) = fetched.iter().find(|fetch| fetch.uid == Some(uid)) else {
+        return Err(MailError::Conflict(
+            "Could not identify this archived email. Change it in your provider.".into(),
+        ));
+    };
+    if envelope_message_id(metadata).as_deref() != Some(message_id) {
+        return Err(MailError::Conflict(
+            "Could not identify this archived email. Change it in your provider.".into(),
+        ));
+    }
+    Ok(uid)
+}
+
+fn confirm_imap_message_in_mailbox(
+    session: &mut TlsSession,
+    mailbox: &str,
+    message_id: &str,
+) -> MailResult<emc2_core::MailMailbox> {
+    let selected = select_mailbox(session, mailbox)?;
+    let escaped = message_id.replace('\\', "\\\\").replace('"', "\\\"");
+    let uids = session
+        .uid_search(format!("HEADER Message-ID \"{escaped}\""))
+        .map_err(MailError::transport)?;
+    if uids.len() != 1 {
+        return Err(MailError::Conflict(
+            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
+                .into(),
+        ));
+    }
+    let uid = *uids.iter().next().expect("one uid checked");
+    let fetched = session
+        .uid_fetch(uid.to_string(), "(UID ENVELOPE)")
+        .map_err(MailError::transport)?;
+    let Some(metadata) = fetched.iter().find(|fetch| fetch.uid == Some(uid)) else {
+        return Err(MailError::Conflict(
+            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
+                .into(),
+        ));
+    };
+    if envelope_message_id(metadata).as_deref() != Some(message_id) {
+        return Err(MailError::Conflict(
+            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
+                .into(),
+        ));
+    }
+    let validity = selected.uid_validity.ok_or_else(|| {
+        MailError::Conflict(
+            "Email moved, but its new identifiers are unavailable. Sync before changing it again."
+                .into(),
+        )
+    })?;
+    Ok(emc2_core::MailMailbox {
+        path: mailbox.into(),
+        uid_validity: validity.to_string(),
+        uid: u64::from(uid),
+    })
+}
+
 pub struct ImapSmtpTransport;
 impl ImapSmtpTransport {
     pub fn new() -> Self {
@@ -1452,7 +1580,7 @@ impl MailTransport for ImapSmtpTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
         Box::pin(async move {
             let (account, mail) = (account.clone(), mail.clone());
             tokio::task::spawn_blocking(move || {
@@ -1460,6 +1588,7 @@ impl MailTransport for ImapSmtpTransport {
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
                 let uid = validate_uid(&selected, &mail)?;
+                let message_id = validated_imap_message_id(&mail)?;
                 let names = mailbox_names(&mut session)?;
                 let target = special_mailbox(
                     &names,
@@ -1468,8 +1597,12 @@ impl MailTransport for ImapSmtpTransport {
                 )
                 .ok_or_else(|| MailError::Unavailable("Archive folder not found".into()))?;
                 imap_move(&mut session, uid, &target)?;
+                let binding = confirm_imap_message_in_mailbox(&mut session, &target, message_id)?;
                 let _ = session.logout();
-                Ok(())
+                Ok(RemoteMoveIdentity {
+                    remote_id: None,
+                    mailbox: Some(binding),
+                })
             })
             .await
             .map_err(|_| MailError::Join)?
@@ -1509,7 +1642,7 @@ impl MailTransport for ImapSmtpTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
         Box::pin(async move {
             let (account, mail) = (account.clone(), mail.clone());
             tokio::task::spawn_blocking(move || {
@@ -1518,12 +1651,22 @@ impl MailTransport for ImapSmtpTransport {
                         "archive mailbox identity unavailable; sync before restoring".into(),
                     ));
                 };
+                let message_id = validated_imap_message_id(&mail)?;
                 let mut session = imap_session(&account)?;
-                let selected = select_mailbox(&mut session, &binding.path)?;
-                let uid = validate_uid(&selected, &mail)?;
-                imap_move(&mut session, uid, "INBOX")?;
+                let uid = validate_bound_imap_message(&mut session, binding, message_id)?;
+                if account.account.provider == Provider::GmailImap {
+                    session
+                        .uid_copy(uid.to_string(), "INBOX")
+                        .map_err(MailError::transport)?;
+                } else {
+                    imap_move(&mut session, uid, "INBOX")?;
+                }
+                let restored = confirm_imap_message_in_mailbox(&mut session, "INBOX", message_id)?;
                 let _ = session.logout();
-                Ok(())
+                Ok(RemoteMoveIdentity {
+                    remote_id: Some(format!("{}:{}", restored.uid_validity, restored.uid)),
+                    mailbox: None,
+                })
             })
             .await
             .map_err(|_| MailError::Join)?
@@ -2541,8 +2684,11 @@ impl MailTransport for GmailTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
-        Box::pin(async move { self.modify(account, mail, &[], &["INBOX"]).await })
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
+        Box::pin(async move {
+            self.modify(account, mail, &[], &["INBOX"]).await?;
+            Ok(RemoteMoveIdentity::default())
+        })
     }
     fn set_unread_remote<'a>(
         &'a self,
@@ -2562,8 +2708,11 @@ impl MailTransport for GmailTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
-        Box::pin(async move { self.modify(account, mail, &["INBOX"], &[]).await })
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
+        Box::pin(async move {
+            self.modify(account, mail, &["INBOX"], &[]).await?;
+            Ok(RemoteMoveIdentity::default())
+        })
     }
     fn trash_remote<'a>(
         &'a self,
@@ -2719,7 +2868,7 @@ impl MailTransport for LiveTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
         Box::pin(async move {
             match self {
                 Self::Gmail(inner) => inner.archive_remote(account, mail).await,
@@ -2744,7 +2893,7 @@ impl MailTransport for LiveTransport {
         &'a self,
         account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
         Box::pin(async move {
             match self {
                 Self::Gmail(inner) => inner.restore_remote(account, mail).await,
@@ -2821,6 +2970,7 @@ struct MockState {
     sync_error: Option<String>,
     archive_error: Option<String>,
     attachment_bytes: Vec<u8>,
+    move_identity: RemoteMoveIdentity,
 }
 impl MockTransport {
     pub fn new() -> Self {
@@ -2832,6 +2982,7 @@ impl MockTransport {
                 sync_error: None,
                 archive_error: None,
                 attachment_bytes: b"synthetic attachment".to_vec(),
+                move_identity: RemoteMoveIdentity::default(),
             }),
         }
     }
@@ -2861,6 +3012,12 @@ impl MockTransport {
             .lock()
             .expect("mock transport lock")
             .attachment_bytes = bytes;
+    }
+    pub fn set_move_identity(&self, identity: RemoteMoveIdentity) {
+        self.inner
+            .lock()
+            .expect("mock transport lock")
+            .move_identity = identity;
     }
 
     pub fn calls(&self) -> Vec<MockCall> {
@@ -2917,7 +3074,7 @@ impl MailTransport for MockTransport {
         &'a self,
         _account: &'a StoredAccount,
         mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
         Box::pin(async move {
             let mut state = self.state();
             state.calls.push(MockCall::Archive {
@@ -2926,7 +3083,7 @@ impl MailTransport for MockTransport {
             if let Some(error) = state.archive_error.clone() {
                 Err(MailError::transport(error))
             } else {
-                Ok(())
+                Ok(state.move_identity.clone())
             }
         })
     }
@@ -2948,8 +3105,8 @@ impl MailTransport for MockTransport {
         &'a self,
         _account: &'a StoredAccount,
         _mail: &'a Mail,
-    ) -> BoxFuture<'a, MailResult<()>> {
-        Box::pin(async move { Ok(()) })
+    ) -> BoxFuture<'a, MailResult<RemoteMoveIdentity>> {
+        Box::pin(async move { Ok(self.state().move_identity.clone()) })
     }
     fn trash_remote<'a>(
         &'a self,
