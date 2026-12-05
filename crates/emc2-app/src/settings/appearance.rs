@@ -21,8 +21,8 @@ const ACCENT_ORDER: [AccentChoice; 6] = [
 pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let appearance_index = match state.theme.appearance {
         AppearanceMode::System => 0,
-        AppearanceMode::Dark => 1,
-        AppearanceMode::Light => 2,
+        AppearanceMode::Light => 1,
+        AppearanceMode::Dark => 2,
     };
     let preset_index = match state.theme.preset {
         ThemePreset::Mass => 0,
@@ -79,18 +79,18 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         setting_row(
             "appearance-mode-row",
             theme,
-            "Theme mode",
-            "Follow the operating system or pin dark or light.",
+            "Mode",
+            "Follow the operating system or pin light or dark.",
             segmented(
                 kit,
                 "appearance-mode",
                 "Theme mode",
-                &["System", "Dark", "Light"],
+                &["System", "Light", "Dark"],
                 appearance_index,
                 |s, index| {
                     s.theme.appearance = match index {
-                        1 => AppearanceMode::Dark,
-                        2 => AppearanceMode::Light,
+                        1 => AppearanceMode::Light,
+                        2 => AppearanceMode::Dark,
                         _ => AppearanceMode::System,
                     };
                 },
@@ -158,7 +158,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                         kit,
                         "reading-layout-control",
                         "Reading pane layout",
-                        &["Split", "Full"],
+                        &["Side by side", "Full width"],
                         reading_index,
                         |s, index| {
                             s.reading_layout = if index == 1 {
@@ -192,7 +192,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                 setting_row(
                     "frame-inset-row",
                     theme,
-                    "Window frame",
+                    "Viewport edges",
                     "Inset keeps mail inside the window frame; Flush uses the full window edge.",
                     segmented(
                         kit,
@@ -212,7 +212,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                 setting_row(
                     "backdrop-row",
                     theme,
-                    "Backdrop",
+                    "Transparency",
                     "Window material behind the interface. Off also disables opacity.",
                     segmented(
                         kit,
@@ -317,7 +317,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                         kit,
                         "reader-toolbar-mode",
                         "Reader toolbar mode",
-                        &["Compact", "Actions only", "Separate rows"],
+                        &["One compact row", "Actions only", "Two rows"],
                         toolbar_index,
                         |s, index| {
                             s.reader_toolbar_mode = match index {
