@@ -1311,11 +1311,11 @@ async fn complete_gmail_oauth(
         credentials: AccountCredentials {
             refresh_token: Some(refresh_token),
             password: None,
+            username: None,
             imap_host: None,
             smtp_host: None,
             imap_port: None,
             smtp_port: None,
-            username: None,
         },
     };
     if flow_state.is_cancelled() {
@@ -1847,6 +1847,7 @@ impl BackendWorker {
                 email,
                 name,
                 password,
+                username,
                 imap_host,
                 imap_port,
                 smtp_host,
@@ -1854,8 +1855,8 @@ impl BackendWorker {
                 oauth,
             } => {
                 self.connect_account(
-                    provider, email, name, password, imap_host, imap_port, smtp_host, smtp_port,
-                    oauth,
+                    provider, email, name, password, username, imap_host, imap_port, smtp_host,
+                    smtp_port, oauth,
                 )
                 .await;
                 return;
@@ -3055,6 +3056,7 @@ impl BackendWorker {
         email: String,
         name: Option<String>,
         password: Option<String>,
+        username: Option<String>,
         imap_host: Option<String>,
         imap_port: Option<u16>,
         smtp_host: Option<String>,
@@ -3174,7 +3176,14 @@ impl BackendWorker {
                 smtp_host,
                 imap_port,
                 smtp_port,
-                username: Some(email_trimmed.to_string()),
+                username: Some(
+                    username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(email_trimmed)
+                        .to_string(),
+                ),
             },
         };
         if let Err(error) = self.service.transport().validate_account(&account).await {
@@ -5731,6 +5740,7 @@ mod tests {
                 email: "bridge.test@example.org".into(),
                 name: Some("Bridge Test".into()),
                 password: Some("synthetic-password".into()),
+                username: Some("bridge-user".into()),
                 imap_host: Some("imap.example.org".into()),
                 imap_port: Some(993),
                 smtp_host: Some("smtp.example.org".into()),
@@ -5799,12 +5809,15 @@ mod tests {
         assert!(saw_connect);
         assert!(saw_started);
         assert!(saw_finished);
-        assert!(
-            store
-                .list_accounts()
-                .expect("list accounts")
-                .iter()
-                .any(|account| account.account.email == "bridge.test@example.org")
+        let connected = store
+            .list_accounts()
+            .expect("list accounts")
+            .into_iter()
+            .find(|account| account.account.email == "bridge.test@example.org")
+            .expect("connected account persisted");
+        assert_eq!(
+            connected.credentials.username.as_deref(),
+            Some("bridge-user")
         );
 
         let draft = store
@@ -5880,6 +5893,7 @@ mod tests {
                 email: "person@example.com".into(),
                 name: None,
                 password: Some("wrong-password".into()),
+                username: None,
                 imap_host: None,
                 imap_port: None,
                 smtp_host: None,
@@ -6086,6 +6100,7 @@ mod tests {
             email: email.into(),
             name: Some("Owner".into()),
             password: None,
+            username: None,
             imap_host: None,
             imap_port: None,
             smtp_host: None,
@@ -6662,6 +6677,7 @@ mod tests {
                 email: "owner@gmail.com".into(),
                 name: None,
                 password: Some("abcdefghijklmnop".into()),
+                username: None,
                 imap_host: None,
                 imap_port: None,
                 smtp_host: None,

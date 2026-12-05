@@ -95,9 +95,21 @@ fn text_button(
     variant: ButtonVariant,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    text_button_maybe_disabled(label, key, kit, variant, false, action)
+}
+
+fn text_button_maybe_disabled(
+    label: impl Into<String>,
+    key: impl Into<String>,
+    kit: &Kit,
+    variant: ButtonVariant,
+    disabled: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
     Button::new(label)
         .variant(variant)
         .control_size(ControlSize::Regular)
+        .disabled(disabled)
         .on_press(action)
         .build(kit)
         .key(key)
@@ -2180,12 +2192,26 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     } else {
         body = body.child(secure_input_field(
             &form.password,
-            "App password",
+            if form.provider == Provider::Imap {
+                "Password"
+            } else {
+                "App password"
+            },
             "Provider app password",
             "connect-password",
             kit,
             |s: &mut AppState| &mut s.connect_form.password,
         ));
+        if form.provider == Provider::Imap {
+            body = body.child(input_field(
+                &form.username,
+                "IMAP username (if different)",
+                "Username",
+                "connect-username",
+                kit,
+                |s: &mut AppState| &mut s.connect_form.username,
+            ));
+        }
     }
     body = body.child(
         text(note)
@@ -2311,20 +2337,25 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .gap(6.0)
         .px(14.0)
         .pb(14.0)
-        .child(text_button(
+        .child(text_button_maybe_disabled(
             "Back",
             "connect-back",
             kit,
             ButtonVariant::GhostMuted,
+            form.pending,
             |s: &mut AppState| {
                 s.connect_form.error = None;
                 s.connect_form.form_visible = false;
             },
         ))
         .child(cancel_button)
-        .child(text_button(
+        .child(text_button_maybe_disabled(
             if form.pending {
-                "Connecting…"
+                if form.provider == Provider::Gmail {
+                    "Connecting…"
+                } else {
+                    "Checking connection"
+                }
             } else if form.provider == Provider::Gmail {
                 "Continue with Google"
             } else {
@@ -2333,6 +2364,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "connect-submit",
             kit,
             ButtonVariant::Submit,
+            form.pending,
             connect_account,
         ));
     let body = col()
@@ -2435,6 +2467,7 @@ pub(crate) fn connect_account(s: &mut AppState) {
     } else {
         nonempty(form.password.text.trim())
     };
+    let username = nonempty(form.username.text.trim());
     let imap_host = nonempty(form.imap_host.text.trim());
     let smtp_host = nonempty(form.smtp_host.text.trim());
     let oauth = (form.provider == Provider::Gmail).then(|| crate::state::OAuthClientInput {
@@ -2446,6 +2479,7 @@ pub(crate) fn connect_account(s: &mut AppState) {
         email: email.clone(),
         name: name.clone(),
         password,
+        username,
         imap_host,
         imap_port,
         smtp_host,
@@ -4213,6 +4247,37 @@ mod tests {
             Some("client.apps.googleusercontent.com")
         );
         assert_eq!(oauth.client_secret.as_deref(), Some("client-secret"));
+    }
+
+    #[test]
+    fn connect_custom_imap_command_carries_optional_username() {
+        let mut state = AppState::demo();
+        state.connect_form.provider = Provider::Imap;
+        state.connect_form.email.replace_text("person@example.com");
+        state.connect_form.password.replace_text("app-password");
+        state.connect_form.username.replace_text("mail-user");
+        state
+            .connect_form
+            .imap_host
+            .replace_text("imap.example.com");
+        state.connect_form.imap_port.replace_text("993");
+        state
+            .connect_form
+            .smtp_host
+            .replace_text("smtp.example.com");
+        state.connect_form.smtp_port.replace_text("465");
+
+        connect_account(&mut state);
+
+        assert!(state.connect_form.error.is_none());
+        assert!(state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::ConnectAccount {
+                provider: Provider::Imap,
+                username: Some(username),
+                ..
+            } if username == "mail-user"
+        )));
     }
 
     #[test]
