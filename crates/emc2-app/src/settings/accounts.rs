@@ -3,8 +3,7 @@ use rune::{El, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::{
-    description_text, group_heading, integration_note, label_text, setting_row, settings_ui,
-    settings_ui_mut,
+    description_text, group_heading, integration_note, setting_row, settings_ui, settings_ui_mut,
 };
 use crate::state::{AppState, BackendCommand, ConnectAccountForm, DialogKind};
 use crate::theme::Emc2Theme;
@@ -58,10 +57,8 @@ fn account_row(
     let save_id = id.clone();
     let cancel_id = id.clone();
     let confirm_id = id.clone();
-    let remove_id = id.clone();
     let retry_id = id.clone();
     let renaming = settings_ui(|ui| ui.renaming_account.as_deref() == Some(id.as_str()));
-    let confirming = settings_ui(|ui| ui.disconnect_confirm.as_deref() == Some(id.as_str()));
     let label = crate::shell::account_label(state, index, account);
     let status = crate::shell::account_status_copy(account);
     let attention =
@@ -132,10 +129,10 @@ fn account_row(
         .child(account_action(
             format!("disconnect-account-{id}"),
             "Disconnect",
-            confirming,
+            false,
             theme,
-            move |_: &mut AppState| {
-                settings_ui_mut(|ui| ui.disconnect_confirm = Some(confirm_id.clone()));
+            move |s: &mut AppState| {
+                s.dialog = Some(DialogKind::DisconnectAccount(confirm_id.clone()));
             },
         ));
     let mut panel = col()
@@ -247,49 +244,6 @@ fn account_row(
                     },
                     theme,
                 )),
-        );
-    }
-    if confirming {
-        panel = panel.child(
-            col()
-                .key(format!("confirm-disconnect-account-{id}"))
-                .w_full()
-                .padding(10.0)
-                .gap(8.0)
-                .radius(8.0)
-                .fill(theme.danger_soft)
-                .border(1.0, theme.danger)
-                .child(label_text("Disconnect this account?", theme))
-                .child(description_text(
-                    "This permanently deletes local drafts—including messages that may already have been sent—and removes the local cache for this account. The provider mailbox itself is not deleted.",
-                    theme,
-                ))
-                .child(
-                    row()
-                        .key("disconnect-confirmation-actions")
-                        .gap(8.0)
-                        .child(
-                            Button::new("Permanently disconnect")
-                                .variant(ButtonVariant::Danger)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut AppState| {
-                                    s.pending_commands.push(BackendCommand::RemoveAccount(remove_id.clone()));
-                                    settings_ui_mut(|ui| ui.disconnect_confirm = None);
-                                })
-                                .build(kit)
-                                .key(format!("confirm-remove-account-{id}")),
-                        )
-                        .child(
-                            Button::new("Keep account")
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |_: &mut AppState| {
-                                    settings_ui_mut(|ui| ui.disconnect_confirm = None);
-                                })
-                                .build(kit)
-                                .key(format!("cancel-remove-account-{id}")),
-                        ),
-                ),
         );
     }
     panel

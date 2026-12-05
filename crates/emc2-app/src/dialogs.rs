@@ -2797,6 +2797,66 @@ fn toast_view(
         .child(actions)
 }
 
+fn disconnect_dialog(account_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let Some(account) = state
+        .accounts
+        .iter()
+        .find(|account| account.id == account_id)
+    else {
+        return col().key("disconnect-account-missing");
+    };
+    let email = state.display_text(&account.email, None);
+    let message = format!(
+        "Disconnect {email}? This permanently deletes its local drafts, including messages that may already have been sent, and removes its local mail cache. Your provider mailbox stays intact."
+    );
+    let remove_id = account_id.to_string();
+    let body = col()
+        .key("disconnect-dialog-content")
+        .w_full()
+        .padding(16.0)
+        .gap(16.0)
+        .child(
+            text(message)
+                .key("disconnect-dialog-message")
+                .font(kit.ty.ui)
+                .color(theme.text)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("disconnect-dialog-actions")
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(text_button(
+                    "Cancel",
+                    "cancel-disconnect-account",
+                    kit,
+                    ButtonVariant::GhostMuted,
+                    close_dialog,
+                ))
+                .child(text_button(
+                    "OK",
+                    "confirm-disconnect-account",
+                    kit,
+                    ButtonVariant::Submit,
+                    move |s: &mut AppState| {
+                        s.pending_commands
+                            .push(BackendCommand::RemoveAccount(remove_id.clone()));
+                        close_dialog(s);
+                    },
+                )),
+        );
+    dialog_frame(
+        "disconnect-dialog",
+        "Disconnect account",
+        460.0,
+        theme,
+        kit,
+        body,
+    )
+}
+
 pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> {
     let mut overlays = Vec::new();
     if let Some(composer) = compose::view_composer_overlay(state, theme, kit) {
@@ -2808,6 +2868,9 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
             DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit),
             DialogKind::Teach => teach_dialog(state, theme, kit),
             DialogKind::ConnectAccount => connect_dialog(state, theme, kit),
+            DialogKind::DisconnectAccount(account_id) => {
+                disconnect_dialog(account_id, state, theme, kit)
+            }
             DialogKind::Shortcuts => shortcuts_dialog(theme, kit),
             DialogKind::UnsubscribeReview(mail_id) => {
                 unsubscribe_dialog(mail_id, state, theme, kit)
@@ -2850,6 +2913,23 @@ mod tests {
         rt.elements()
             .iter()
             .any(|element| element.key.as_deref() == Some(key) && !element.exiting)
+    }
+
+    #[test]
+    fn disconnect_dialog_confirms_without_optimistic_removal() {
+        let mut state = AppState::demo();
+        let id = state.accounts[0].id.clone();
+        state.dialog = Some(DialogKind::DisconnectAccount(id.clone()));
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "disconnect-dialog"));
+        assert!(has_key(&rt, "disconnect-dialog-message"));
+        click(&mut rt, "confirm-disconnect-account");
+        assert!(rt.state.accounts.iter().any(|account| account.id == id));
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::RemoveAccount(command_id) if command_id == &id
+        )));
+        assert!(rt.state.dialog.is_none());
     }
 
     #[test]

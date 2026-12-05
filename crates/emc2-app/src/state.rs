@@ -985,6 +985,7 @@ pub enum DialogKind {
     Snooze(String),
     Teach,
     ConnectAccount,
+    DisconnectAccount(String),
     Shortcuts,
     UnsubscribeReview(String),
     ReaderMoreMenu(String),

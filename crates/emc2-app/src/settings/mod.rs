@@ -53,7 +53,6 @@ struct SettingsUiState {
     ai_sort: AiSortFormState,
     backup: BackupFormState,
     agent_grant: AgentGrantFormState,
-    disconnect_confirm: Option<String>,
     renaming_account: Option<String>,
     rename_revealed: bool,
     phone_help_open: bool,
@@ -1135,13 +1134,12 @@ mod tests {
         assert!(!rt.state.accounts.is_empty(), "demo accounts required");
         let id = rt.state.accounts[0].id.clone();
         click_key(&mut rt, &format!("disconnect-account-{id}"));
-        assert_key(&mut rt, &format!("confirm-disconnect-account-{id}"));
+        assert_eq!(
+            rt.state.dialog,
+            Some(crate::state::DialogKind::DisconnectAccount(id.clone()))
+        );
         assert!(rt.state.accounts.iter().any(|account| account.id == id));
-        rt.settle_all();
-        rt.frame(1.0 / 60.0);
-        click_key(&mut rt, &format!("confirm-remove-account-{id}"));
-        assert!(rt.state.accounts.iter().any(|account| account.id == id));
-        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+        assert!(!rt.state.pending_commands.iter().any(|command| matches!(
             command,
             BackendCommand::RemoveAccount(command_id) if command_id == &id
         )));

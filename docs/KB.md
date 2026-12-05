@@ -182,7 +182,8 @@ pretending parity:
   animation and sticky push-off timing are still not proven pixel- or
   timing-exact. Accounts settings now mirror the
   connected/connect group structure, privacy-safe account rows and inline
-  provider choices, but the browser-style disconnect confirmation and exact
+  provider choices and a blocking modal disconnect confirmation with the
+  original warning copy, but platform-native browser confirm chrome and exact
   wrapping behavior are still not fully mirrored.
 - Rich compose formatting is implemented through the native rich text editor,
   but its link-editing popover, paste/caret restoration and privacy-veil focus
