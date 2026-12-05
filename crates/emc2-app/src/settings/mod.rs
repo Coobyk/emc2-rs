@@ -6,6 +6,7 @@ mod backup;
 mod compose;
 mod interaction;
 mod mcp;
+mod notifications;
 mod privacy;
 mod sorting;
 mod theme_editor;
@@ -24,6 +25,7 @@ use self::backup::backup_section;
 use self::compose::compose_section;
 use self::interaction::interaction_section;
 use self::mcp::mcp_section;
+use self::notifications::notifications_section;
 use self::privacy::privacy_section;
 use self::sorting::sorting_section;
 use crate::icons;
@@ -329,6 +331,10 @@ fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
             "Compose",
             "Undo send, signatures and reusable plain-text templates.",
         ),
+        SettingsSection::Notifications => (
+            "Notifications",
+            "In-app and desktop new-mail notification behavior.",
+        ),
         SettingsSection::Privacy => (
             "Privacy",
             "Privacy mode, remote images and exact name redaction rules.",
@@ -357,12 +363,13 @@ fn section_meta(section: SettingsSection) -> (&'static str, &'static str) {
 }
 
 #[cfg(test)]
-fn all_sections() -> [SettingsSection; 10] {
+fn all_sections() -> [SettingsSection; 11] {
     [
         SettingsSection::Appearance,
         SettingsSection::Accounts,
         SettingsSection::Sorting,
         SettingsSection::Compose,
+        SettingsSection::Notifications,
         SettingsSection::Privacy,
         SettingsSection::Interaction,
         SettingsSection::AiAgents,
@@ -471,6 +478,7 @@ fn section_rail(state: &AppState, theme: &Emc2Theme, kit: &Kit, selected: Settin
             theme,
             "Preferences",
             &[
+                SettingsSection::Notifications,
                 SettingsSection::Interaction,
                 SettingsSection::Privacy,
                 SettingsSection::Appearance,
@@ -543,6 +551,7 @@ fn settings_content(
         SettingsSection::Accounts => accounts_section(state, theme, kit),
         SettingsSection::Sorting => sorting_section(state, theme, kit),
         SettingsSection::Compose => compose_section(state, theme, kit),
+        SettingsSection::Notifications => notifications_section(state, theme, kit),
         SettingsSection::Privacy => privacy_section(state, theme, kit),
         SettingsSection::Interaction => interaction_section(state, theme, kit),
         SettingsSection::AiAgents => agents_section(state, theme, kit),
@@ -757,6 +766,49 @@ mod tests {
     }
 
     #[test]
+    fn notification_preferences_gate_mail_toasts_and_capture_expiry() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state.notifications.new_mail = false;
+        assert!(state.push_mail_toast(&mail, false).is_none());
+        assert!(state.toasts.is_empty());
+
+        state.notifications.new_mail = true;
+        state.notifications.duration_ms = 3000;
+        let id = state.push_mail_toast(&mail, false).expect("mail toast");
+        assert_eq!(state.toasts.len(), 1);
+        assert_eq!(state.toasts[0].mail_id.as_deref(), Some(mail.id.as_str()));
+        assert_eq!(state.toasts[0].duration_ms, 3000);
+        state.toasts[0].created_ms -= 3001;
+        state.poll_shell(1.0);
+        assert!(state.toasts.iter().all(|toast| toast.id != id));
+
+        state.notifications.duration_ms = 0;
+        let id = state
+            .push_mail_toast(&mail, false)
+            .expect("persistent mail toast");
+        state.toasts[0].created_ms -= 60_000;
+        state.poll_shell(1.0);
+        assert!(state.toasts.iter().any(|toast| toast.id == id));
+    }
+
+    #[test]
+    fn unsupported_custom_notification_sound_loads_as_system() {
+        let store = crate::state::ShellPreferenceStore::memory();
+        let notifications = emc2_core::NotificationPreferences {
+            sound: emc2_core::NotificationSound::Custom,
+            ..emc2_core::NotificationPreferences::default()
+        };
+        assert!(store.set("notifications", &notifications));
+        let mut state = AppState::demo();
+        state.install_shell_preferences(store);
+        assert_eq!(
+            state.notifications.sound,
+            emc2_core::NotificationSound::System
+        );
+    }
+
+    #[test]
     fn template_and_signature_validation_enforce_original_caps() {
         assert!(validate_template("id", "Name", "Subject", "Body").is_ok());
         assert!(validate_template("", "Name", "Subject", "Body").is_err());
@@ -787,6 +839,27 @@ mod tests {
                     "settings-sorting",
                     "sorting-rules-card",
                     "sorting-delete-gap",
+                ],
+            ),
+            (
+                SettingsSection::Notifications,
+                vec![
+                    "settings-notifications",
+                    "notifications-in-app-card",
+                    "notification-new-mail-switch",
+                    "notification-confirmations-switch",
+                    "notification-position",
+                    "notification-duration",
+                    "notifications-desktop-card",
+                    "notification-desktop-switch",
+                    "notification-sender-switch",
+                    "notification-subject-switch",
+                    "notification-preview-switch",
+                    "notification-open-mail-switch",
+                    "notification-sound",
+                    "notifications-custom-audio-gap",
+                    "preview-notification-button",
+                    "reset-notification-defaults-button",
                 ],
             ),
             (
@@ -974,13 +1047,14 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_settings_sections_render_without_panic() {
+    fn all_eleven_settings_sections_render_without_panic() {
         for (section, key) in all_sections().into_iter().map(|section| {
             let key = match section {
                 SettingsSection::Appearance => "settings-appearance",
                 SettingsSection::Accounts => "settings-accounts",
                 SettingsSection::Sorting => "settings-sorting",
                 SettingsSection::Compose => "settings-compose",
+                SettingsSection::Notifications => "settings-notifications",
                 SettingsSection::Privacy => "settings-privacy",
                 SettingsSection::Interaction => "settings-interaction",
                 SettingsSection::AiAgents => "settings-ai-agents",

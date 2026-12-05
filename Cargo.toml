@@ -25,6 +25,7 @@ emc2-mail = { path = "crates/emc2-mail" }
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc", default-features = false }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54ac994110f890145c77cc97843bc" }
 
 aes = "0.8.4"
 aes-gcm = "0.10.3"

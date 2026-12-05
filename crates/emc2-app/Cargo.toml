@@ -16,6 +16,7 @@ emc2-mail.workspace = true
 emc2-store.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
+rune-notify.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1575,6 +1575,9 @@ fn compose_toast(s: &mut AppState, message: impl Into<String>, kind: ToastKind) 
         message: message.into(),
         kind,
         undo_action: None,
+        mail_id: None,
+        created_ms: s.now_ms(),
+        duration_ms: s.notifications.duration_ms,
     });
 }
 

@@ -2684,27 +2684,41 @@ fn toast_stack(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .child(
-            col()
+        .child({
+            let mut stack = col()
                 .key("toast-stack")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .pl(16.0)
-                .pb(bottom_clearance)
-                .items_start()
-                .justify_end()
-                .gap(8.0)
-                .children(
-                    state
-                        .toasts
-                        .iter()
-                        .map(|toast| toast_view(toast, theme, kit)),
-                ),
-        )
+                .gap(8.0);
+            stack = match state.notifications.position {
+                emc2_core::NotificationPosition::BottomRight => stack
+                    .pr(16.0)
+                    .pb(bottom_clearance)
+                    .items_end()
+                    .justify_end(),
+                emc2_core::NotificationPosition::BottomCenter => {
+                    stack.pb(bottom_clearance).items_center().justify_end()
+                }
+                emc2_core::NotificationPosition::TopRight => {
+                    stack.pr(16.0).pt(16.0).items_end().justify_start()
+                }
+            };
+            stack.children(
+                state
+                    .toasts
+                    .iter()
+                    .map(|toast| toast_view(toast, theme, kit, state.notifications.open_mail)),
+            )
+        })
 }
 
-fn toast_view(toast: &crate::state::AppToast, theme: &Emc2Theme, kit: &Kit) -> El {
+fn toast_view(
+    toast: &crate::state::AppToast,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    open_mail_enabled: bool,
+) -> El {
     let tone = match toast.kind {
         ToastKind::Info => theme.accent,
         ToastKind::Success => theme.success,
@@ -2720,6 +2734,18 @@ fn toast_view(toast: &crate::state::AppToast, theme: &Emc2Theme, kit: &Kit) -> E
             kit,
             ButtonVariant::Ghost,
             move |s: &mut AppState| s.undo_toast(id),
+        ));
+    }
+    if open_mail_enabled && let Some(mail_id) = toast.mail_id.clone() {
+        actions = actions.child(text_button(
+            "Open",
+            format!("toast-open-{id}"),
+            kit,
+            ButtonVariant::Ghost,
+            move |s: &mut AppState| {
+                s.open_mail(&mail_id);
+                s.toasts.retain(|toast| toast.id != id);
+            },
         ));
     }
     actions = actions.child(text_button(

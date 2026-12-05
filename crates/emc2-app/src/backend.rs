@@ -244,6 +244,7 @@ pub enum BackendEvent {
         last_sync: Option<i64>,
         error: Option<String>,
     },
+    NewMailArrived(Vec<Mail>),
     DraftSaveFinished {
         client_draft_id: String,
         result: Result<Draft, String>,
@@ -2507,6 +2508,7 @@ impl BackendWorker {
         // still allowing independent account I/O to overlap.
         let mut errors = Vec::new();
         let mut message_count = 0usize;
+        let mut arrived = Vec::new();
         for chunk in accounts.chunks(2) {
             let mut tasks = Vec::new();
             for account in chunk {
@@ -2519,7 +2521,10 @@ impl BackendWorker {
             }
             for task in tasks {
                 match task.await {
-                    Ok(Ok(count)) => message_count += count,
+                    Ok(Ok((count, mut fresh))) => {
+                        message_count += count;
+                        arrived.append(&mut fresh);
+                    }
                     Ok(Err(sync_error)) => errors.push(sync_error.to_string()),
                     Err(join_error) => errors.push(format!("Sync task failed: {join_error}")),
                 }
@@ -2528,6 +2533,9 @@ impl BackendWorker {
         }
         let last_sync = self.store.get_last_sync().unwrap_or(None);
         self.publish_snapshot();
+        if !arrived.is_empty() {
+            self.sink.emit(BackendEvent::NewMailArrived(arrived));
+        }
         self.sink.emit(BackendEvent::SyncFinished {
             accounts: account_count,
             messages: message_count,
@@ -3142,7 +3150,7 @@ async fn sync_and_record_account(
     store: Arc<MailStore>,
     transport: Arc<dyn MailTransport>,
     account: StoredAccount,
-) -> Result<usize, MailError> {
+) -> Result<(usize, Vec<Mail>), MailError> {
     if let Some(mut current) = store.get_account(&account.account.id).ok().flatten()
         && current.credentials == account.credentials
     {
@@ -3186,7 +3194,7 @@ async fn sync_account_snapshot(
     store: &Arc<MailStore>,
     transport: &dyn MailTransport,
     account: &StoredAccount,
-) -> Result<usize, MailError> {
+) -> Result<(usize, Vec<Mail>), MailError> {
     let had_synced = account.has_synced == Some(true);
     let mut fetched = transport.sync_inbox(account, SYNC_FETCH_LIMIT).await?;
     let rules = store.list_rules()?;
@@ -3230,7 +3238,8 @@ async fn sync_account_snapshot(
         if settings.enabled && settings.validate().is_ok() {
             let cached = store.list_mails()?;
             let known = correspondents(&cached);
-            for id in fresh_ids {
+            let autopilot_ids = fresh_ids.clone();
+            for id in autopilot_ids {
                 let Some(mut current) = store.get_mail(&id)? else {
                     continue;
                 };
@@ -3254,8 +3263,17 @@ async fn sync_account_snapshot(
             }
         }
     }
+    let arrived = if had_synced {
+        fresh_ids
+            .into_iter()
+            .filter_map(|id| store.get_mail(&id).ok().flatten())
+            .filter(|mail| mail.account_id == account.account.id && mail.unread && !mail.archived)
+            .collect()
+    } else {
+        Vec::new()
+    };
     store.set_last_sync(now_ms())?;
-    Ok(fetched_count)
+    Ok((fetched_count, arrived))
 }
 
 fn sync_failure_for(error: &MailError) -> SyncFailure {
@@ -3472,7 +3490,8 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
-                | BackendEvent::UpdateCheckFinished(_) => {}
+                | BackendEvent::UpdateCheckFinished(_)
+                | BackendEvent::NewMailArrived(_) => {}
             }
         }
         assert!(saw_connect);
@@ -3595,7 +3614,8 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
-                | BackendEvent::UpdateCheckFinished(_) => {}
+                | BackendEvent::UpdateCheckFinished(_)
+                | BackendEvent::NewMailArrived(_) => {}
             }
         }
 
@@ -3854,7 +3874,8 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
-                | BackendEvent::UpdateCheckFinished(_) => {}
+                | BackendEvent::UpdateCheckFinished(_)
+                | BackendEvent::NewMailArrived(_) => {}
             }
         }
 
@@ -3925,7 +3946,8 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
-                | BackendEvent::UpdateCheckFinished(_) => {}
+                | BackendEvent::UpdateCheckFinished(_)
+                | BackendEvent::NewMailArrived(_) => {}
             }
         }
 
@@ -4171,7 +4193,8 @@ mod tests {
                 | BackendEvent::BackupImportFinished(_)
                 | BackendEvent::SecretReadyForClipboard { .. }
                 | BackendEvent::AgentGrantNotice(_)
-                | BackendEvent::UpdateCheckFinished(_) => {}
+                | BackendEvent::UpdateCheckFinished(_)
+                | BackendEvent::NewMailArrived(_) => {}
             }
         }
 
@@ -5310,9 +5333,10 @@ mod tests {
         let mut first_import = account.clone();
         first_import.has_synced = Some(false);
         let empty_transport = MockTransport::new();
-        sync_account_snapshot(&store, &empty_transport, &first_import)
+        let (_, first_arrived) = sync_account_snapshot(&store, &empty_transport, &first_import)
             .await
             .expect("first sync");
+        assert!(first_arrived.is_empty(), "first import never notifies");
         assert!(store.list_mails().expect("mails").is_empty());
 
         let mut low = Mail::new(
@@ -5332,9 +5356,11 @@ mod tests {
         low.reason = "Newsletter or promotion".into();
         low.unread = true;
         let incoming_transport = MockTransport::with_inbox(vec![low]);
-        sync_account_snapshot(&store, &incoming_transport, &account)
+        let (_, arrived) = sync_account_snapshot(&store, &incoming_transport, &account)
             .await
             .expect("second sync");
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].id, "fresh-low");
 
         let stored = store
             .get_mail("fresh-low")

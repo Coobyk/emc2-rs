@@ -50,6 +50,7 @@ pub enum SettingsSection {
     Accounts,
     Sorting,
     Compose,
+    Notifications,
     Privacy,
     Interaction,
     AiAgents,
@@ -738,6 +739,7 @@ impl Default for ShellPreferenceStore {
 #[derive(Clone, PartialEq)]
 struct ShellPreferenceSnapshot {
     theme: ThemeConfig,
+    notifications: emc2_core::NotificationPreferences,
     sidebar_open: bool,
     sidebar_folded: BTreeSet<String>,
     reading_layout: ReadingLayout,
@@ -978,6 +980,9 @@ pub struct AppToast {
     pub message: String,
     pub kind: ToastKind,
     pub undo_action: Option<UndoAction>,
+    pub mail_id: Option<String>,
+    pub created_ms: i64,
+    pub duration_ms: u32,
 }
 
 /// Correlates a fire-and-forget compose send with its durable backend
@@ -1285,6 +1290,7 @@ pub struct AppState {
     pub privacy_words: PrivacyWords,
     pub ai_sort: AiSortStatus,
     pub agent_grants: Vec<AgentGrantSummary>,
+    pub notified_missed_schedule_keys: BTreeSet<String>,
     pub backup_busy: bool,
     pub backup_notice: Option<String>,
     pub backup_error: Option<String>,
@@ -1296,6 +1302,7 @@ pub struct AppState {
     pub keep_running_in_tray: bool,
 
     pub theme: ThemeConfig,
+    pub notifications: emc2_core::NotificationPreferences,
     pub custom_theme_editor: Option<CustomThemeEditorState>,
     pub custom_theme_feedback: Option<String>,
     pub custom_theme_delete: Option<String>,
@@ -1459,6 +1466,7 @@ impl AppState {
             privacy_words: PrivacyWords::default(),
             ai_sort: AiSortStatus::default(),
             agent_grants: Vec::new(),
+            notified_missed_schedule_keys: BTreeSet::new(),
             backup_busy: false,
             backup_notice: None,
             backup_error: None,
@@ -1469,6 +1477,7 @@ impl AppState {
             legacy_import_summary: None,
             keep_running_in_tray: false,
             theme: ThemeConfig::default(),
+            notifications: emc2_core::NotificationPreferences::default(),
             custom_theme_editor: None,
             custom_theme_feedback: None,
             custom_theme_delete: None,
@@ -1544,6 +1553,7 @@ impl AppState {
     fn shell_preference_snapshot(&self) -> ShellPreferenceSnapshot {
         ShellPreferenceSnapshot {
             theme: self.theme.clone(),
+            notifications: self.notifications.clone(),
             sidebar_open: self.sidebar_open,
             sidebar_folded: self.sidebar_folded.clone(),
             reading_layout: self.reading_layout,
@@ -1604,6 +1614,12 @@ impl AppState {
             self.interaction = value;
         }
         self.interaction.opening_single_click = self.single_click_open;
+        if let Some(value) = store.get::<emc2_core::NotificationPreferences>("notifications") {
+            self.notifications = value.validated();
+            if self.notifications.sound == emc2_core::NotificationSound::Custom {
+                self.notifications.sound = emc2_core::NotificationSound::System;
+            }
+        }
         if let Some(value) = store.get::<String>("appearance") {
             self.theme.appearance = match value.as_str() {
                 "dark" => crate::theme::AppearanceMode::Dark,
@@ -1705,6 +1721,7 @@ impl AppState {
             },
         );
         put(&store, "interaction", &snapshot.interaction);
+        put(&store, "notifications", &snapshot.notifications);
         put(
             &store,
             "appearance",
@@ -2027,6 +2044,14 @@ impl AppState {
             self.apply_search_text(text, true);
             changed = true;
         }
+        let toast_count = self.toasts.len();
+        let wall_now_ms = self.now_ms();
+        self.toasts.retain(|toast| {
+            toast.kind == ToastKind::Error
+                || toast.duration_ms == 0
+                || wall_now_ms.saturating_sub(toast.created_ms) < i64::from(toast.duration_ms)
+        });
+        changed |= self.toasts.len() != toast_count;
         let before = self.navigation_location();
         self.sync_external_navigation();
         changed || self.navigation_location() != before
@@ -4227,13 +4252,38 @@ impl AppState {
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        if kind == ToastKind::Success && !self.notifications.confirmations {
+            return id;
+        }
         self.toasts.push(AppToast {
             id,
             message: message.into(),
             kind,
             undo_action,
+            mail_id: None,
+            created_ms: self.now_ms(),
+            duration_ms: self.notifications.duration_ms,
         });
         id
+    }
+
+    pub fn push_mail_toast(&mut self, mail: &Mail, privacy: bool) -> Option<u64> {
+        if !self.notifications.new_mail {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let message = emc2_core::mail_notice(mail.into(), &self.notifications, privacy);
+        self.toasts.push(AppToast {
+            id,
+            message,
+            kind: ToastKind::Info,
+            undo_action: None,
+            mail_id: Some(mail.id.clone()),
+            created_ms: self.now_ms(),
+            duration_ms: self.notifications.duration_ms,
+        });
+        Some(id)
     }
 
     fn next_local_id(&mut self, prefix: &str) -> String {

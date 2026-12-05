@@ -5,6 +5,7 @@ pub mod compose;
 pub mod dialogs;
 pub mod icons;
 pub mod mail_list;
+mod notifications;
 pub mod reader;
 pub mod settings;
 pub mod shell;
@@ -320,6 +321,7 @@ fn settings_overlay(
 
 pub fn run() {
     install_app_icon();
+    notifications::register_notifications();
     let (profile, origin) = command_line_profile();
     let _ = PROFILE.set(profile);
     let _ = PROFILE_ORIGIN.set(origin);
@@ -537,6 +539,12 @@ fn gmail_oauth_browser_open_failed(state: &mut AppState, error: impl std::fmt::D
 
 fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
     let mut shell_changed = state.poll_shell(time as f32);
+    for id in notifications::drain_notification_clicks() {
+        if state.notifications.open_mail && state.messages.iter().any(|mail| mail.id == id) {
+            state.open_mail(&id);
+            shell_changed = true;
+        }
+    }
     shell_changed |= state.persist_shell_preferences_if_changed();
     let commands = state.drain_pending_commands();
     let Some((failed, events, snapshot)) = with_backend(|bridge| {
@@ -659,6 +667,11 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             state.syncing = true;
             state.status_note = Some("Syncing mail…".into());
         }
+        BackendEvent::NewMailArrived(mails) => {
+            for mail in &mails {
+                notifications::notify_new_mail(state, mail);
+            }
+        }
         BackendEvent::SyncFinished {
             accounts,
             messages,
@@ -720,6 +733,14 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             }
         },
         BackendEvent::OutboxUpdated(outbox) => {
+            let newly_missed = notifications::track_newly_missed_schedules(
+                &outbox,
+                state.now_ms(),
+                &mut state.notified_missed_schedule_keys,
+            );
+            if newly_missed > 0 {
+                let _ = notifications::post_missed_schedule(&state.notifications, newly_missed);
+            }
             if state.outbox != outbox {
                 state.reconcile_canonical_outbox(outbox);
             }
@@ -856,6 +877,9 @@ fn push_backend_toast(state: &mut AppState, kind: ToastKind, message: String) {
         message,
         kind,
         undo_action: None,
+        mail_id: None,
+        created_ms: state.now_ms(),
+        duration_ms: state.notifications.duration_ms,
     });
 }
 

@@ -119,6 +119,14 @@ still require current test receipts before being claimed for a change:
   only lowest-relevance automated mail in explicitly enabled non-Primary
   categories, protects pinned/important/security/ruled/correspondent mail,
   and changes only reversible local handled state.
+- Notification preferences are implemented in Rust. In-app new-mail notices
+  and action confirmations can be disabled independently; notice position and
+  duration are configurable, errors remain until dismissed, zero-duration
+  notices remain visible, and sender/subject/preview content is privacy-safe,
+  sanitized and truncated. Desktop posting uses `rune-notify` for fresh unread
+  non-archived mail after the first import, click-to-open selects locally
+  cached mail when enabled, and newly missed held schedules emit one grouped
+  content-free desktop notice per missed occurrence batch.
 - Search is exact-first, supports phrases/fields/exclusions, folds Latin
   diacritics and uses the one-Damerau typo fallback only for eligible plain
   words after exact matching fails.
@@ -146,6 +154,11 @@ still require current test receipts before being claimed for a change:
 The Rust shell deliberately surfaces some incomplete integrations instead of
 pretending parity:
 
+- Custom notification audio files and in-app sound playback are not
+  implemented in the native shell. The original Custom audio choice is
+  disabled; System default and Off are implemented. Desktop notification clicks
+  can open locally cached mail, but platform window activation/focus behavior
+  is not yet exact.
 - Settings → Backup has no scheduled or automatic backups; export and import
   are manual only, and the wired UI flow is covered by synthetic tests rather
   than an installed or real-account verification.
