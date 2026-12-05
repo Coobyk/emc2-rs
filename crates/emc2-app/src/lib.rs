@@ -14,7 +14,7 @@ pub mod theme;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use backend::{BackendBridge, BackendEvent, ProfileConfig, StateSnapshot, default_profile_dir};
@@ -30,7 +30,6 @@ static PROFILE: OnceLock<ProfileConfig> = OnceLock::new();
 static BACKEND: Mutex<Option<BackendBridge>> = Mutex::new(None);
 static NEXT_NOTICE_ID: AtomicU64 = AtomicU64::new(1 << 62);
 static TRAY: Mutex<Option<rune::Tray>> = Mutex::new(None);
-static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static PROFILE_ORIGIN: OnceLock<ProfileOrigin> = OnceLock::new();
 
 pub(crate) fn active_profile_dir() -> Option<PathBuf> {
@@ -351,19 +350,14 @@ pub fn run() {
         .on_open_url(open_app_url);
     notifications::install_app_handle(app.handle());
     notifications::register_notifications();
-    if !headless_requested() {
+    if !headless_requested() && !cfg!(target_os = "macos") {
         install_tray(&app);
     }
     app.run();
 }
 
-fn emc2_close_request(state: &mut AppState, tx: &mut Tx) -> CloseResponse {
-    if state.keep_running_in_tray && TRAY_AVAILABLE.load(Ordering::Relaxed) {
-        CloseResponse::Close
-    } else {
-        tx.quit();
-        CloseResponse::Defer
-    }
+fn emc2_close_request(_state: &mut AppState, _tx: &mut Tx) -> CloseResponse {
+    CloseResponse::Close
 }
 
 fn tray_menu() -> Vec<rune::TrayItem> {
@@ -391,7 +385,6 @@ fn install_tray(app: &rune::App<AppState>) {
         _ => {}
     }) {
         Ok(tray) => {
-            TRAY_AVAILABLE.store(true, Ordering::Relaxed);
             if let Ok(mut slot) = TRAY.lock() {
                 *slot = Some(tray);
             }

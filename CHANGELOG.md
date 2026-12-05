@@ -38,6 +38,7 @@ unversioned history without treating it as a release record.
 - Theme choice cards now use the settings-specific compact preview dimensions, eight-point spacing, padded radio frames and accent-soft selected treatment from the Electron settings stylesheet.
 - Accent choices now use the Electron radio semantics, compact circular swatches, spacing, label and two-part selected ring.
 - Reading-pane layout choices now include the Electron split/full mockup glyphs, compact segmented styling and wrapping radio keyboard selection.
+- Closing the native window now always keeps the app running in the background like the Electron shell; macOS has no status-bar tray, while Windows/Linux use the tray only to reopen or explicitly quit. The non-original tray toggle was removed, and accent choices now include Pink in the original order.
 - Theme-library editing, duplication, export and deletion now operate on the selected custom theme instead of duplicating every saved theme in a separate list.
 - Notification sanitization now applies the original UTF-16 code-unit truncation limits, including astral-character edge behavior.
 - Custom theme creation, editing, import and deletion now use modal dialogs with selected-theme actions inside the main theme group, matching the Electron interaction structure.

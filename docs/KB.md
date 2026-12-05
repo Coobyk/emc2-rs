@@ -200,9 +200,9 @@ pretending parity:
   stays manual.
 - There is no signed or notarized
   installer, no automatic release publication, and no browser target, phone
-  pairing target or Node CLI for the Rust client. The system-tray
-  keep-running-on-close option is best-effort and quits cleanly when no tray
-  host is available.
+  pairing target or Node CLI for the Rust client. Closing the window keeps the
+  app running in the background like the Electron shell; the Windows/Linux tray
+  reopens it or quits explicitly, while macOS has no status-bar tray.
 - Startup migrates the legacy “Aggregate Mail” profile once before opening the
   default encrypted profile, using the same no-overwrite carried-entry contract;
   explicit profiles are not migrated. Nested Electron `mail/` layout contents are

@@ -757,7 +757,6 @@ struct ShellPreferenceSnapshot {
     keyboard_shortcuts_enabled: bool,
     reader_toolbar_mode: ReaderToolbarMode,
     interaction: InteractionPreferences,
-    keep_running_in_tray: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1352,7 +1351,6 @@ pub struct AppState {
     pub key_source_label: String,
     pub profile_mode_label: String,
     pub legacy_import_summary: Option<String>,
-    pub keep_running_in_tray: bool,
 
     pub theme: ThemeConfig,
     pub notifications: emc2_core::NotificationPreferences,
@@ -1539,7 +1537,6 @@ impl AppState {
             key_source_label: "Demo synthetic data".into(),
             profile_mode_label: "Demo profile".into(),
             legacy_import_summary: None,
-            keep_running_in_tray: false,
             theme: ThemeConfig::default(),
             notifications: emc2_core::NotificationPreferences::default(),
             custom_notification_sound: false,
@@ -1635,7 +1632,6 @@ impl AppState {
             keyboard_shortcuts_enabled: self.keyboard_shortcuts_enabled,
             reader_toolbar_mode: self.reader_toolbar_mode,
             interaction: self.interaction.clone(),
-            keep_running_in_tray: self.keep_running_in_tray,
         }
     }
 
@@ -1749,9 +1745,6 @@ impl AppState {
         if let Some(value) = store.get::<f32>("window-opacity") {
             self.theme.window_opacity = value.clamp(0.0, 1.0);
         }
-        if let Some(value) = store.get::<bool>("keep-running-in-tray") {
-            self.keep_running_in_tray = value;
-        }
     }
 
     pub fn notification_delivery_changed(&self) -> bool {
@@ -1836,11 +1829,6 @@ impl AppState {
             },
         );
         put(&store, "window-opacity", &snapshot.theme.window_opacity);
-        put(
-            &store,
-            "keep-running-in-tray",
-            &snapshot.keep_running_in_tray,
-        );
         self.saved_preferences = Some(snapshot);
         true
     }
@@ -5395,7 +5383,6 @@ mod tests {
         state.theme.accent = crate::theme::AccentChoice::Orange;
         state.theme.backdrop = crate::theme::BackdropMode::Subtle;
         state.theme.window_opacity = 0.42;
-        state.keep_running_in_tray = true;
         assert!(state.persist_shell_preferences_if_changed());
 
         let mut restored = AppState::empty();
@@ -5410,7 +5397,6 @@ mod tests {
         assert_eq!(restored.theme.accent, crate::theme::AccentChoice::Orange);
         assert_eq!(restored.theme.backdrop, crate::theme::BackdropMode::Subtle);
         assert_eq!(restored.theme.window_opacity, 0.42);
-        assert!(restored.keep_running_in_tray);
     }
 
     #[test]

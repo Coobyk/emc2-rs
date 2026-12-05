@@ -222,12 +222,13 @@ fn theme_chooser(state: &AppState, theme: &Emc2Theme) -> El {
         .child(choices)
 }
 
-const ACCENT_ORDER: [AccentChoice; 6] = [
+const ACCENT_ORDER: [AccentChoice; 7] = [
+    AccentChoice::Energy,
     AccentChoice::Blue,
     AccentChoice::Purple,
+    AccentChoice::Pink,
     AccentChoice::Orange,
     AccentChoice::Green,
-    AccentChoice::Energy,
     AccentChoice::Graphite,
 ];
 
@@ -399,10 +400,7 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         FrameInset::Inset => 0,
         FrameInset::Flush => 1,
     };
-    let mut accent_choices = ACCENT_ORDER.to_vec();
-    if state.theme.accent == AccentChoice::Pink {
-        accent_choices.insert(2, AccentChoice::Pink);
-    }
+    let accent_choices = ACCENT_ORDER;
     let mut accents = row()
         .key("accent-swatches")
         .gap(10.0)
@@ -585,25 +583,6 @@ pub(crate) fn appearance_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
             ],
         ))
         .child(card(
-            "appearance-window-card",
-            theme,
-            "Window & background",
-            "",
-            vec![setting_row(
-                "keep-running-in-tray-row",
-                theme,
-                "Keep running in system tray on close",
-                "Closing the window hides Emc² in the system tray when the OS tray host supports it; otherwise the app quits cleanly.",
-                switch_control(
-                    kit,
-                    "keep-running-in-tray-switch",
-                    "Keep running in system tray on close",
-                    state.keep_running_in_tray,
-                    |s| s.keep_running_in_tray = !s.keep_running_in_tray,
-                ),
-            )],
-        ))
-        .child(card(
             "appearance-type-card",
             theme,
             "Text and motion",
@@ -742,6 +721,7 @@ mod tests {
             "accent-swatch-Orange",
             "accent-swatch-Green",
             "accent-swatch-Energy",
+            "accent-swatch-Pink",
             "accent-swatch-Graphite",
             "appearance-layout-card",
             "reading-layout-control",
@@ -749,9 +729,6 @@ mod tests {
             "frame-inset-control",
             "backdrop-control",
             "window-opacity",
-            "appearance-window-card",
-            "keep-running-in-tray-row",
-            "keep-running-in-tray-switch",
             "appearance-type-card",
             "font-scale",
             "reduced-motion-switch",
@@ -780,9 +757,6 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("Not every appearance option persists"))
         );
-        assert!(texts.iter().any(|text| {
-            text.contains("hides Emc² in the system tray when the OS tray host supports it")
-        }));
     }
 
     #[test]
@@ -993,23 +967,5 @@ mod tests {
         let id = theme.id.clone();
         assert_eq!(restored.theme.custom_themes, vec![theme]);
         assert_eq!(restored.theme.selected_custom_theme, Some(id));
-    }
-
-    #[test]
-    fn tray_switch_toggles_state_included_in_shell_preferences() {
-        let store = ShellPreferenceStore::memory();
-        let mut state = AppState::demo();
-        state.install_shell_preferences(store.clone());
-        let mut rt = runtime_with_state(state);
-        rt.frame(0.0);
-        assert!(!rt.state.keep_running_in_tray);
-
-        click_key(&mut rt, "keep-running-in-tray-switch");
-        assert!(rt.state.keep_running_in_tray);
-        assert!(rt.state.persist_shell_preferences_if_changed());
-
-        let mut restored = AppState::empty();
-        restored.install_shell_preferences(store);
-        assert!(restored.keep_running_in_tray);
     }
 }
