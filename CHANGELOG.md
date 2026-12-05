@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Stale cached Google Calendar events now remain visible while their stale-cache warning is shown, matching the Electron fallback instead of disappearing after a failed refresh.
 - Archived Gmail and IMAP mail can now be restored to the inbox through provider-backed moves/label restoration instead of refusing the action; local restoration is committed only after the provider succeeds and cached mailbox identity is cleared like Electron.
 - Gmail custom labels now synchronize into encrypted local state, use their account-specific display names in the reader, and can be edited from a Gmail-label dialog. Label writes validate Gmail account ownership and cached custom-label membership, remove stale custom labels through the provider with the original 100-removal bound, and locally apply only the provider-confirmed label set. The mail list also exposes an account-scoped Gmail label filter.
 - Local calendar events can now be created on Google with attendee notification and Meet conference creation. The port persists a deterministic operation before the external insert, blocks changed or repeated inputs, requires explicit reconciliation after uncertain outcomes, validates Google’s returned event, and updates only cached encrypted calendar windows.

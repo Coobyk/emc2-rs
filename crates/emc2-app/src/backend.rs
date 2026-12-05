@@ -1535,9 +1535,7 @@ fn capture_state_snapshot(
     let calendar_operations: Vec<emc2_core::CalendarOperation> =
         store.list_records("calendarOperation").ok()?;
     for window in &google_calendar_windows {
-        if !window.stale {
-            calendar_events.extend(window.events.iter().cloned());
-        }
+        calendar_events.extend(window.events.iter().cloned());
     }
     calendar_events.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
     Some(StateSnapshot {
@@ -6992,6 +6990,38 @@ mod tests {
                 .expect("read source")
                 .is_some(),
             "refused cancellation must not mutate the source draft"
+        );
+    }
+
+    #[test]
+    fn snapshot_retains_stale_google_window_events() {
+        let (store, _dir) = synthetic_store("stale-google-window-events");
+        let mut event = store.list_calendar_events().expect("events")[0].clone();
+        event.id = "stale-google-event".into();
+        event.source = emc2_core::CalendarEventSource::Google;
+        let window = emc2_core::GoogleCalendarWindow {
+            account_id: "acct-work".into(),
+            from: "2026-01-01".into(),
+            to: "2026-02-01".into(),
+            events: vec![event],
+            synced_at: now_ms(),
+            stale: true,
+            error: None,
+        };
+        store
+            .put_record(
+                "googleCalendarWindow",
+                &emc2_core::google_calendar_window_id("acct-work", "2026-01-01", "2026-02-01"),
+                &window,
+            )
+            .expect("save window");
+        let snapshot = capture_state_snapshot(&store, None).expect("snapshot");
+        assert!(
+            snapshot
+                .calendar_events
+                .iter()
+                .any(|event| event.id == "stale-google-event"),
+            "stale cached Google events should remain visible with their stale warning"
         );
     }
 
