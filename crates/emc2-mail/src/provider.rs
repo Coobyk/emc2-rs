@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
-use emc2_core::{DraftAttachment, DraftContent, Mail, Provider, StoredAccount};
+use emc2_core::{
+    DraftAttachment, DraftContent, GmailLabel, GmailLabelType, Mail, Provider, StoredAccount,
+};
 use lettre::address::{Address, Envelope};
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -577,6 +579,12 @@ pub trait MailTransport: Send + Sync {
             Ok(())
         })
     }
+    fn sync_labels<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+    ) -> BoxFuture<'a, MailResult<Vec<GmailLabel>>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -593,6 +601,19 @@ pub trait MailTransport: Send + Sync {
         account: &'a StoredAccount,
         mail: &'a Mail,
     ) -> BoxFuture<'a, MailResult<()>>;
+    fn update_labels_remote<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _mail: &'a Mail,
+        _label_ids: &'a [String],
+        _custom_ids: &'a [String],
+    ) -> BoxFuture<'a, MailResult<Vec<String>>> {
+        Box::pin(async move {
+            Err(MailError::Unavailable(
+                "Custom Gmail label mutation requires a Gmail provider.".into(),
+            ))
+        })
+    }
     fn send_message<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1554,6 +1575,50 @@ impl MailTransport for GmailTransport {
             Ok(output)
         })
     }
+    fn sync_labels<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+    ) -> BoxFuture<'a, MailResult<Vec<GmailLabel>>> {
+        Box::pin(async move {
+            #[derive(Deserialize)]
+            struct LabelList {
+                labels: Option<Vec<GmailApiLabel>>,
+            }
+            #[derive(Deserialize)]
+            struct GmailApiLabel {
+                id: Option<String>,
+                name: Option<String>,
+                #[serde(rename = "type")]
+                label_type: Option<String>,
+            }
+            let token = self.access_token(account).await?;
+            let list: LabelList = self
+                .get_json(
+                    &token,
+                    "https://gmail.googleapis.com/gmail/v1/users/me/labels".into(),
+                )
+                .await?;
+            Ok(list
+                .labels
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|label| {
+                    let label_type = match label.label_type.as_deref() {
+                        Some("user") => GmailLabelType::User,
+                        Some("system") => GmailLabelType::System,
+                        _ => return None,
+                    };
+                    Some(GmailLabel {
+                        id: label.id?,
+                        account_id: account.account.id.clone(),
+                        name: label.name?,
+                        label_type,
+                    })
+                })
+                .collect())
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1582,6 +1647,67 @@ impl MailTransport for GmailTransport {
     ) -> BoxFuture<'a, MailResult<()>> {
         Box::pin(async move { self.modify(account, mail, &["TRASH"], &["INBOX"]).await })
     }
+    fn update_labels_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        label_ids: &'a [String],
+        custom_ids: &'a [String],
+    ) -> BoxFuture<'a, MailResult<Vec<String>>> {
+        Box::pin(async move {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LabelMetadata {
+                id: Option<String>,
+                label_ids: Option<Vec<String>>,
+            }
+            let token = self.access_token(account).await?;
+            let current: LabelMetadata = self
+                .get_json(
+                    &token,
+                    format!(
+                        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=metadata&fields=labelIds",
+                        mail.remote_id
+                    ),
+                )
+                .await?;
+            let remove: Vec<String> = current
+                .label_ids
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| {
+                    custom_ids.iter().any(|custom| custom == id) && !label_ids.contains(id)
+                })
+                .collect();
+            if remove.len() > 100 {
+                return Err(MailError::rejected(
+                    "Too many labels to remove at once. Update this message in Gmail.",
+                ));
+            }
+            let response = self
+                .client
+                .post(format!(
+                    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/modify",
+                    mail.remote_id
+                ))
+                .bearer_auth(token)
+                .json(&serde_json::json!({"addLabelIds":label_ids,"removeLabelIds":remove}))
+                .send()
+                .await
+                .map_err(MailError::transport)?;
+            if !response.status().is_success() {
+                return Err(Self::api_error(response.status(), "modify"));
+            }
+            let result: LabelMetadata = response.json().await.map_err(MailError::transport)?;
+            if result.id.as_deref() != Some(mail.remote_id.as_str()) {
+                return Err(MailError::rejected(
+                    "Gmail did not confirm the labels. Sync and try again.",
+                ));
+            }
+            Ok(result.label_ids.unwrap_or_default())
+        })
+    }
+
     fn send_message<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1652,6 +1778,18 @@ impl MailTransport for LiveTransport {
         })
     }
 
+    fn sync_labels<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+    ) -> BoxFuture<'a, MailResult<Vec<GmailLabel>>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => inner.sync_labels(account).await,
+                Self::Imap(inner) => inner.sync_labels(account).await,
+            }
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1689,6 +1827,29 @@ impl MailTransport for LiveTransport {
             }
         })
     }
+    fn update_labels_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        label_ids: &'a [String],
+        custom_ids: &'a [String],
+    ) -> BoxFuture<'a, MailResult<Vec<String>>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => {
+                    inner
+                        .update_labels_remote(account, mail, label_ids, custom_ids)
+                        .await
+                }
+                Self::Imap(inner) => {
+                    inner
+                        .update_labels_remote(account, mail, label_ids, custom_ids)
+                        .await
+                }
+            }
+        })
+    }
+
     fn send_message<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1839,6 +2000,27 @@ impl MailTransport for MockTransport {
             Ok(())
         })
     }
+    fn update_labels_remote<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        mail: &'a Mail,
+        label_ids: &'a [String],
+        _custom_ids: &'a [String],
+    ) -> BoxFuture<'a, MailResult<Vec<String>>> {
+        Box::pin(async move {
+            let mut labels = label_ids.to_vec();
+            if mail.unread {
+                labels.push("UNREAD".into());
+            }
+            if !mail.archived {
+                labels.push("INBOX".into());
+            }
+            labels.sort();
+            labels.dedup();
+            Ok(labels)
+        })
+    }
+
     fn send_message<'a>(
         &'a self,
         account: &'a StoredAccount,

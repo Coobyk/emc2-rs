@@ -1025,6 +1025,7 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     }
     state.accounts = snapshot.accounts;
     state.messages = snapshot.messages;
+    state.labels = snapshot.labels;
     state.reconcile_canonical_drafts(snapshot.drafts);
     state.reconcile_canonical_outbox(snapshot.outbox);
     state.rules = snapshot.rules;

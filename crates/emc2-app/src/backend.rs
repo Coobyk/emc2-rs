@@ -492,6 +492,7 @@ impl MailTransport for ProviderDispatch {
 pub(crate) struct StateSnapshot {
     pub accounts: Vec<Account>,
     pub messages: Vec<Mail>,
+    pub labels: Vec<emc2_core::GmailLabel>,
     pub drafts: Vec<Draft>,
     pub outbox: Vec<OutboxStatus>,
     pub draft_id_aliases: BTreeMap<(String, String), String>,
@@ -560,6 +561,31 @@ impl MailTransport for SerializingTransport {
         Box::pin(async move {
             let _permit = self.gate.lock().await;
             self.inner.validate_account(account).await
+        })
+    }
+
+    fn sync_labels<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<Vec<emc2_core::GmailLabel>>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.sync_labels(account).await
+        })
+    }
+
+    fn update_labels_remote<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        label_ids: &'a [String],
+        custom_ids: &'a [String],
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<Vec<String>>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner
+                .update_labels_remote(account, mail, label_ids, custom_ids)
+                .await
         })
     }
 
@@ -1511,6 +1537,7 @@ fn capture_state_snapshot(
             .map(|stored| stored.account)
             .collect(),
         messages: store.list_mails().ok()?,
+        labels: store.list_labels().ok()?,
         drafts: store.list_records(KIND_DRAFT).ok()?,
         outbox: store.outbox_statuses().ok()?,
         draft_id_aliases: BTreeMap::new(),
@@ -1964,9 +1991,9 @@ impl BackendWorker {
             ));
         }
         let labels_changed = before.label_ids != requested.label_ids;
-        if labels_changed && !unread_changed && !archive_changed {
+        if labels_changed && (unread_changed || archive_changed) {
             return Err(BackendError(
-                "Custom Gmail label mutation requires a provider label transport adapter; no local state was changed.".into(),
+                "Change labels separately from read or archive actions.".into(),
             ));
         }
         if let Some(until) = requested.snoozed_until {
@@ -1994,6 +2021,43 @@ impl BackendWorker {
             .store
             .get_account(&before.account_id)?
             .ok_or_else(|| BackendError("Account not found.".into()))?;
+        let mut provider_label_ids = None;
+        if labels_changed {
+            if account.account.provider != emc2_core::Provider::Gmail {
+                return Err(BackendError(
+                    "Labels are only supported for Gmail accounts.".into(),
+                ));
+            }
+            let custom_ids: Vec<String> = self
+                .store
+                .list_labels()?
+                .into_iter()
+                .filter(|label| {
+                    label.account_id == account.account.id
+                        && label.label_type == emc2_core::GmailLabelType::User
+                })
+                .map(|label| label.id)
+                .collect();
+            let requested_ids: Vec<String> = requested.label_ids.clone().unwrap_or_default();
+            if requested_ids
+                .iter()
+                .any(|label_id| !custom_ids.contains(label_id))
+            {
+                return Err(BackendError(
+                    "Choose custom labels from this Gmail account. Sync if a label is missing."
+                        .into(),
+                ));
+            }
+            let mut deduped = requested_ids;
+            deduped.sort();
+            deduped.dedup();
+            provider_label_ids = Some(
+                self.service
+                    .transport()
+                    .update_labels_remote(&account, &before, &deduped, &custom_ids)
+                    .await?,
+            );
+        }
         // The worker queue serializes UI commands, and SerializingTransport
         // extends the same ordering to MCP users of this MailService.
         if unread_changed {
@@ -2032,6 +2096,11 @@ impl BackendWorker {
             if let Some(labels) = updated.label_ids.as_mut() {
                 labels.retain(|label| label != "INBOX");
             }
+        }
+        if let Some(label_ids) = provider_label_ids {
+            updated.unread = label_ids.iter().any(|label| label == "UNREAD");
+            updated.archived = !label_ids.iter().any(|label| label == "INBOX");
+            updated.label_ids = Some(label_ids);
         }
         if before.pinned != requested.pinned {
             updated.pinned = requested.pinned;
@@ -4658,6 +4727,8 @@ async fn sync_account_snapshot(
     account: &StoredAccount,
 ) -> Result<(usize, Vec<Mail>), MailError> {
     let had_synced = account.has_synced == Some(true);
+    let labels = transport.sync_labels(account).await?;
+    store.replace_account_labels(&account.account.id, &labels)?;
     let mut fetched = transport.sync_inbox(account, SYNC_FETCH_LIMIT).await?;
     let rules = store.list_rules()?;
     let ai_config = ai_sort_config(store);
@@ -6900,6 +6971,41 @@ mod tests {
                 .expect("read source")
                 .is_some(),
             "refused cancellation must not mutate the source draft"
+        );
+    }
+
+    #[test]
+    fn gmail_label_update_commits_provider_labels() {
+        let (store, dir) = synthetic_store("gmail-label-update");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| mail.id == "work-002")
+            .expect("gmail mail");
+        mail.label_ids = Some(vec!["label-clients".into()]);
+        bridge
+            .send(BackendCommand::SaveMail(mail.clone()))
+            .expect("save command accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mail.id)
+                    .expect("read mail")
+                    .expect("mail exists")
+                    .label_ids
+                    .as_deref()
+                    .is_some_and(|labels| {
+                        labels.contains(&"label-clients".to_string())
+                            && labels.contains(&"INBOX".to_string())
+                    })
+            },
+            "label update did not commit",
         );
     }
 

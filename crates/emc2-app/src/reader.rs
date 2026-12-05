@@ -11,7 +11,7 @@ use rune::{
     Align, Color, El, FileDialogOptions, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
     hairline, icon, rich, row, text,
 };
-use rune_kit::Kit;
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::compose;
 use crate::icons;
@@ -841,7 +841,7 @@ fn expanded_message(
     if let Some(attachments) = mail.attachments.as_ref().filter(|items| !items.is_empty()) {
         details = details.child(attachment_list(theme, attachments));
     }
-    if selected && let Some(labels) = provider_label_chips(state, theme, mail) {
+    if selected && let Some(labels) = provider_label_chips(state, theme, kit, mail) {
         details = details.child(labels);
     }
     if let Some(inline) = compose::view_inline_reply(state, theme, kit, &mail.id) {
@@ -1662,7 +1662,7 @@ fn natural_label_text(id: &str) -> String {
         .join(" ")
 }
 
-fn provider_label_chips(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Option<El> {
+fn provider_label_chips(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> Option<El> {
     let account = state
         .accounts
         .iter()
@@ -1676,7 +1676,14 @@ fn provider_label_chips(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Opt
         if id.is_empty() || GMAIL_SYSTEM_LABELS.contains(&id) {
             continue;
         }
-        let shown = state.display_text(&natural_label_text(id), Some(mail));
+        let fallback = natural_label_text(id);
+        let name = state
+            .labels
+            .iter()
+            .find(|label| label.account_id == mail.account_id && label.id == id)
+            .map(|label| label.name.as_str())
+            .unwrap_or(fallback.as_str());
+        let shown = state.display_text(name, Some(mail));
         if !labels.contains(&shown) {
             labels.push(shown);
         }
@@ -1699,6 +1706,17 @@ fn provider_label_chips(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Opt
             chips = chips.child(chip(theme, &label, theme.hover, theme.text_secondary));
         }
     }
+    let edit_id = mail.id.clone();
+    chips = chips.child(
+        Button::new("Edit labels")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(move |state: &mut AppState| {
+                state.dialog = Some(DialogKind::GmailLabels(edit_id.clone()));
+            })
+            .build(kit)
+            .key(format!("edit-labels-{}", mail.id)),
+    );
     Some(chips)
 }
 
@@ -3795,10 +3813,10 @@ mod tests {
     }
 
     #[test]
-    fn gmail_kebab_labels_display_as_natural_text() {
+    fn gmail_labels_display_synced_custom_names() {
         let runtime = runtime_with("work-001");
         let text = visible_text(&runtime);
-        assert!(text.contains("label clients"), "{text}");
+        assert!(text.contains("Clients"), "{text}");
         assert!(
             !text.lines().any(|line| line.trim() == "label-clients"),
             "{text}"

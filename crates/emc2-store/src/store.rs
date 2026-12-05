@@ -916,6 +916,30 @@ impl MailStore {
         self.list_records(KIND_LABEL)
     }
 
+    pub fn replace_account_labels(
+        &self,
+        account_id: &str,
+        labels: &[GmailLabel],
+    ) -> Result<(), StoreError> {
+        self.with_transaction(|session| {
+            for old in session.list_records::<GmailLabel>(KIND_LABEL)? {
+                if old.account_id == account_id
+                    && !labels
+                        .iter()
+                        .any(|label| label.account_id == account_id && label.id == old.id)
+                {
+                    session.delete_record(KIND_LABEL, &label_key(account_id, &old.id))?;
+                }
+            }
+            for label in labels {
+                if label.account_id == account_id {
+                    session.put_record(KIND_LABEL, &label_key(account_id, &label.id), label)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     // Drafts
 
     pub fn create_draft(

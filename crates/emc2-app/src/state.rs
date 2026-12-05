@@ -1062,6 +1062,7 @@ pub enum DialogKind {
     Shortcuts,
     UnsubscribeReview(String),
     ReaderMoreMenu(String),
+    GmailLabels(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1459,6 +1460,7 @@ pub struct AppState {
 
     pub accounts: Vec<Account>,
     pub messages: Vec<Mail>,
+    pub labels: Vec<emc2_core::GmailLabel>,
     pub drafts: Vec<Draft>,
     pub outbox: Vec<OutboxStatus>,
     pub rules: Vec<Rule>,
@@ -1593,6 +1595,7 @@ impl AppState {
         let mut state = Self::empty();
         state.accounts = dataset.accounts;
         state.messages = dataset.messages;
+        state.labels = dataset.labels;
         state.drafts = dataset.drafts;
         state.outbox = dataset
             .outbox
@@ -1651,6 +1654,7 @@ impl AppState {
             agent_grant_name: TextEdit::new(""),
             accounts: Vec::new(),
             messages: Vec::new(),
+            labels: Vec::new(),
             drafts: Vec::new(),
             outbox: Vec::new(),
             rules: Vec::new(),

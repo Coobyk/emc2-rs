@@ -11,7 +11,7 @@ use rune_kit::{
     TextArea, TextInput,
 };
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::compose;
 use crate::icons;
@@ -53,6 +53,7 @@ thread_local! {
     static TEACH_UI: RefCell<TeachUiState> = RefCell::new(TeachUiState::default());
     static UNSUBSCRIBE_REVEALED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static UNSUBSCRIBE_PRIVACY_WAS_ON: RefCell<bool> = const { RefCell::new(false) };
+    static GMAIL_LABEL_SELECTIONS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
 }
 
 fn close_dialog(s: &mut AppState) {
@@ -74,6 +75,10 @@ fn close_dialog(s: &mut AppState) {
         TEACH_UI.with(|ui| *ui.borrow_mut() = TeachUiState::default());
         s.command_palette_edit.replace_text("");
         s.command_palette_edit.focused = false;
+    }
+    if let Some(DialogKind::GmailLabels(mail_id)) = &s.dialog {
+        let mail_id = mail_id.clone();
+        GMAIL_LABEL_SELECTIONS.with(|selections| selections.borrow_mut().remove(&mail_id));
     }
     s.dialog = None;
     s.command_palette_edit.focused = false;
@@ -3230,6 +3235,122 @@ fn disconnect_dialog(account_id: &str, state: &AppState, theme: &Emc2Theme, kit:
     )
 }
 
+fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let Some(mail) = state.messages.iter().find(|mail| mail.id == mail_id) else {
+        return dialog_frame(
+            "gmail-labels-dialog",
+            "Gmail labels",
+            480.0,
+            theme,
+            kit,
+            col().padding(16.0).child(
+                text("This email is no longer cached.")
+                    .font(kit.ty.text_small)
+                    .color(theme.text_secondary),
+            ),
+        );
+    };
+    let custom: Vec<_> = state
+        .labels
+        .iter()
+        .filter(|label| {
+            label.account_id == mail.account_id
+                && label.label_type == emc2_core::GmailLabelType::User
+        })
+        .collect();
+    GMAIL_LABEL_SELECTIONS.with(|selections| {
+        selections
+            .borrow_mut()
+            .entry(mail_id.to_string())
+            .or_insert_with(|| {
+                mail.label_ids
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|id| custom.iter().any(|label| label.id == **id))
+                    .cloned()
+                    .collect()
+            });
+    });
+    let mut list = col().key("gmail-labels-list").w_full().gap(4.0);
+    if custom.is_empty() {
+        list = list.child(
+            text("No custom labels are cached for this Gmail account. Sync the account first.")
+                .font(kit.ty.text_small)
+                .color(theme.text_secondary),
+        );
+    } else {
+        for label in custom {
+            let label_id = label.id.clone();
+            let mail_key = mail_id.to_string();
+            let checked = GMAIL_LABEL_SELECTIONS.with(|selections| {
+                selections
+                    .borrow()
+                    .get(&mail_key)
+                    .is_some_and(|ids| ids.contains(&label_id))
+            });
+            let toggle_id = label.id.clone();
+            let toggle_mail = mail_id.to_string();
+            list = list.child(
+                row()
+                    .key(format!("gmail-label-row-{}", label.id))
+                    .w_full()
+                    .child(
+                        Checkbox::new(checked)
+                            .label(state.display_text(&label.name, Some(mail)))
+                            .on_toggle(move |_s: &mut AppState| {
+                                GMAIL_LABEL_SELECTIONS.with(|selections| {
+                                    let mut selections = selections.borrow_mut();
+                                    let ids = selections.entry(toggle_mail.clone()).or_default();
+                                    if ids.contains(&toggle_id) {
+                                        ids.retain(|id| id != &toggle_id);
+                                    } else {
+                                        ids.push(toggle_id.clone());
+                                        ids.sort();
+                                    }
+                                });
+                            })
+                            .build(kit)
+                            .key(format!("gmail-label-{}", label_id)),
+                    ),
+            );
+        }
+    }
+    let save_mail_id = mail_id.to_string();
+    let body = col().w_full().padding(16.0).gap(14.0).child(list).child(
+        row()
+            .w_full()
+            .center_y()
+            .child(rune::spacer())
+            .child(text_button(
+                "Save labels",
+                "save-gmail-labels",
+                kit,
+                ButtonVariant::Submit,
+                move |s: &mut AppState| {
+                    let selected = GMAIL_LABEL_SELECTIONS
+                        .with(|selections| selections.borrow().get(&save_mail_id).cloned())
+                        .unwrap_or_default();
+                    if let Some(index) = s.messages.iter().position(|mail| mail.id == save_mail_id)
+                    {
+                        let mut saved = s.messages[index].clone();
+                        saved.label_ids = Some(selected);
+                        s.pending_commands.push(BackendCommand::SaveMail(saved));
+                    }
+                    close_dialog(s);
+                },
+            )),
+    );
+    dialog_frame(
+        "gmail-labels-dialog",
+        "Gmail labels",
+        480.0,
+        theme,
+        kit,
+        body,
+    )
+}
+
 pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> {
     let mut overlays = Vec::new();
     if let Some(composer) = compose::view_composer_overlay(state, theme, kit) {
@@ -3250,6 +3371,7 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
                 unsubscribe_dialog(mail_id, state, theme, kit)
             }
             DialogKind::ReaderMoreMenu(mail_id) => reader_more_menu(mail_id, state, theme, kit),
+            DialogKind::GmailLabels(mail_id) => gmail_labels_dialog(mail_id, state, theme, kit),
         };
         overlays.push(element);
     }
@@ -3287,6 +3409,24 @@ mod tests {
         rt.elements()
             .iter()
             .any(|element| element.key.as_deref() == Some(key) && !element.exiting)
+    }
+
+    #[test]
+    fn gmail_labels_dialog_toggles_and_saves_custom_labels() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::GmailLabels("work-002".into()));
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "gmail-labels-dialog"));
+        assert!(has_key(&rt, "gmail-label-label-clients"));
+        click(&mut rt, "gmail-label-label-clients");
+        click(&mut rt, "save-gmail-labels");
+        assert!(rt.state.dialog.is_none());
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SaveMail(mail)
+                if mail.id == "work-002"
+                    && mail.label_ids.as_deref() == Some(&["label-clients".to_string()])
+        )));
     }
 
     #[test]
