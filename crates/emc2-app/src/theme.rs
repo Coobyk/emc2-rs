@@ -1,5 +1,5 @@
 use rune::{Color, TextStyle};
-use rune_kit::{Kit, PaletteSeed, Radius, StateColors};
+use rune_kit::{Kit, PaletteSeed, PopupRowMetrics, Radius, StateColors};
 
 pub const SIDEBAR_WIDTH: f32 = 216.0;
 pub const TOOLBAR_HEIGHT: f32 = 52.0;
@@ -1255,6 +1255,10 @@ impl Emc2Theme {
             lg: RADIUS_DIALOG,
             xl: 22.0,
         };
+        kit.metrics.popup_row = Some(PopupRowMetrics {
+            height: 36.0,
+            radius: 5.0,
+        });
 
         kit.ty.ui = scale_type(kit.ty.ui, self.font_scale);
         kit.ty.ui_medium = scale_type(kit.ty.ui_medium, self.font_scale);
