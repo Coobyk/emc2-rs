@@ -2341,6 +2341,9 @@ mod tests {
         runtime.secondary_down(x, y);
         runtime.secondary_up(x, y);
         runtime.frame(1.0 / 60.0);
+        for _ in 0..10 {
+            runtime.frame(1.0 / 60.0);
+        }
         let item_rect = runtime
             .elements()
             .into_iter()
@@ -2351,6 +2354,19 @@ mod tests {
         runtime.pointer_move(item_x, item_y);
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.menu_hover_key.as_deref(), Some("menu-open"));
+        let hovered_item = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("menu-open"))
+            .expect("hovered menu item");
+        assert_eq!(hovered_item.fill, Color::TRANSPARENT);
+        assert_eq!(hovered_item.rect[3], 36.0);
+        let read_item = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("menu-read"))
+            .expect("next menu item");
+        assert_eq!(read_item.rect[1], item_rect[1] + 36.0);
         runtime.pointer_move(990.0, 10.0);
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.menu_hover_key, None);

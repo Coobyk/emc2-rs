@@ -1138,7 +1138,7 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
     });
     let disabled_reason = busy.then(|| "An action is pending for this email".to_string());
     let mut item_keys = Vec::new();
-    let mut body = col().key("snooze-body").w_full().gap(1.0);
+    let mut body = col().key("snooze-body").w_full();
     for (label, timestamp) in snooze_presets(now) {
         let id = mail_id.to_string();
         let key = format!("snooze-preset-{}", label.replace(' ', "-"));
@@ -1221,6 +1221,7 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
         let mut form = col()
             .key("snooze-custom-form")
             .w_full()
+            .mt(5.0)
             .gap(8.0)
             .padding(10.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
@@ -3031,7 +3032,6 @@ fn menu_action(
         .center_y()
         .gap(16.0)
         .radius(RADIUS_CONTROL)
-        .hover(theme.hover)
         .child(
             label_element
                 .key(label_key)
@@ -3186,6 +3186,7 @@ fn context_menu_frame(
             Curve::tween(0.18, Easing::cubic(0.22, 1.0, 0.36, 1.0)),
             Anim::INSTANT,
         )
+        .backdrop_blur(12.0)
         .clip_rounded(12.0)
         .scroll(ScrollSpec::default())
         .padding(5.0)
@@ -3457,11 +3458,7 @@ fn reader_more_menu(raw_target: &str, state: &AppState, theme: &Emc2Theme, kit: 
         return trash_confirmation_dialog(mail_id, state, theme, kit);
     }
     let (rows, item_keys) = canonical_menu_rows(raw_target, state, theme, kit);
-    let body = col()
-        .key("reader-more-menu-body")
-        .w_full()
-        .gap(1.0)
-        .children(rows);
+    let body = col().key("reader-more-menu-body").w_full().children(rows);
     context_menu_frame(
         "reader-more-menu",
         "Email actions",
