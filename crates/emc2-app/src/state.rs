@@ -1879,6 +1879,7 @@ pub struct AppState {
     pub menu_focus_key: Option<String>,
     pub menu_hover_key: Option<String>,
     pub menu_viewport_size: Option<(f32, f32)>,
+    pub menu_panel_size: Option<(f32, f32)>,
     pub close_confirmation_open: bool,
     pub opencode_replace_confirmation: Option<String>,
     pub opencode_setup_saved_id: Option<String>,
@@ -2097,6 +2098,7 @@ impl AppState {
             menu_focus_key: None,
             menu_hover_key: None,
             menu_viewport_size: None,
+            menu_panel_size: None,
             close_confirmation_open: false,
             opencode_replace_confirmation: None,
             opencode_setup_saved_id: None,
@@ -2622,6 +2624,7 @@ impl AppState {
         self.menu_focus_key = None;
         self.menu_hover_key = None;
         self.menu_viewport_size = None;
+        self.menu_panel_size = None;
         let now = self.now_ms();
         if let Some(until) = self
             .messages
@@ -2648,6 +2651,7 @@ impl AppState {
         self.menu_focus_key = None;
         self.menu_hover_key = None;
         self.menu_viewport_size = None;
+        self.menu_panel_size = None;
     }
 
     pub fn menu_trigger_anchor(&self) -> Option<MenuAnchor> {
@@ -2665,6 +2669,7 @@ impl AppState {
         self.menu_focus_key = None;
         self.menu_hover_key = None;
         self.menu_viewport_size = None;
+        self.menu_panel_size = None;
     }
 
     pub fn close_search_options(&mut self) {

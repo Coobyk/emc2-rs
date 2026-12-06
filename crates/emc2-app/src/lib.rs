@@ -99,9 +99,10 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         cfg!(target_os = "macos") || state.window_controls == WindowControlStyle::Windows,
     ));
     cx.caption_color(theme.bg);
-    let window_width = cx
+    let viewport_size = cx
         .layout_size("app-root")
-        .map_or(DEFAULT_WIDTH, |size| size[0]);
+        .map_or((DEFAULT_WIDTH, 900.0), |size| (size[0], size[1]));
+    let window_width = viewport_size.0;
 
     let narrow = window_width < 760.0;
     let settings_open = matches!(state.route, NavRoute::Settings(_));
@@ -240,7 +241,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         overlays.push(settings_overlay(state, &theme, &kit, section));
     }
     overlays.extend(workspace::take_workspace_modal_layer());
-    overlays.extend(dialogs::view_overlays(state, &theme, &kit));
+    overlays.extend(dialogs::view_overlays(state, &theme, &kit, viewport_size));
     overlays.extend(settings::theme_editor::view_theme_overlays(
         state, &theme, &kit,
     ));

@@ -1112,7 +1112,13 @@ fn snooze_time_hint(timestamp_ms: i64) -> String {
         .unwrap_or_default()
 }
 
-fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn snooze_dialog(
+    mail_id: &str,
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    viewport_size: (f32, f32),
+) -> El {
     let now = state.now_ms();
     let mail = state.messages.iter().find(|mail| mail.id == mail_id);
     let busy = mail.is_some_and(|mail| {
@@ -1274,6 +1280,10 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
         }
         body = body.child(form);
     }
+    let estimated_height =
+        ((item_keys.len() as f32 * 36.0) + 10.0 + if custom_open { 100.0 } else { 0.0 })
+            .min(viewport_size.1 - 16.0)
+            .max(46.0);
     context_menu_frame(
         "snooze-dialog",
         "Snooze email",
@@ -1281,6 +1291,13 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
         state,
         body,
         item_keys,
+        (
+            (
+                (viewport_size.0 - 16.0).clamp(200.0, 280.0),
+                estimated_height,
+            ),
+            viewport_size,
+        ),
     )
 }
 fn teach_condition(
@@ -3141,6 +3158,26 @@ fn menu_overlay_layout(s: &mut AppState, rect: [f32; 4]) {
     }
 }
 
+fn menu_panel_layout(s: &mut AppState, rect: [f32; 4]) {
+    // Browser menu clamping uses integer offsetWidth/offsetHeight.
+    let size = (rect[2].round(), rect[3].round());
+    if s.menu_panel_size != Some(size) {
+        s.menu_panel_size = Some(size);
+    }
+}
+
+fn browser_clamped_menu_point(
+    x: f32,
+    y: f32,
+    size: (f32, f32),
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    (
+        x.min(viewport.0 - size.0 - 8.0).max(8.0),
+        y.min(viewport.1 - size.1 - 8.0).max(8.0),
+    )
+}
+
 fn context_menu_frame(
     key: &'static str,
     title: &'static str,
@@ -3148,21 +3185,27 @@ fn context_menu_frame(
     state: &AppState,
     body: El,
     item_keys: Vec<String>,
+    sizes: ((f32, f32), (f32, f32)),
 ) -> El {
+    let (estimated_size, viewport_size) = sizes;
     let point_key = format!("{key}-pointer");
     let (position_key, return_key, point) = match &state.menu_anchor {
         Some(MenuAnchor::Trigger(anchor)) => (anchor.clone(), anchor.clone(), None),
-        Some(MenuAnchor::Pointer { x, y, return_key }) => (
-            point_key.clone(),
-            return_key.clone(),
-            Some(
-                el().key(point_key)
-                    .absolute(*x, *y)
-                    .size(0.0, 0.0)
-                    .transition(Transition::none())
-                    .a11y_hidden(),
-            ),
-        ),
+        Some(MenuAnchor::Pointer { x, y, return_key }) => {
+            let size = state.menu_panel_size.unwrap_or(estimated_size);
+            let (clamped_x, clamped_y) = browser_clamped_menu_point(*x, *y, size, viewport_size);
+            (
+                point_key.clone(),
+                return_key.clone(),
+                Some(
+                    el().key(point_key)
+                        .absolute(clamped_x, clamped_y)
+                        .size(0.0, 0.0)
+                        .transition(Transition::none())
+                        .a11y_hidden(),
+                ),
+            )
+        }
         None => (String::new(), String::new(), None),
     };
     let return_key_for_close = return_key.clone();
@@ -3177,9 +3220,9 @@ fn context_menu_frame(
         .fill(theme.raised.alpha(0.78))
         .border(1.0, theme.line)
         .shadow(
-            10.0,
-            28.0,
-            Color::BLACK.alpha(if theme.is_dark { 0.42 } else { 0.18 }),
+            12.0,
+            32.0,
+            Color::BLACK.alpha(if theme.is_dark { 0.5 } else { 0.12 }),
         )
         .transition(Transition::offset(0.0, -3.0).combined(Transition::opacity()))
         .transition_motion(
@@ -3187,6 +3230,7 @@ fn context_menu_frame(
             Anim::INSTANT,
         )
         .backdrop_blur(12.0)
+        .on_layout(menu_panel_layout)
         .clip_rounded(12.0)
         .scroll(ScrollSpec::default())
         .padding(5.0)
@@ -3453,12 +3497,21 @@ fn canonical_menu_rows(
     (rows, item_keys)
 }
 
-fn reader_more_menu(raw_target: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn reader_more_menu(
+    raw_target: &str,
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    viewport_size: (f32, f32),
+) -> El {
     if let Some(mail_id) = raw_target.strip_suffix("\u{1f}trash-confirm") {
         return trash_confirmation_dialog(mail_id, state, theme, kit);
     }
     let (rows, item_keys) = canonical_menu_rows(raw_target, state, theme, kit);
     let body = col().key("reader-more-menu-body").w_full().children(rows);
+    let estimated_height = ((item_keys.len() as f32 * 36.0) + 10.0)
+        .min(viewport_size.1 - 16.0)
+        .max(46.0);
     context_menu_frame(
         "reader-more-menu",
         "Email actions",
@@ -3466,6 +3519,13 @@ fn reader_more_menu(raw_target: &str, state: &AppState, theme: &Emc2Theme, kit: 
         state,
         body,
         item_keys,
+        (
+            (
+                (viewport_size.0 - 16.0).clamp(200.0, 300.0),
+                estimated_height,
+            ),
+            viewport_size,
+        ),
     )
 }
 fn track_as_commitment(s: &mut AppState, mail_id: &str) {
@@ -4007,7 +4067,12 @@ fn close_confirmation_dialog(theme: &Emc2Theme, kit: &Kit) -> El {
     )
 }
 
-pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> {
+pub fn view_overlays(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    viewport_size: (f32, f32),
+) -> Vec<El> {
     let mut overlays = Vec::new();
     if let Some(composer) = compose::view_composer_overlay(state, theme, kit) {
         overlays.push(composer);
@@ -4016,7 +4081,7 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
         let mut dialog_layer = Vec::new();
         let element = match dialog {
             DialogKind::CommandPalette => command_palette(state, theme, kit),
-            DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit),
+            DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit, viewport_size),
             DialogKind::Teach => teach_dialog(state, theme, kit),
             DialogKind::ConnectAccount => connect_dialog(state, theme, kit, &mut dialog_layer),
             DialogKind::CalendarEventEditor => {
@@ -4029,7 +4094,9 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
             DialogKind::UnsubscribeReview(mail_id) => {
                 unsubscribe_dialog(mail_id, state, theme, kit)
             }
-            DialogKind::ReaderMoreMenu(mail_id) => reader_more_menu(mail_id, state, theme, kit),
+            DialogKind::ReaderMoreMenu(mail_id) => {
+                reader_more_menu(mail_id, state, theme, kit, viewport_size)
+            }
             DialogKind::GmailLabels(mail_id) => gmail_labels_dialog(mail_id, state, theme, kit),
             DialogKind::SavedViewEditor => saved_view_dialog(state, theme, kit),
             DialogKind::DeleteContact(contact_id) => delete_contact_dialog(contact_id, theme, kit),
@@ -4057,7 +4124,10 @@ mod tests {
     fn overlays_view(s: &AppState, _: &mut Cx<AppState>) -> El {
         let theme = Emc2Theme::resolve(&s.theme, false);
         let kit = theme.to_kit();
-        rune_kit::root(el().key("base"), view_overlays(s, &theme, &kit))
+        rune_kit::root(
+            el().key("base"),
+            view_overlays(s, &theme, &kit, (1100.0, 800.0)),
+        )
     }
 
     fn runtime(state: AppState) -> Runtime<AppState> {

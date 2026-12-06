@@ -2400,6 +2400,42 @@ mod tests {
     }
 
     #[test]
+    fn pointer_context_menu_slides_inside_viewport_instead_of_flipping() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.open_reader_menu(
+            &mail_id,
+            crate::state::MenuAnchor::Pointer {
+                x: 1760.0,
+                y: 660.0,
+                return_key: String::new(),
+            },
+        );
+        let mut runtime = app_runtime(state, 700.0);
+        for _ in 0..60 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let overlay_rect = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("reader-more-menu-overlay"))
+            .expect("context menu overlay")
+            .rect;
+        let menu_rect = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("reader-more-menu"))
+            .expect("context menu")
+            .rect;
+        let right_error =
+            ((menu_rect[0] + menu_rect[2]) - (overlay_rect[0] + overlay_rect[2] - 8.0)).abs();
+        let bottom_error =
+            ((menu_rect[1] + menu_rect[3]) - (overlay_rect[1] + overlay_rect[3] - 8.0)).abs();
+        assert!(right_error <= 1.0, "right edge error: {right_error}");
+        assert!(bottom_error <= 1.0, "bottom edge error: {bottom_error}");
+        assert!(menu_rect[1] > 100.0, "menu flipped above the pointer");
+    }
+
+    #[test]
     fn context_menu_entrance_matches_browser_fade_duration() {
         let mut runtime = app_runtime(AppState::demo(), 1000.0);
         let row_key = first_row_key(&runtime);
