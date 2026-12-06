@@ -1,6 +1,7 @@
 use emc2_core::{Account, provider_name};
 use rune::{
-    Align, Color, El, ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text, text_input,
+    Align, Anim, Color, Curve, Easing, El, ScrollSpec, Side, TextStyle, Transition, Tx, col, el,
+    icon, row, text, text_input,
 };
 use rune_kit::{Kit, Loader, Select};
 
@@ -957,8 +958,18 @@ pub(crate) fn search_options_popover(
         .gap(8.0)
         .radius(12.0)
         .fill(theme.raised.alpha(0.86))
-        .border(1.0, theme.line)
-        .shadow(10.0, 28.0, Color::BLACK.alpha(0.24))
+        .border(1.0, theme.line_2)
+        .shadow(
+            12.0,
+            32.0,
+            Color::BLACK.alpha(if theme.is_dark { 0.5 } else { 0.12 }),
+        )
+        .transition(Transition::offset(0.0, -3.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.18, Easing::cubic(0.22, 1.0, 0.36, 1.0)),
+            Anim::INSTANT,
+        )
+        .backdrop_blur(12.0)
         .child(filter_select_row(
             "Show",
             "Read status",
