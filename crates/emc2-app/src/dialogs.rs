@@ -4104,7 +4104,7 @@ pub fn view_overlays(
     viewport_size: (f32, f32),
 ) -> Vec<El> {
     let mut overlays = Vec::new();
-    if let Some(composer) = compose::view_composer_overlay(state, theme, kit) {
+    if let Some(composer) = compose::view_composer_overlay(state, theme, kit, viewport_size) {
         overlays.push(composer);
     }
     if let Some(dialog) = &state.dialog {

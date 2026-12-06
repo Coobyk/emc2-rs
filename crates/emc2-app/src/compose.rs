@@ -2469,7 +2469,13 @@ fn schedule_popover(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El
     )
 }
 
-fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn composer_panel(
+    state: &AppState,
+    compose: &ComposeState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    viewport_size: (f32, f32),
+) -> El {
     let frozen = compose.send_frozen();
     if compose.minimized {
         return row()
@@ -3000,27 +3006,31 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
             ),
     );
 
+    let desktop = viewport_size.0 >= 761.0;
+    let radius = if !desktop {
+        0.0
+    } else if compose.expanded {
+        8.0
+    } else {
+        14.0
+    };
     let panel = col()
         .key("composer-panel")
-        .radius(RADIUS_PANE)
+        .radius(radius)
         .fill(theme.surface)
-        .border(1.0, theme.control_border)
-        .shadow(
-            12.0,
-            32.0,
-            Color::BLACK.alpha(if theme.is_dark { 0.42 } else { 0.18 }),
-        )
-        .clip_rounded(RADIUS_PANE);
-    let panel = if compose.expanded {
-        panel.w_frac(0.78).max_w(720.0).h_frac(0.86).max_h(700.0)
+        .border(if desktop { 1.0 } else { 0.0 }, theme.line_2)
+        .shadow(6.0, 14.0, Color::BLACK.alpha(0.18))
+        .clip_rounded(radius);
+    let panel = if !desktop {
+        panel.w_full().h_full()
+    } else if compose.expanded {
+        panel
+            .w((viewport_size.0 - 96.0).clamp(320.0, 1000.0))
+            .h((viewport_size.1 - 96.0).max(320.0))
     } else {
         panel
-            .w_frac(0.52)
-            .min_w(360.0)
-            .max_w(520.0)
-            .h_frac(0.72)
-            .min_h(420.0)
-            .max_h(560.0)
+            .w((viewport_size.0 - 40.0).clamp(320.0, 720.0))
+            .h((viewport_size.1 - 96.0).clamp(320.0, 700.0))
     };
     panel
         .accepts_drag(|s: &AppState, paths| {
@@ -3046,14 +3056,23 @@ fn composer_panel(state: &AppState, compose: &ComposeState, theme: &Emc2Theme, k
         .child(composer_footer(state, theme, kit))
 }
 
-pub fn view_composer_overlay(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
+pub fn view_composer_overlay(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    viewport_size: (f32, f32),
+) -> Option<El> {
     let compose = state.compose.as_ref()?;
     if compose.inline_under_mail_id.is_some() {
         return None;
     }
-    let panel = composer_panel(state, compose, theme, kit);
-    let layout = col().w_full().h_full().padding(16.0);
-    let layout = if compose.expanded {
+    let panel = composer_panel(state, compose, theme, kit, viewport_size);
+    let desktop = viewport_size.0 >= 761.0;
+    let layout = col()
+        .w_full()
+        .h_full()
+        .padding(if desktop { 20.0 } else { 0.0 });
+    let layout = if compose.expanded || !desktop {
         layout.center()
     } else {
         layout.items_end().justify_end()
@@ -3077,10 +3096,10 @@ pub fn view_composer_overlay(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> 
     Some(root)
 }
 
-fn el_overlay_root(key: &'static str, dimmed: bool, theme: &Emc2Theme) -> El {
+fn el_overlay_root(key: &'static str, dimmed: bool, _theme: &Emc2Theme) -> El {
     let root = rune::el().key(key).absolute(0.0, 0.0).w_full().h_full();
     if dimmed {
-        root.fill(theme.bg.alpha(0.36))
+        root.fill(Color::BLACK.alpha(0.4))
     } else {
         root
     }
@@ -3927,7 +3946,10 @@ mod tests {
     fn composer_view(s: &AppState, _: &mut Cx<AppState>) -> El {
         let theme = Emc2Theme::resolve(&s.theme, false);
         let kit = theme.to_kit();
-        rune_kit::root(el().key("base"), view_composer_overlay(s, &theme, &kit))
+        rune_kit::root(
+            el().key("base"),
+            view_composer_overlay(s, &theme, &kit, (1100.0, 800.0)),
+        )
     }
 
     fn drafts_view(s: &AppState, _: &mut Cx<AppState>) -> El {
@@ -4071,7 +4093,7 @@ mod tests {
         let theme = Emc2Theme::resolve(&state.theme, false);
         let kit = theme.to_kit();
 
-        assert!(view_composer_overlay(&state, &theme, &kit).is_none());
+        assert!(view_composer_overlay(&state, &theme, &kit, (1100.0, 800.0)).is_none());
         assert!(view_inline_reply(&state, &theme, &kit, "other-mail").is_none());
         assert!(view_inline_reply(&state, &theme, &kit, "mail-inline").is_some());
     }
