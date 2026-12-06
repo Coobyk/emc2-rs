@@ -15,7 +15,7 @@ use crate::icons;
 use crate::state::{
     AppState, AppToast, BackendCommand, ComposeMode, ComposeState, RecipientField, ToastKind,
 };
-use crate::theme::{Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE, RADIUS_PRIMARY};
+use crate::theme::{Emc2Theme, RADIUS_CONTROL, RADIUS_PANE, RADIUS_PRIMARY};
 
 fn title_for(mode: ComposeMode) -> &'static str {
     match mode {
@@ -2391,62 +2391,60 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         .filter(|status| !status.trim().is_empty())
         .unwrap_or_else(|| "Not saved".into());
 
-    col()
-        .key("composer-footer-column")
-        .w_full()
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
-        .child(
-            row()
-                .key("composer-footer")
-                .w_full()
-                .min_h(FOOTER_HEIGHT)
-                .px(10.0)
-                .py(6.0)
-                .center_y()
-                .gap(6.0)
-                .child(
-                    Button::new("Send")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
-                        .icon(&icons::SEND)
-                        .disabled(frozen)
-                        .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
-                        .build(kit)
-                        .key("compose-send")
-                        .radius(RADIUS_PRIMARY)
-                        .fill(theme.primary_fill),
-                )
-                .child(
-                    text(save_status)
-                        .key("compose-footer-save-status")
-                        .font(kit.ty.text_xsmall)
-                        .color(theme.text_muted)
-                        .shrink()
-                        .min_w(0.0)
-                        .max_w(180.0)
-                        .truncate(),
-                )
-                .child(text_button_disabled(
-                    "Send later",
-                    "compose-send-later",
-                    kit,
-                    if schedule_open {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    },
-                    frozen,
-                    toggle_schedule_open,
-                ))
-                .child(text_button_disabled(
-                    "Save draft",
-                    "compose-save-draft",
-                    kit,
-                    ButtonVariant::Outline,
-                    frozen,
-                    |s: &mut AppState| s.save_current_draft(),
-                )),
-        )
+    col().key("composer-footer-column").w_full().child(
+        row()
+            .key("composer-footer")
+            .w_full()
+            .min_h(50.0)
+            .pl(16.0)
+            .pr(12.0)
+            .py(8.0)
+            .center_y()
+            .gap(6.0)
+            .child(
+                Button::new("Send")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
+                    .icon(&icons::SEND)
+                    .disabled(frozen)
+                    .on_press(|s: &mut AppState| send_current_compose_validated(s, None))
+                    .build(kit)
+                    .key("compose-send")
+                    .h(34.0)
+                    .radius(10.0)
+                    .fill(theme.primary_fill),
+            )
+            .child(
+                text(save_status)
+                    .key("compose-footer-save-status")
+                    .font(kit.ty.text_xsmall)
+                    .color(theme.text_muted)
+                    .shrink()
+                    .min_w(0.0)
+                    .max_w(180.0)
+                    .truncate(),
+            )
+            .child(text_button_disabled(
+                "Send later",
+                "compose-send-later",
+                kit,
+                if schedule_open {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                },
+                frozen,
+                toggle_schedule_open,
+            ))
+            .child(text_button_disabled(
+                "Save draft",
+                "compose-save-draft",
+                kit,
+                ButtonVariant::Outline,
+                frozen,
+                |s: &mut AppState| s.save_current_draft(),
+            )),
+    )
 }
 
 fn schedule_popover(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
