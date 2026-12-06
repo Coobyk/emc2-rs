@@ -31,6 +31,8 @@ pub enum MailError {
     Io(#[from] std::io::Error),
     #[error("background task failed to finish")]
     Join,
+    #[error("operation cancelled")]
+    Cancelled,
     #[error("MCP permission required")]
     Permission,
     #[error("MCP is disabled.")]

@@ -157,6 +157,24 @@ fn all_chunk_bytes_tx(
     Ok(chunks)
 }
 
+fn chunk_bytes_total_tx(conn: &Connection, key: &DataKey, id: &str) -> Result<u64, StoreError> {
+    let (count, max_seq): (i64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), MAX(seq) FROM attachment_chunks WHERE id = ?",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if count < 0 || max_seq.is_some_and(|max| max < 0 || max != count - 1) {
+        return Err(StoreError::invalid("Attachment bytes are incomplete."));
+    }
+    let mut total = 0u64;
+    for seq in 0..count as u64 {
+        let bytes = chunk_bytes_tx(conn, key, id, seq)?
+            .ok_or_else(|| StoreError::invalid("Attachment bytes are incomplete."))?;
+        total += bytes.len() as u64;
+    }
+    Ok(total)
+}
+
 pub(crate) fn begin_upload_tx(
     conn: &Connection,
     key: &DataKey,
@@ -338,8 +356,7 @@ impl MailStore {
                     "Attachment upload is already complete.",
                 ));
             }
-            let chunks = all_chunk_bytes_tx(session.tx, session.key, id)?;
-            let actual: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+            let actual = chunk_bytes_total_tx(session.tx, session.key, id)?;
             if actual != size || size > upload.reserved_bytes.unwrap_or(MIME_SPOOL_BYTES as u64) {
                 return Err(StoreError::invalid("Attachment bytes are incomplete."));
             }

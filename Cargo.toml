@@ -29,6 +29,7 @@ rune-notify = { git = "https://github.com/anomalyco/rune", rev = "2ce566a0a8c54a
 
 aes = "0.8.4"
 aes-gcm = "0.10.3"
+async-stream = "0.3.6"
 axum = "0.8.3"
 base64 = "0.22.1"
 cbc = { version = "0.1.2", features = ["alloc"] }

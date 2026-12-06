@@ -13,7 +13,7 @@ use emc2_core::{
     Provider, ProviderSearchMailbox, ProviderSearchPlan, ProviderSearchTerm, ProviderTextField,
     StoredAccount,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use lettre::address::{Address, Envelope};
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -33,6 +33,7 @@ use crate::mime::{
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type AttachmentByteStream = Pin<Box<dyn Stream<Item = MailResult<Vec<u8>>> + Send>>;
 
 pub const GOOGLE_CLIENT_ID_KEY: &str = "GOOGLE_CLIENT_ID";
 pub const GOOGLE_CLIENT_SECRET_KEY: &str = "GOOGLE_CLIENT_SECRET";
@@ -731,6 +732,28 @@ pub trait MailTransport: Send + Sync {
             Err(MailError::Unavailable(
                 "This provider cannot retrieve message attachments.".into(),
             ))
+        })
+    }
+    /// Retrieve decoded attachment bytes incrementally. Implementations must
+    /// validate remote identity before yielding bytes, honor `cancel` while
+    /// reading provider I/O and avoid materializing the complete attachment in
+    /// memory when the provider protocol supports streaming.
+    fn retrieve_attachment_stream<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a MailAttachment,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<AttachmentByteStream>> {
+        Box::pin(async move {
+            let bytes = self.retrieve_attachment(account, mail, file).await?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            Ok(
+                Box::pin(futures_util::stream::once(async move { Ok(bytes) }))
+                    as AttachmentByteStream,
+            )
         })
     }
     fn search_provider<'a>(
@@ -2725,6 +2748,243 @@ fn decode_gmail_attachment_data(encoded: &str) -> MailResult<Vec<u8>> {
         .map_err(|_| MailError::Parse)
 }
 
+#[derive(Default)]
+struct GmailJsonScan {
+    depth: i32,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl GmailJsonScan {
+    fn byte(&mut self, byte: u8) -> MailResult<()> {
+        if self.in_string {
+            if self.escaped {
+                self.escaped = false;
+            } else if byte == b'\\' {
+                self.escaped = true;
+            } else if byte == b'"' {
+                self.in_string = false;
+            }
+            return Ok(());
+        }
+        match byte {
+            b'"' => self.in_string = true,
+            b'{' | b'[' => self.depth += 1,
+            b'}' | b']' => {
+                self.depth -= 1;
+                if self.depth < 0 {
+                    return Err(MailError::Parse);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> MailResult<()> {
+        for byte in bytes {
+            self.byte(*byte)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> MailResult<()> {
+        if self.in_string || self.depth != 0 {
+            return Err(MailError::Parse);
+        }
+        Ok(())
+    }
+}
+
+fn gmail_data_value_start(text: &str) -> Option<usize> {
+    let key = text.find("\"data\"")?;
+    let bytes = text.as_bytes();
+    let mut index = key + "\"data\"".len();
+    while matches!(bytes.get(index), Some(b' ' | b'\r' | b'\n' | b'\t')) {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b':') {
+        return None;
+    }
+    index += 1;
+    while matches!(bytes.get(index), Some(b' ' | b'\r' | b'\n' | b'\t')) {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'"') {
+        return None;
+    }
+    Some(index + 1)
+}
+
+fn gmail_json_u64_field(text: &str, key: &str) -> Option<u64> {
+    let key = format!("\"{key}\"");
+    let start = text.find(&key)? + key.len();
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while matches!(bytes.get(index), Some(b' ' | b'\r' | b'\n' | b'\t')) {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b':') {
+        return None;
+    }
+    index += 1;
+    while matches!(bytes.get(index), Some(b' ' | b'\r' | b'\n' | b'\t')) {
+        index += 1;
+    }
+    let start = index;
+    while matches!(bytes.get(index), Some(byte) if byte.is_ascii_digit()) {
+        index += 1;
+    }
+    if index == start {
+        return None;
+    }
+    text[start..index].parse().ok()
+}
+
+fn decode_gmail_stream_segment(encoded: &str, final_segment: bool) -> MailResult<Vec<u8>> {
+    const ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+    if encoded.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !encoded
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
+    {
+        return Err(MailError::Parse);
+    }
+    if !final_segment {
+        if !encoded.len().is_multiple_of(4) || encoded.contains('=') {
+            return Err(MailError::Parse);
+        }
+    } else if encoded.len() % 4 == 1 {
+        return Err(MailError::Parse);
+    }
+    let normalized: String = encoded
+        .chars()
+        .map(|ch| match ch {
+            '-' => '+',
+            '_' => '/',
+            _ => ch,
+        })
+        .collect();
+    let padding = if final_segment {
+        (4 - normalized.len() % 4) % 4
+    } else {
+        0
+    };
+    let padded = format!("{normalized}{}", "=".repeat(padding));
+    match canonical_base64_size(&padded) {
+        None => return Err(MailError::Parse),
+        Some(size) if size > ATTACHMENT_BYTES => return Err(MailError::ParseLimit),
+        _ => {}
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(padded)
+        .map_err(|_| MailError::Parse)
+}
+
+fn gmail_attachment_byte_stream<S, C, E>(source: S, cancel: Arc<AtomicBool>) -> AttachmentByteStream
+where
+    S: Stream<Item = Result<C, E>> + Send + 'static,
+    C: AsRef<[u8]> + Send,
+    E: std::fmt::Display + Send,
+{
+    Box::pin(async_stream::try_stream! {
+        const ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+        const ATTACHMENT_WIRE_BYTES: usize = ATTACHMENT_BYTES.div_ceil(3) * 4 + 65_536;
+        let mut source = Box::pin(source);
+        let mut scan = GmailJsonScan::default();
+        let mut before_data = String::new();
+        let mut after_data = String::new();
+        let mut encoded = String::new();
+        let mut in_data = false;
+        let mut data_done = false;
+        let mut wire_bytes = 0usize;
+        let mut decoded_bytes = 0usize;
+        while let Some(chunk) = source.next().await {
+            if cancel.load(Ordering::SeqCst) {
+                Err(MailError::Cancelled)?;
+            }
+            let chunk = chunk.map_err(MailError::transport)?;
+            wire_bytes += chunk.as_ref().len();
+            if wire_bytes > ATTACHMENT_WIRE_BYTES {
+                Err(MailError::ParseLimit)?;
+            }
+            let text = std::str::from_utf8(chunk.as_ref()).map_err(|_| MailError::Parse)?;
+            if data_done {
+                scan.bytes(text.as_bytes())?;
+                after_data.push_str(text);
+                continue;
+            }
+            if !in_data {
+                before_data.push_str(text);
+                if before_data.len() > 65_536 {
+                    Err(MailError::ParseLimit)?;
+                }
+                let Some(start) = gmail_data_value_start(&before_data) else {
+                    continue;
+                };
+                let prefix = before_data[..start].to_string();
+                scan.bytes(prefix.as_bytes())?;
+                let rest = before_data[start..].to_string();
+                before_data = prefix;
+                in_data = true;
+                encoded.push_str(&rest);
+            } else {
+                encoded.push_str(text);
+            }
+            if !in_data {
+                continue;
+            }
+            if let Some(end) = encoded.find('"') {
+                let final_segment = encoded[..end].to_string();
+                let decoded = decode_gmail_stream_segment(&final_segment, true)?;
+                decoded_bytes += decoded.len();
+                if decoded_bytes > ATTACHMENT_BYTES {
+                    Err(MailError::ParseLimit)?;
+                }
+                if !decoded.is_empty() {
+                    yield decoded;
+                }
+                scan.byte(b'"')?;
+                let rest = encoded[end + 1..].to_string();
+                scan.bytes(rest.as_bytes())?;
+                after_data.push_str(&rest);
+                encoded.clear();
+                in_data = false;
+                data_done = true;
+            } else {
+                let complete = encoded.len() / 4 * 4;
+                let take = complete.saturating_sub(4);
+                if take > 0 {
+                    let segment = encoded[..take].to_string();
+                    encoded.drain(..take);
+                    let decoded = decode_gmail_stream_segment(&segment, false)?;
+                    decoded_bytes += decoded.len();
+                    if decoded_bytes > ATTACHMENT_BYTES {
+                        Err(MailError::ParseLimit)?;
+                    }
+                    if !decoded.is_empty() {
+                        yield decoded;
+                    }
+                }
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            Err(MailError::Cancelled)?;
+        }
+        scan.finish()?;
+        if !data_done || !encoded.is_empty() {
+            Err(MailError::Parse)?;
+        }
+        let metadata = format!("{before_data}{after_data}");
+        let declared = gmail_json_u64_field(&metadata, "size").ok_or(MailError::Parse)?;
+        if declared != decoded_bytes as u64 {
+            Err(MailError::rejected("Invalid attachment response."))?;
+        }
+    })
+}
+
 fn gmail_send_body(draft: &DraftContent, raw: &[u8]) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     body.insert(
@@ -3224,6 +3484,80 @@ impl MailTransport for GmailTransport {
         })
     }
 
+    fn retrieve_attachment_stream<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a MailAttachment,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<AttachmentByteStream>> {
+        Box::pin(async move {
+            const ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+            if file.size_is_estimate != Some(true) && file.size > ATTACHMENT_BYTES {
+                return Err(MailError::InvalidInput(
+                    "Download supports attachments up to 25 MiB.".into(),
+                ));
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            let token = self.access_token(account).await?;
+            let current = self
+                .recover_metadata_with_token(&token, account, &mail.remote_id)
+                .await?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            if mail.message_id.is_some() && current.message_id != mail.message_id {
+                return Err(MailError::rejected("Email identity changed."));
+            }
+            let matches: Vec<_> = current
+                .attachments
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|part| {
+                    part.filename == file.filename
+                        && part.size == file.size
+                        && file
+                            .remote_part
+                            .as_ref()
+                            .is_none_or(|remote| Some(remote) == part.remote_part.as_ref())
+                })
+                .collect();
+            if matches.len() != 1 {
+                return Err(MailError::rejected(
+                    "Attachment part identity is ambiguous. Sync before downloading.",
+                ));
+            }
+            let attachment_id = matches[0]
+                .remote_part
+                .clone()
+                .ok_or_else(|| MailError::rejected("Attachment part is unavailable."))?;
+            let response = self
+                .client
+                .get(format!(
+                    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/attachments/{}",
+                    mail.remote_id, attachment_id
+                ))
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .map_err(MailError::transport)?;
+            if !response.status().is_success() {
+                return Err(Self::api_error(response.status(), "attachment read"));
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            Ok(gmail_attachment_byte_stream(
+                response.bytes_stream(),
+                cancel,
+            ))
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -3481,6 +3815,43 @@ impl MailTransport for LiveTransport {
         })
     }
 
+    fn retrieve_attachment<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a MailAttachment,
+    ) -> BoxFuture<'a, MailResult<Vec<u8>>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => inner.retrieve_attachment(account, mail, file).await,
+                Self::Imap(inner) => inner.retrieve_attachment(account, mail, file).await,
+            }
+        })
+    }
+
+    fn retrieve_attachment_stream<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a MailAttachment,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<AttachmentByteStream>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => {
+                    inner
+                        .retrieve_attachment_stream(account, mail, file, cancel)
+                        .await
+                }
+                Self::Imap(inner) => {
+                    inner
+                        .retrieve_attachment_stream(account, mail, file, cancel)
+                        .await
+                }
+            }
+        })
+    }
+
     fn search_provider<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -3538,6 +3909,7 @@ struct MockState {
     sync_error: Option<String>,
     archive_error: Option<String>,
     attachment_bytes: Vec<u8>,
+    attachment_cancel_gate: bool,
     move_identity: RemoteMoveIdentity,
     provider_search_fetch: Option<ProviderSearchFetch>,
 }
@@ -3551,6 +3923,7 @@ impl MockTransport {
                 sync_error: None,
                 archive_error: None,
                 attachment_bytes: b"synthetic attachment".to_vec(),
+                attachment_cancel_gate: false,
                 move_identity: RemoteMoveIdentity::default(),
                 provider_search_fetch: None,
             }),
@@ -3582,6 +3955,12 @@ impl MockTransport {
             .lock()
             .expect("mock transport lock")
             .attachment_bytes = bytes;
+    }
+    pub fn set_attachment_cancel_gate(&self, enabled: bool) {
+        self.inner
+            .lock()
+            .expect("mock transport lock")
+            .attachment_cancel_gate = enabled;
     }
     pub fn set_move_identity(&self, identity: RemoteMoveIdentity) {
         self.inner
@@ -3645,6 +4024,37 @@ impl MailTransport for MockTransport {
         _file: &'a MailAttachment,
     ) -> BoxFuture<'a, MailResult<Vec<u8>>> {
         Box::pin(async move { Ok(self.state().attachment_bytes.clone()) })
+    }
+
+    fn retrieve_attachment_stream<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _mail: &'a Mail,
+        _file: &'a MailAttachment,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<AttachmentByteStream>> {
+        Box::pin(async move {
+            let (bytes, gate) = {
+                let state = self.state();
+                (state.attachment_bytes.clone(), state.attachment_cancel_gate)
+            };
+            if !gate {
+                return Ok(
+                    Box::pin(futures_util::stream::once(async move { Ok(bytes) }))
+                        as AttachmentByteStream,
+                );
+            }
+            let first = bytes[..bytes.len().div_ceil(2)].to_vec();
+            Ok(Box::pin(async_stream::try_stream! {
+                yield first;
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        Err(MailError::Cancelled)?;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }) as AttachmentByteStream)
+        })
     }
 
     fn archive_remote<'a>(
@@ -4321,6 +4731,69 @@ mod tests {
         ] {
             assert!(parse_copyuid(invalid, 42).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn gmail_attachment_json_stream_decodes_split_base64_without_buffering() {
+        let payload = b"streaming synthetic attachment bytes".repeat(997);
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload);
+        let response = format!("{{\"size\":{},\"data\":\"{}\"}}", payload.len(), encoded);
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = response
+            .as_bytes()
+            .chunks(7)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect();
+        let mut stream = gmail_attachment_byte_stream(
+            futures_util::stream::iter(chunks),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut decoded = Vec::new();
+        let mut yielded = 0usize;
+        while let Some(chunk) = stream.next().await {
+            yielded += 1;
+            decoded.extend(chunk.expect("stream chunk"));
+        }
+        assert_eq!(decoded, payload);
+        assert!(yielded > 1, "response was not decoded incrementally");
+    }
+
+    #[tokio::test]
+    async fn gmail_attachment_json_stream_rejects_invalid_encoding_size_and_cancellation() {
+        async fn stream_error(response: String) -> MailError {
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> = response
+                .as_bytes()
+                .chunks(5)
+                .map(|chunk| Ok(chunk.to_vec()))
+                .collect();
+            let mut stream = gmail_attachment_byte_stream(
+                futures_util::stream::iter(chunks),
+                Arc::new(AtomicBool::new(false)),
+            );
+            while let Some(chunk) = stream.next().await {
+                if let Err(error) = chunk {
+                    return error;
+                }
+            }
+            panic!("stream unexpectedly succeeded")
+        }
+        assert!(matches!(
+            stream_error("{\"size\":3,\"data\":\"AAAA====\"}".into()).await,
+            MailError::Parse
+        ));
+        assert!(matches!(
+            stream_error("{\"size\":99,\"data\":\"QUJD\"}".into()).await,
+            MailError::Rejected(_)
+        ));
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+            vec![Ok(b"{\"size\":0,\"data\":\"\"}".to_vec())];
+        let mut stream =
+            gmail_attachment_byte_stream(futures_util::stream::iter(chunks), cancelled);
+        assert!(matches!(
+            stream.next().await.expect("cancellation item"),
+            Err(MailError::Cancelled)
+        ));
     }
 
     #[test]

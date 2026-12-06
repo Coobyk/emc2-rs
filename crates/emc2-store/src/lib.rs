@@ -14,7 +14,7 @@ pub mod proposals;
 pub mod store;
 pub mod sync;
 
-pub use attachments::{AttachmentHold, StoredUpload};
+pub use attachments::{ATTACHMENT_CHUNK_BYTES, AttachmentHold, StoredUpload};
 pub use backup::{
     BackupAccount, BackupExport, BackupManifest, BackupPreview, BackupRecordEnvelope, BackupReport,
     WorkspaceBackupPayload, WorkspaceMailState, backup_sha256,

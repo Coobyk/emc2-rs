@@ -29,7 +29,9 @@ use emc2_store::{
     SafeStorageAdapter, StoreError, proposal_content_digest, resolve_data_key,
     resolve_desktop_data_key,
 };
+use futures_util::{Stream, StreamExt};
 use rune::Waker;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, watch};
 use tokio::task::AbortHandle;
 
@@ -519,6 +521,36 @@ impl MailTransport for ProviderDispatch {
         })
     }
 
+    fn retrieve_attachment<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a emc2_core::Mail,
+        file: &'a emc2_core::MailAttachment,
+    ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<Vec<u8>>> {
+        Box::pin(async move {
+            let transport = self.for_account(account);
+            transport.retrieve_attachment(account, mail, file).await
+        })
+    }
+
+    fn retrieve_attachment_stream<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a emc2_core::Mail,
+        file: &'a emc2_core::MailAttachment,
+        cancel: Arc<AtomicBool>,
+    ) -> emc2_mail::provider::BoxFuture<
+        'a,
+        emc2_mail::MailResult<emc2_mail::provider::AttachmentByteStream>,
+    > {
+        Box::pin(async move {
+            let transport = self.for_account(account);
+            transport
+                .retrieve_attachment_stream(account, mail, file, cancel)
+                .await
+        })
+    }
+
     fn search_provider<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -591,7 +623,7 @@ pub(crate) struct StateSnapshot {
 struct SerializingTransport {
     inner: Arc<dyn MailTransport>,
     store: Arc<MailStore>,
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SerializingTransport {
@@ -599,8 +631,24 @@ impl SerializingTransport {
         Self {
             inner,
             store,
-            gate: tokio::sync::Mutex::new(()),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+}
+
+struct GatedAttachmentStream {
+    inner: emc2_mail::provider::AttachmentByteStream,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Stream for GatedAttachmentStream {
+    type Item = MailResult<Vec<u8>>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
     }
 }
 
@@ -707,6 +755,27 @@ impl MailTransport for SerializingTransport {
         Box::pin(async move {
             let _permit = self.gate.lock().await;
             self.inner.retrieve_attachment(account, mail, file).await
+        })
+    }
+
+    fn retrieve_attachment_stream<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a emc2_core::MailAttachment,
+        cancel: Arc<AtomicBool>,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::provider::AttachmentByteStream>>
+    {
+        Box::pin(async move {
+            let permit = Arc::clone(&self.gate).lock_owned().await;
+            let inner = self
+                .inner
+                .retrieve_attachment_stream(account, mail, file, cancel)
+                .await?;
+            Ok(Box::pin(GatedAttachmentStream {
+                inner,
+                _permit: permit,
+            }) as emc2_mail::provider::AttachmentByteStream)
         })
     }
 
@@ -2667,7 +2736,7 @@ impl BackendWorker {
         if self.attachment_downloads.contains_key(&key) {
             return Ok(());
         }
-        let (cancel, mut cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(false);
         self.attachment_downloads.insert(key.clone(), cancel);
         let store = Arc::clone(&self.store);
         let service = Arc::clone(&self.service);
@@ -2679,19 +2748,31 @@ impl BackendWorker {
             let task_service = Arc::clone(&service);
             let task_mail_id = mail_id.clone();
             let task_attachment_id = attachment_id.clone();
-            let (was_cancelled, error) = tokio::select! {
-                result = BackendWorker::retrieve_attachment(
-                    &task_store,
-                    &task_service,
-                    &task_mail_id,
-                    &task_attachment_id,
-                    save_path.as_deref(),
-                ) => (false, result.err().map(|error| error.to_string())),
-                changed = cancelled.changed() => {
-                    let _ = changed;
-                    (true, None)
+            let provider_cancel = Arc::new(AtomicBool::new(false));
+            let watcher_cancel = Arc::clone(&provider_cancel);
+            let watcher_done = Arc::new(AtomicBool::new(false));
+            let watcher_finished = Arc::clone(&watcher_done);
+            thread::spawn(move || {
+                while !watcher_finished.load(Ordering::SeqCst) {
+                    if *cancelled.borrow() {
+                        watcher_cancel.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
                 }
-            };
+            });
+            let result = BackendWorker::retrieve_attachment(
+                &task_store,
+                &task_service,
+                &task_mail_id,
+                &task_attachment_id,
+                save_path.as_deref(),
+                provider_cancel.clone(),
+            )
+            .await;
+            watcher_done.store(true, Ordering::SeqCst);
+            let was_cancelled = provider_cancel.load(Ordering::SeqCst);
+            let error = result.err().map(|error| error.to_string());
             publish_state_snapshot(&store, &snapshots);
             let _ =
                 commands.send(BackendCommand::AttachmentDownloadTaskSettled { key: key.clone() });
@@ -2710,7 +2791,9 @@ impl BackendWorker {
         mail_id: &str,
         attachment_id: &str,
         save_path: Option<&std::path::Path>,
+        cancel: Arc<AtomicBool>,
     ) -> Result<(), BackendError> {
+        const ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
         let before = store
             .get_mail(mail_id)?
             .ok_or_else(|| BackendError("This email is unavailable.".into()))?;
@@ -2732,21 +2815,68 @@ impl BackendWorker {
         let account = store
             .get_account(&before.account_id)?
             .ok_or_else(|| BackendError("Account not found.".into()))?;
-        let bytes = service
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BackendError(MailError::Cancelled.to_string()));
+        }
+        let mut stream = service
             .transport()
-            .retrieve_attachment(&account, &before, &file)
-            .await?;
-        let saved = store.store_upload_bytes(
+            .retrieve_attachment_stream(&account, &before, &file, cancel.clone())
+            .await
+            .map_err(|error| BackendError(error.to_string()))?;
+        let upload_id = store.begin_upload(
             &account.account.id,
             &file.filename,
             &file.content_type,
-            vec![bytes],
-            25 * 1024 * 1024,
+            ATTACHMENT_BYTES,
         )?;
-        let upload_id = match saved {
-            DraftAttachment::Stored { id, .. } => id,
-            DraftAttachment::Inline { .. } => unreachable!("store_upload_bytes returns stored"),
-        };
+        let write_result = async {
+            let mut size = 0u64;
+            let mut seq = 0u64;
+            let mut digest = file.source_index.map(|index| {
+                let mut digest = Sha256::new();
+                digest.update(
+                    format!("{}:{}:{index}:", account.account.id, before.remote_id).as_bytes(),
+                );
+                digest
+            });
+            while let Some(chunk) = stream.next().await {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(BackendError(MailError::Cancelled.to_string()));
+                }
+                let chunk = chunk.map_err(|error| BackendError(error.to_string()))?;
+                size += chunk.len() as u64;
+                if size > ATTACHMENT_BYTES {
+                    return Err(BackendError(
+                        "Download supports attachments up to 25 MiB.".into(),
+                    ));
+                }
+                if let Some(digest) = &mut digest {
+                    digest.update(&chunk);
+                }
+                for piece in chunk.chunks(emc2_store::ATTACHMENT_CHUNK_BYTES) {
+                    store.append_upload(&upload_id, seq, piece)?;
+                    seq += 1;
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(BackendError(MailError::Cancelled.to_string()));
+            }
+            if file.size_is_estimate != Some(true) && size != file.size {
+                return Err(BackendError("Attachment size changed.".into()));
+            }
+            if let Some(digest) = digest
+                && format!("{:x}", digest.finalize()) != file.id
+            {
+                return Err(BackendError("Attachment identity changed.".into()));
+            }
+            store.finish_upload(&upload_id, size)?;
+            Ok::<(), BackendError>(())
+        }
+        .await;
+        if let Err(error) = write_result {
+            let _ = store.erase_upload(&upload_id);
+            return Err(error);
+        }
         let finish = || -> Result<(), BackendError> {
             let current = store
                 .get_mail(mail_id)?
@@ -5805,6 +5935,7 @@ fn sync_failure_for(error: &MailError) -> SyncFailure {
             (SyncFailureKind::Message, SyncFailurePhase::Read)
         }
         MailError::Conflict(_) => (SyncFailureKind::Unknown, SyncFailurePhase::Sync),
+        MailError::Cancelled => (SyncFailureKind::Transient, SyncFailurePhase::Connect),
         MailError::Transport(_)
         | MailError::Unavailable(_)
         | MailError::Http(_)
@@ -8120,6 +8251,115 @@ mod tests {
                 .expect("upload bytes"),
             bytes
         );
+    }
+
+    fn attachment_test_mail(
+        store: &Arc<MailStore>,
+        bytes: usize,
+        source_index: Option<u32>,
+    ) -> Mail {
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .next()
+            .expect("mail exists");
+        mail.attachments = Some(vec![emc2_core::MailAttachment {
+            id: "attachment-1".into(),
+            filename: "report.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: bytes as u64,
+            unavailable: Some(true),
+            content_id: None,
+            upload_id: None,
+            source_index,
+            remote_part: Some("remote-part".into()),
+            size_is_estimate: None,
+            content: None,
+        }]);
+        store.save_mail(&mail).expect("save mail");
+        mail
+    }
+
+    fn wait_for_download_finish(bridge: &BackendBridge, key: &str) -> (bool, Option<String>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "attachment download did not finish");
+            if let Some(BackendEvent::AttachmentDownloadFinished {
+                key: finished,
+                cancelled,
+                error,
+            }) = bridge.recv_event(remaining.min(Duration::from_millis(100)))
+                && finished == key
+            {
+                return (cancelled, error);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_attachment_stream_erases_partial_upload_without_rebinding() {
+        let (store, dir) = synthetic_store("attachment-cancel-stream");
+        let transport = Arc::new(MockTransport::new());
+        let bytes = b"synthetic streamed attachment bytes".repeat(64);
+        transport.set_attachment_bytes(bytes.clone());
+        transport.set_attachment_cancel_gate(true);
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        let mail = attachment_test_mail(&store, bytes.len(), None);
+        bridge
+            .send(BackendCommand::RetrieveAttachment {
+                mail_id: mail.id.clone(),
+                attachment_id: "attachment-1".into(),
+            })
+            .expect("retrieve command accepted");
+        bridge
+            .send(BackendCommand::CancelAttachmentDownload {
+                mail_id: mail.id.clone(),
+                attachment_id: "attachment-1".into(),
+            })
+            .expect("cancel command accepted");
+        let (cancelled, error) =
+            wait_for_download_finish(&bridge, &format!("{}:attachment-1", mail.id));
+        assert!(cancelled, "download was not reported as cancelled");
+        assert!(error.is_none_or(|error| error.contains("cancelled")));
+        let current = store.get_mail(&mail.id).unwrap().unwrap();
+        let file = &current.attachments.as_deref().unwrap()[0];
+        assert_eq!(file.unavailable, Some(true));
+        assert_eq!(file.upload_id, None);
+        let uploads: Vec<emc2_store::StoredUpload> = store.list_records("upload").expect("uploads");
+        assert!(uploads.is_empty(), "partial upload survived cancellation");
+    }
+
+    #[test]
+    fn attachment_source_hash_mismatch_erases_streamed_upload_without_rebinding() {
+        let (store, dir) = synthetic_store("attachment-hash-stream");
+        let transport = Arc::new(MockTransport::new());
+        let bytes = b"synthetic hashed attachment".to_vec();
+        transport.set_attachment_bytes(bytes.clone());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        let mail = attachment_test_mail(&store, bytes.len(), Some(0));
+        bridge
+            .send(BackendCommand::RetrieveAttachment {
+                mail_id: mail.id.clone(),
+                attachment_id: "attachment-1".into(),
+            })
+            .expect("retrieve command accepted");
+        let (cancelled, error) =
+            wait_for_download_finish(&bridge, &format!("{}:attachment-1", mail.id));
+        assert!(!cancelled);
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| error.contains("identity changed")),
+            "unexpected error: {error:?}"
+        );
+        let current = store.get_mail(&mail.id).unwrap().unwrap();
+        let file = &current.attachments.as_deref().unwrap()[0];
+        assert_eq!(file.unavailable, Some(true));
+        assert_eq!(file.upload_id, None);
+        let uploads: Vec<emc2_store::StoredUpload> = store.list_records("upload").expect("uploads");
+        assert!(uploads.is_empty(), "rejected upload survived validation");
     }
 
     #[test]
