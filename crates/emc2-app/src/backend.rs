@@ -2839,10 +2839,24 @@ impl BackendWorker {
                 );
                 digest
             });
-            while let Some(chunk) = stream.next().await {
+            loop {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(BackendError(MailError::Cancelled.to_string()));
                 }
+                let next = tokio::select! {
+                    next = stream.next() => next,
+                    _ = async {
+                        loop {
+                            if cancel.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    } => {
+                        return Err(BackendError(MailError::Cancelled.to_string()));
+                    }
+                };
+                let Some(chunk) = next else { break };
                 let chunk = chunk.map_err(|error| BackendError(error.to_string()))?;
                 size += chunk.len() as u64;
                 if size > ATTACHMENT_BYTES {

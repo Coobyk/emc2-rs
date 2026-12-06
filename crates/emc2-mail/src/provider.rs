@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpStream, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -878,11 +879,27 @@ fn remote_parts(mail: &Mail) -> MailResult<(u32, u32)> {
     Ok((validity, uid))
 }
 
-fn connect_imap_tls(
+fn spawn_imap_cancel_watcher(cancel: Arc<AtomicBool>, tcp: TcpStream, finished: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        while !finished.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = tcp.shutdown(Shutdown::Both);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+}
+
+fn connect_imap_tls_parts(
     host: &str,
     port: u16,
     tls: &TlsConnector,
-) -> MailResult<imap::Client<native_tls::TlsStream<std::net::TcpStream>>> {
+    cancel: Option<&Arc<AtomicBool>>,
+) -> MailResult<(
+    imap::Client<native_tls::TlsStream<std::net::TcpStream>>,
+    std::net::TcpStream,
+)> {
     let addresses = (host, port)
         .to_socket_addrs()
         .map_err(MailError::transport)?;
@@ -901,10 +918,27 @@ fn connect_imap_tls(
         stream
             .set_write_timeout(Some(Duration::from_secs(60)))
             .map_err(MailError::transport)?;
+        let cancel_stream = stream.try_clone().map_err(MailError::transport)?;
+        if let Some(cancel) = cancel {
+            let connect_finished = Arc::new(AtomicBool::new(false));
+            spawn_imap_cancel_watcher(
+                Arc::clone(cancel),
+                cancel_stream.try_clone().map_err(MailError::transport)?,
+                Arc::clone(&connect_finished),
+            );
+            let connected = (|| {
+                let tls_stream = tls.connect(host, stream).map_err(MailError::transport)?;
+                let mut client = imap::Client::new(tls_stream);
+                client.read_greeting().map_err(MailError::transport)?;
+                MailResult::Ok(client)
+            })();
+            connect_finished.store(true, Ordering::SeqCst);
+            return connected.map(|client| (client, cancel_stream));
+        }
         let tls_stream = tls.connect(host, stream).map_err(MailError::transport)?;
         let mut client = imap::Client::new(tls_stream);
         client.read_greeting().map_err(MailError::transport)?;
-        return Ok(client);
+        return Ok((client, cancel_stream));
     }
     Err(MailError::transport(last_error.map_or_else(
         || "no IMAP server address resolved".to_string(),
@@ -912,9 +946,14 @@ fn connect_imap_tls(
     )))
 }
 
-fn imap_session(
+fn imap_session_parts_cancellable(
     account: &StoredAccount,
-) -> MailResult<imap::Session<native_tls::TlsStream<std::net::TcpStream>>> {
+    cancel: Option<Arc<AtomicBool>>,
+    finished: Arc<AtomicBool>,
+) -> MailResult<(
+    imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
+    std::net::TcpStream,
+)> {
     let (host, port, _, _) = ProviderPresets::account_settings(account)?;
     let username = account
         .credentials
@@ -929,10 +968,34 @@ fn imap_session(
     let tls = TlsConnector::builder()
         .build()
         .map_err(MailError::transport)?;
-    let client = connect_imap_tls(host.as_str(), port, &tls)?;
-    client
+    let (client, cancel_stream) =
+        connect_imap_tls_parts(host.as_str(), port, &tls, cancel.as_ref())?;
+    if let Some(cancel) = cancel {
+        spawn_imap_cancel_watcher(
+            cancel,
+            cancel_stream.try_clone().map_err(MailError::transport)?,
+            finished,
+        );
+    }
+    let session = client
         .login(username, password)
-        .map_err(|error| MailError::transport(error.0))
+        .map_err(|error| MailError::transport(error.0))?;
+    Ok((session, cancel_stream))
+}
+
+fn imap_session_parts(
+    account: &StoredAccount,
+) -> MailResult<(
+    imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
+    std::net::TcpStream,
+)> {
+    imap_session_parts_cancellable(account, None, Arc::new(AtomicBool::new(false)))
+}
+
+fn imap_session(
+    account: &StoredAccount,
+) -> MailResult<imap::Session<native_tls::TlsStream<std::net::TcpStream>>> {
+    imap_session_parts(account).map(|(session, _)| session)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2001,6 +2064,98 @@ impl MailTransport for ImapSmtpTransport {
         })
     }
 
+    fn retrieve_attachment_stream<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mail: &'a Mail,
+        file: &'a MailAttachment,
+        cancel: Arc<AtomicBool>,
+    ) -> BoxFuture<'a, MailResult<AttachmentByteStream>> {
+        Box::pin(async move {
+            const ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+            if file.size_is_estimate != Some(true) && file.size > ATTACHMENT_BYTES {
+                return Err(MailError::InvalidInput(
+                    "Download supports attachments up to 25 MiB.".into(),
+                ));
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            let (validation_account, validation_mail, validation_file) =
+                (account.clone(), mail.clone(), file.clone());
+            let validation_cancel = Arc::clone(&cancel);
+            let mut validation = tokio::task::spawn_blocking(move || {
+                validate_imap_attachment_part(
+                    &validation_account,
+                    &validation_mail,
+                    &validation_file,
+                    validation_cancel,
+                )
+            });
+            let (validity, uid, mailbox, part_id, encoding) = tokio::select! {
+                result = &mut validation => result.map_err(|_| MailError::Join)??,
+                _ = async {
+                    loop {
+                        if cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => {
+                    return Err(MailError::Cancelled);
+                }
+            };
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let download_account = account.clone();
+            let download_file = file.clone();
+            let download_cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                let result = (|| -> MailResult<()> {
+                    let finished = Arc::new(AtomicBool::new(false));
+                    let (mut imap, _cancel_tcp) = ManualImap::connect(
+                        &download_account,
+                        Arc::clone(&download_cancel),
+                        Arc::clone(&finished),
+                    )?;
+                    let result = (|| {
+                        imap.examine(&mailbox, validity)?;
+                        let mut decoder = ImapTransferDecoder::new(&encoding)?;
+                        let bytes =
+                            imap.stream_part(uid, &part_id, &mut decoder, &download_cancel, &tx)?;
+                        if download_file.size_is_estimate != Some(true)
+                            && bytes != download_file.size
+                        {
+                            return Err(MailError::rejected("Attachment size changed."));
+                        }
+                        if download_cancel.load(Ordering::SeqCst) {
+                            return Err(MailError::Cancelled);
+                        }
+                        let _ = imap.command("LOGOUT");
+                        Ok(())
+                    })();
+                    finished.store(true, Ordering::SeqCst);
+                    result
+                })();
+                if let Err(error) = result {
+                    let error = if download_cancel.load(Ordering::SeqCst) {
+                        MailError::Cancelled
+                    } else {
+                        error
+                    };
+                    let _ = tx.send(Err(error));
+                }
+            });
+            Ok(Box::pin(async_stream::try_stream! {
+                while let Some(item) = rx.recv().await {
+                    yield item?;
+                }
+            }) as AttachmentByteStream)
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -2550,6 +2705,485 @@ fn envelope_addresses(values: Option<&[imap_proto::types::Address<'_>]>) -> Stri
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImapQuotedPrintableState {
+    None,
+    Equals,
+    Hex(u8),
+}
+
+#[derive(Debug)]
+enum ImapTransferDecoder {
+    Binary,
+    Base64 {
+        value: u32,
+        bits: u8,
+        symbols: u8,
+    },
+    QuotedPrintable {
+        state: ImapQuotedPrintableState,
+        pending_whitespace: Vec<u8>,
+        crlf: bool,
+    },
+}
+
+impl ImapTransferDecoder {
+    fn new(encoding: &imap_proto::types::ContentEncoding<'_>) -> MailResult<Self> {
+        Ok(match encoding {
+            imap_proto::types::ContentEncoding::Base64 => Self::Base64 {
+                value: 0,
+                bits: 0,
+                symbols: 0,
+            },
+            imap_proto::types::ContentEncoding::QuotedPrintable => Self::QuotedPrintable {
+                state: ImapQuotedPrintableState::None,
+                pending_whitespace: Vec::new(),
+                crlf: false,
+            },
+            imap_proto::types::ContentEncoding::SevenBit
+            | imap_proto::types::ContentEncoding::EightBit
+            | imap_proto::types::ContentEncoding::Binary => Self::Binary,
+            imap_proto::types::ContentEncoding::Other(_) => {
+                return Err(MailError::Unavailable(
+                    "This attachment encoding is unsupported.".into(),
+                ));
+            }
+        })
+    }
+
+    fn push(&mut self, input: &[u8], finish: bool) -> MailResult<Vec<u8>> {
+        match self {
+            Self::Binary => {
+                if input.len() > 25 * 1024 * 1024 {
+                    return Err(MailError::ParseLimit);
+                }
+                Ok(input.to_vec())
+            }
+            Self::Base64 {
+                value,
+                bits,
+                symbols,
+            } => {
+                let mut output = Vec::new();
+                for byte in input.iter().copied() {
+                    if byte.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if byte == b'=' {
+                        match symbols {
+                            0 => {}
+                            2 | 3 => {
+                                *value = 0;
+                                *bits = 0;
+                                *symbols = 0;
+                            }
+                            _ => return Err(MailError::Parse),
+                        }
+                        continue;
+                    }
+                    let digit = match byte {
+                        b'A'..=b'Z' => u32::from(byte - b'A'),
+                        b'a'..=b'z' => u32::from(byte - b'a' + 26),
+                        b'0'..=b'9' => u32::from(byte - b'0' + 52),
+                        b'+' => 62,
+                        b'/' => 63,
+                        _ => return Err(MailError::Parse),
+                    };
+                    *value = (*value << 6) | digit;
+                    *bits += 6;
+                    *symbols = (*symbols + 1) & 3;
+                    while *bits >= 8 {
+                        *bits -= 8;
+                        output.push(((*value >> *bits) & 0xff) as u8);
+                        if *bits == 0 {
+                            *value = 0;
+                        } else {
+                            *value &= (1 << *bits) - 1;
+                        }
+                    }
+                }
+                let _ = finish;
+                Ok(output)
+            }
+            Self::QuotedPrintable {
+                state,
+                pending_whitespace,
+                crlf,
+            } => {
+                fn hex(byte: u8) -> Option<u8> {
+                    match byte {
+                        b'0'..=b'9' => Some(byte - b'0'),
+                        b'a'..=b'f' => Some(byte - b'a' + 10),
+                        b'A'..=b'F' => Some(byte - b'A' + 10),
+                        _ => None,
+                    }
+                }
+                let mut output = Vec::new();
+                for byte in input.iter().copied() {
+                    match byte {
+                        b'=' => {
+                            output.append(pending_whitespace);
+                            if *state != ImapQuotedPrintableState::None {
+                                return Err(MailError::Parse);
+                            }
+                            *state = ImapQuotedPrintableState::Equals;
+                        }
+                        b'\r' => {
+                            *crlf = true;
+                        }
+                        b'\n' => {
+                            if *state == ImapQuotedPrintableState::Equals {
+                                *state = ImapQuotedPrintableState::None;
+                            } else {
+                                pending_whitespace.clear();
+                                output.extend_from_slice(if *crlf { b"\r\n" } else { b"\n" });
+                            }
+                        }
+                        _ => match *state {
+                            ImapQuotedPrintableState::None => {
+                                if byte.is_ascii_whitespace() {
+                                    pending_whitespace.push(byte);
+                                } else {
+                                    output.append(pending_whitespace);
+                                    output.push(byte);
+                                }
+                            }
+                            ImapQuotedPrintableState::Equals => {
+                                if let Some(high) = hex(byte) {
+                                    *state = ImapQuotedPrintableState::Hex(high);
+                                } else if !byte.is_ascii_whitespace() {
+                                    return Err(MailError::Parse);
+                                }
+                            }
+                            ImapQuotedPrintableState::Hex(high) => {
+                                let Some(low) = hex(byte) else {
+                                    return Err(MailError::Parse);
+                                };
+                                *state = ImapQuotedPrintableState::None;
+                                output.append(pending_whitespace);
+                                output.push((high << 4) | low);
+                            }
+                        },
+                    }
+                }
+                if finish {
+                    output.append(pending_whitespace);
+                }
+                Ok(output)
+            }
+        }
+    }
+}
+
+struct ManualImap<S> {
+    stream: S,
+    tag: u32,
+}
+
+impl ManualImap<native_tls::TlsStream<TcpStream>> {
+    fn connect(
+        account: &StoredAccount,
+        cancel: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> MailResult<(Self, TcpStream)> {
+        let (host, port, _, _) = ProviderPresets::account_settings(account)?;
+        let username = account
+            .credentials
+            .username
+            .clone()
+            .unwrap_or_else(|| account.account.email.clone());
+        let password = account
+            .credentials
+            .password
+            .clone()
+            .ok_or_else(|| MailError::InvalidInput("missing IMAP password".into()))?;
+        let addresses = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(MailError::transport)?;
+        let mut last_error = None;
+        for address in addresses {
+            let tcp = match TcpStream::connect_timeout(&address, Duration::from_secs(15)) {
+                Ok(tcp) => tcp,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            tcp.set_read_timeout(Some(Duration::from_secs(60)))
+                .map_err(MailError::transport)?;
+            tcp.set_write_timeout(Some(Duration::from_secs(60)))
+                .map_err(MailError::transport)?;
+            let cancel_tcp = tcp.try_clone().map_err(MailError::transport)?;
+            spawn_imap_cancel_watcher(
+                cancel.clone(),
+                cancel_tcp.try_clone().map_err(MailError::transport)?,
+                finished.clone(),
+            );
+            let tls = TlsConnector::builder()
+                .build()
+                .map_err(MailError::transport)?;
+            let stream = tls.connect(&host, tcp).map_err(MailError::transport)?;
+            let mut this = Self { stream, tag: 0 };
+            this.read_line()?;
+            this.command(&format!(
+                "LOGIN {} {}",
+                imap_quote(&username),
+                imap_quote(&password)
+            ))?;
+            return Ok((this, cancel_tcp));
+        }
+        Err(MailError::transport(last_error.map_or_else(
+            || "no IMAP server address resolved".to_string(),
+            |error| error.to_string(),
+        )))
+    }
+}
+
+impl<S: Read + Write> ManualImap<S> {
+    fn read_line(&mut self) -> MailResult<String> {
+        let mut bytes = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            let count = self.stream.read(&mut byte).map_err(MailError::transport)?;
+            if count == 0 {
+                return Err(MailError::transport("IMAP connection closed"));
+            }
+            bytes.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+            if bytes.len() > 65_536 {
+                return Err(MailError::ParseLimit);
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| MailError::Parse)
+    }
+
+    fn command(&mut self, command: &str) -> MailResult<Vec<String>> {
+        self.tag += 1;
+        let tag = format!("mc{:04x}", self.tag);
+        self.stream
+            .write_all(format!("{tag} {command}\r\n").as_bytes())
+            .and_then(|_| self.stream.flush())
+            .map_err(MailError::transport)?;
+        let mut lines = Vec::new();
+        loop {
+            let line = self.read_line()?;
+            if line.starts_with(&(tag.clone() + " ")) {
+                if line.contains(" OK") {
+                    return Ok(lines);
+                }
+                return Err(MailError::transport(line.trim().to_string()));
+            }
+            lines.push(line);
+        }
+    }
+
+    fn examine(&mut self, mailbox: &str, expected_validity: u32) -> MailResult<()> {
+        let lines = self.command(&format!("EXAMINE {}", imap_quote(mailbox)))?;
+        let found = lines.iter().any(|line| {
+            line.contains("[UIDVALIDITY ")
+                && line
+                    .split("[UIDVALIDITY ")
+                    .nth(1)
+                    .and_then(|rest| rest.split([' ', ']']).next())
+                    .and_then(|value| value.parse::<u32>().ok())
+                    == Some(expected_validity)
+        });
+        if !found {
+            return Err(MailError::Conflict(
+                "Mailbox identifiers changed. Sync before downloading.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn stream_part(
+        &mut self,
+        uid: u32,
+        part_id: &str,
+        decoder: &mut ImapTransferDecoder,
+        cancel: &AtomicBool,
+        tx: &tokio::sync::mpsc::UnboundedSender<MailResult<Vec<u8>>>,
+    ) -> MailResult<u64> {
+        self.tag += 1;
+        let tag = format!("mc{:04x}", self.tag);
+        self.stream
+            .write_all(format!("{tag} UID FETCH {uid} (UID BODY.PEEK[{part_id}])\r\n").as_bytes())
+            .and_then(|_| self.stream.flush())
+            .map_err(MailError::transport)?;
+        let header = loop {
+            let line = self.read_line()?;
+            if line.starts_with(&(tag.clone() + " ")) {
+                return Err(MailError::rejected(
+                    "Attachment part is no longer available. Sync before downloading.",
+                ));
+            }
+            if line.starts_with("* ") && line.contains(" FETCH ") && line.contains('{') {
+                break line;
+            }
+        };
+        if !header.contains(&format!("UID {uid}"))
+            || !header
+                .to_ascii_uppercase()
+                .contains(&format!("BODY[{part_id}]").to_ascii_uppercase())
+        {
+            return Err(MailError::rejected("Email identity changed."));
+        }
+        let literal = header
+            .rsplit('{')
+            .next()
+            .and_then(|rest| rest.split('}').next())
+            .and_then(|value| value.trim_end_matches('+').parse::<u64>().ok())
+            .ok_or(MailError::Parse)?;
+        let mut remaining = literal;
+        let mut decoded_total = 0u64;
+        let mut buffer = [0u8; 65_536];
+        while remaining > 0 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            let wanted = remaining.min(buffer.len() as u64) as usize;
+            let count = self
+                .stream
+                .read(&mut buffer[..wanted])
+                .map_err(MailError::transport)?;
+            if count == 0 {
+                return Err(MailError::transport("IMAP connection closed"));
+            }
+            remaining -= count as u64;
+            let decoded = decoder.push(&buffer[..count], remaining == 0)?;
+            decoded_total += decoded.len() as u64;
+            if decoded_total > 25 * 1024 * 1024 {
+                return Err(MailError::ParseLimit);
+            }
+            if !decoded.is_empty() && tx.send(Ok(decoded)).is_err() {
+                return Err(MailError::Cancelled);
+            }
+        }
+        if literal == 0 {
+            let decoded = decoder.push(&[], true)?;
+            decoded_total += decoded.len() as u64;
+            if !decoded.is_empty() && tx.send(Ok(decoded)).is_err() {
+                return Err(MailError::Cancelled);
+            }
+        }
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MailError::Cancelled);
+            }
+            let line = self.read_line()?;
+            if line.starts_with(&(tag.clone() + " ")) {
+                if line.contains(" OK") {
+                    return Ok(decoded_total);
+                }
+                return Err(MailError::transport(line.trim().to_string()));
+            }
+        }
+    }
+}
+
+fn validate_imap_attachment_part(
+    account: &StoredAccount,
+    mail: &Mail,
+    file: &MailAttachment,
+    cancel: Arc<AtomicBool>,
+) -> MailResult<(
+    u32,
+    u32,
+    String,
+    String,
+    imap_proto::types::ContentEncoding<'static>,
+)> {
+    let (validity, uid) = imap_download_ids(mail)?;
+    let mailbox_name = mail
+        .mailbox
+        .as_ref()
+        .map(|mailbox| mailbox.path.clone())
+        .unwrap_or_else(|| "INBOX".into());
+    let validation_finished = Arc::new(AtomicBool::new(false));
+    let session_result = imap_session_parts_cancellable(
+        account,
+        Some(cancel.clone()),
+        Arc::clone(&validation_finished),
+    );
+    let (mut session, _cancel_tcp) = match session_result {
+        Ok(parts) => parts,
+        Err(error) => {
+            validation_finished.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    let result = (|| {
+        let selected = select_mailbox(&mut session, &mailbox_name)?;
+        if selected.uid_validity != Some(validity) {
+            return Err(MailError::Conflict(
+                "Mailbox identifiers changed. Sync before downloading.".into(),
+            ));
+        }
+        let fetched = session
+            .uid_fetch(uid.to_string(), "(UID ENVELOPE BODYSTRUCTURE)")
+            .map_err(MailError::transport)?;
+        let Some(metadata) = fetched.iter().find(|fetch| fetch.uid == Some(uid)) else {
+            return Err(MailError::rejected("Email identity changed."));
+        };
+        if let Some(expected) = &mail.message_id {
+            let actual = metadata
+                .envelope()
+                .and_then(|envelope| envelope.message_id)
+                .map(|value| {
+                    String::from_utf8_lossy(value)
+                        .trim()
+                        .trim_matches(['<', '>'])
+                        .to_string()
+                });
+            if actual.as_deref() != Some(expected.as_str()) {
+                return Err(MailError::rejected("Email identity changed."));
+            }
+        }
+        let mut files = Vec::new();
+        let mut nodes = 0usize;
+        let structure = metadata.bodystructure().ok_or(MailError::Parse)?;
+        collect_imap_attachments(
+            &account.account.id,
+            &mail.remote_id,
+            structure,
+            &mut Vec::new(),
+            0,
+            &mut nodes,
+            &mut files,
+        )?;
+        let matches: Vec<_> = files
+            .iter()
+            .filter(|part| {
+                part.filename == file.filename
+                    && file
+                        .remote_part
+                        .as_ref()
+                        .is_none_or(|remote| Some(remote) == part.remote_part.as_ref())
+            })
+            .collect();
+        if matches.len() != 1 {
+            return Err(MailError::rejected(
+                "Attachment part identity is ambiguous. Sync before downloading.",
+            ));
+        }
+        let part_id = matches[0]
+            .remote_part
+            .clone()
+            .ok_or_else(|| MailError::rejected("Attachment part is unavailable."))?;
+        let encoding =
+            imap_part_encoding(structure, &mut Vec::new(), &part_id).ok_or(MailError::Parse)?;
+        Ok((validity, uid, mailbox_name, part_id, encoding))
+    })();
+    let _ = session.logout();
+    validation_finished.store(true, Ordering::SeqCst);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(MailError::Cancelled);
+    }
+    result
 }
 
 fn imap_part_encoding(
@@ -4730,6 +5364,170 @@ mod tests {
             .as_slice(),
         ] {
             assert!(parse_copyuid(invalid, 42).is_err());
+        }
+    }
+
+    struct ScriptedImap {
+        input: Vec<u8>,
+        offset: usize,
+        output: Vec<u8>,
+    }
+
+    impl ScriptedImap {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                input,
+                offset: 0,
+                output: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for ScriptedImap {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let available = self.input.len().saturating_sub(self.offset);
+            let count = available.min(output.len());
+            output[..count].copy_from_slice(&self.input[self.offset..self.offset + count]);
+            self.offset += count;
+            Ok(count)
+        }
+    }
+
+    impl Write for ScriptedImap {
+        fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(input);
+            Ok(input.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scripted_fetch_response(uid: u32, part_id: &str, literal: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "* 1 FETCH (UID {uid} BODY[{part_id}] {{{}}}\r\n",
+            literal.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(literal);
+        response.extend_from_slice(b")\r\nmc0001 OK Fetch completed\r\n");
+        response
+    }
+
+    #[test]
+    fn manual_imap_literal_stream_decodes_base64_in_socket_sized_chunks() {
+        let payload: Vec<u8> = (0..=251u8).cycle().take(200_000).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let mut wire = Vec::new();
+        for line in encoded.as_bytes().chunks(76) {
+            wire.extend_from_slice(line);
+            wire.extend_from_slice(b"\r\n");
+        }
+        let response = scripted_fetch_response(42, "2", &wire);
+        let scripted = ScriptedImap::new(response);
+        let mut imap = ManualImap {
+            stream: scripted,
+            tag: 0,
+        };
+        let mut decoder =
+            ImapTransferDecoder::new(&imap_proto::types::ContentEncoding::Base64).expect("decoder");
+        let cancel = AtomicBool::new(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let total = imap
+            .stream_part(42, "2", &mut decoder, &cancel, &tx)
+            .expect("literal streams");
+        assert_eq!(total, payload.len() as u64);
+        assert!(
+            String::from_utf8_lossy(&imap.stream.output)
+                .contains("mc0001 UID FETCH 42 (UID BODY.PEEK[2])")
+        );
+        let mut chunks = Vec::new();
+        let mut decoded = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let chunk = chunk.expect("chunk");
+            decoded.extend_from_slice(&chunk);
+            chunks.push(chunk.len());
+        }
+        assert_eq!(decoded, payload);
+        assert!(chunks.len() > 1, "expected incremental chunks: {chunks:?}");
+    }
+
+    #[test]
+    fn manual_imap_literal_stream_rejects_wrong_uid_before_decoding() {
+        let response = scripted_fetch_response(43, "2", b"QUJD");
+        let scripted = ScriptedImap::new(response);
+        let mut imap = ManualImap {
+            stream: scripted,
+            tag: 0,
+        };
+        let mut decoder =
+            ImapTransferDecoder::new(&imap_proto::types::ContentEncoding::Base64).expect("decoder");
+        let cancel = AtomicBool::new(false);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let error = imap
+            .stream_part(42, "2", &mut decoder, &cancel, &tx)
+            .expect_err("uid mismatch rejects");
+        assert!(matches!(error, MailError::Rejected(_)));
+    }
+
+    #[test]
+    fn imap_streaming_transfer_decoders_match_whole_input_decoding_across_chunks() {
+        let payload: Vec<u8> = (0..=255u8).cycle().take(8191).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+        for width in [1usize, 2, 3, 4, 5, 7, 64, 1024] {
+            let mut decoder = ImapTransferDecoder::new(&imap_proto::types::ContentEncoding::Base64)
+                .expect("decoder");
+            let mut decoded = Vec::new();
+            let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(width).collect();
+            for (index, chunk) in chunks.iter().enumerate() {
+                decoded.extend(
+                    decoder
+                        .push(chunk, index + 1 == chunks.len())
+                        .unwrap_or_else(|error| {
+                            panic!("decode width {width} index {index} chunk {chunk:?}: {error}")
+                        }),
+                );
+            }
+            assert_eq!(decoded, payload, "base64 width {width}");
+        }
+
+        let mut noncanonical =
+            ImapTransferDecoder::new(&imap_proto::types::ContentEncoding::Base64).expect("decoder");
+        assert_eq!(noncanonical.push(b"MR", false).expect("prefix"), vec![0x31]);
+        assert!(noncanonical.push(b"==", true).expect("padding").is_empty());
+
+        let qp_payload = b"hello world\r\nsoftwrap\xff".as_slice();
+        let encoded_qp = "hello=20world\r\nsoft=\r\nwrap=FF";
+        for width in [1usize, 2, 3, 4, 5, 8, 64] {
+            let mut decoder =
+                ImapTransferDecoder::new(&imap_proto::types::ContentEncoding::QuotedPrintable)
+                    .expect("decoder");
+            let mut decoded = Vec::new();
+            let chunks: Vec<&[u8]> = encoded_qp.as_bytes().chunks(width).collect();
+            for (index, chunk) in chunks.iter().enumerate() {
+                decoded.extend(
+                    decoder
+                        .push(chunk, index + 1 == chunks.len())
+                        .expect("decode chunk"),
+                );
+            }
+            assert_eq!(decoded, qp_payload, "quoted-printable width {width}");
+        }
+
+        for (encoded, expected) in [
+            ("abc  \r\nxyz", b"abc\r\nxyz".as_slice()),
+            ("abc  \nxyz", b"abc\nxyz".as_slice()),
+            ("abc  =\r\nxyz", b"abc  xyz".as_slice()),
+        ] {
+            let mut decoder =
+                ImapTransferDecoder::new(&imap_proto::types::ContentEncoding::QuotedPrintable)
+                    .expect("decoder");
+            assert_eq!(
+                decoder.push(encoded.as_bytes(), true).expect("decode"),
+                expected,
+                "{encoded:?}"
+            );
         }
     }
 
