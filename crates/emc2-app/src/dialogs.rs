@@ -6,8 +6,8 @@ use emc2_core::{
     unsubscribe_url,
 };
 use rune::{
-    Align, Anim, Color, Curve, Easing, El, Key, Link, ScrollSpec, Side, Span, Transition, Tx, col,
-    el, rich, row, spacer, text,
+    Align, Anim, Color, Curve, Easing, El, Key, Link, ScrollSpec, Side, Span, Spring, Transition,
+    Tx, col, el, rich, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Select,
@@ -22,7 +22,7 @@ use crate::state::{
     AppState, BackendCommand, CalendarEventStepTarget, ComposeMode, ComposeState, DialogKind,
     MailView, MenuAnchor, NavRoute, SavedViewEditKind, SettingsSection, ToastKind, WorkView,
 };
-use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL, RADIUS_PANE};
+use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TeachConditionChoice {
@@ -146,15 +146,18 @@ pub(crate) fn dialog_frame_with_close(
         .w(width)
         .max_w(width)
         .max_h(680.0)
-        .radius(RADIUS_PANE)
-        .fill(theme.surface)
-        .border(1.0, theme.control_border)
+        .radius(14.0)
+        .fill(theme.surface.alpha(0.82))
+        .border(1.0, theme.line_2)
         .shadow(
-            14.0,
-            38.0,
-            Color::BLACK.alpha(if theme.is_dark { 0.46 } else { 0.2 }),
+            24.0,
+            64.0,
+            Color::BLACK.alpha(if theme.is_dark { 0.55 } else { 0.18 }),
         )
-        .clip_rounded(RADIUS_PANE)
+        .backdrop_blur(16.0)
+        .transition(Transition::scale(0.98).combined(Transition::offset(0.0, 8.0)))
+        .transition_motion(Spring::new(0.42, 0.186), Anim::INSTANT)
+        .clip_rounded(14.0)
         .child(
             row()
                 .key("dialog-header")
@@ -182,12 +185,18 @@ pub(crate) fn dialog_frame_with_close(
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
+        .transition(Transition::none())
         .child(
             el().key(format!("{key}-scrim"))
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .fill(theme.bg.alpha(0.48)),
+                .fill(theme.bg.alpha(0.48))
+                .transition(Transition::opacity())
+                .transition_motion(
+                    Curve::tween(0.2, Easing::cubic(0.22, 1.0, 0.36, 1.0)),
+                    Anim::INSTANT,
+                ),
         )
         .child(
             col()
@@ -195,8 +204,9 @@ pub(crate) fn dialog_frame_with_close(
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .padding(16.0)
+                .padding(24.0)
                 .center()
+                .transition(Transition::none())
                 .child(panel),
         )
 }
