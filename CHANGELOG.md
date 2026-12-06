@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- The pop-out composer now has Electron-style edge and corner resizing with directional bounds, viewport clamping and immediate drag response.
+
 - Google mail and Calendar HTTP endpoints are now isolated behind injectable endpoint configuration, with loopback synthetic integration coverage for token exchange, Gmail inbox retrieval, account identity and Calendar free/busy request behavior; production endpoints are unchanged.
 - Attachment downloads now follow the browser object-url outcome instead of opening a save dialog: clicks write directly to the system download directory with sanitized filenames and non-overwriting `name (n).ext` collision handling, while provider-held files still retrieve/rebind encrypted bytes before the write.
 - Gmail and IMAP attachment retrieval now use the Electron streaming contract more closely: metadata/part identity is validated first, provider bytes are parsed incrementally without materializing the encoded and decoded copies together, strict byte caps are enforced, cancellation aborts active provider I/O and socket reads, decoded chunks are appended incrementally to encrypted upload storage, partial uploads are erased on failure or cancellation, exact size/source-hash validation runs before rebinding, and upload completion no longer materializes every stored chunk at once. IMAP uses bounded literal reads with incremental base64/quoted-printable transfer decoding and validated mailbox/part identity.

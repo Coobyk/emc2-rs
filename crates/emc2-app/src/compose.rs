@@ -5,7 +5,7 @@ use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Utc};
 use emc2_core::{
     Draft, DraftAttachment, OutboxState, compose_link, missed_schedule, valid_compose_markup,
 };
-use rune::{Align, Color, Current, El, FileDialogOptions, Side, col, el, row, text};
+use rune::{Align, Color, Current, Cursor, El, FileDialogOptions, Phase, Side, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
     TextArea, TextInput,
@@ -13,7 +13,8 @@ use rune_kit::{
 
 use crate::icons;
 use crate::state::{
-    AppState, AppToast, BackendCommand, ComposeMode, ComposeState, RecipientField, ToastKind,
+    AppState, AppToast, BackendCommand, ComposeMode, ComposeState, ComposerBox, RecipientField,
+    ToastKind,
 };
 use crate::theme::{Emc2Theme, RADIUS_CONTROL, RADIUS_PANE, RADIUS_PRIMARY};
 
@@ -2229,6 +2230,10 @@ fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> E
                 if let Some(compose) = &mut s.compose {
                     compose.expanded = !compose.expanded;
                     compose.minimized = false;
+                    if compose.expanded {
+                        compose.window_box = None;
+                        compose.resize_start_box = None;
+                    }
                 }
             },
         ))
@@ -2468,6 +2473,100 @@ fn schedule_popover(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El
             )
             .anchored_fit("compose-send-later", Side::Top, Align::Start, 6.0),
     )
+}
+
+fn default_composer_box(viewport_size: (f32, f32)) -> ComposerBox {
+    let width = (viewport_size.0 - 40.0).clamp(320.0, 720.0);
+    let height = (viewport_size.1 - 96.0).clamp(320.0, 700.0);
+    ComposerBox {
+        x: viewport_size.0 - width - 20.0,
+        y: viewport_size.1 - height - 20.0,
+        width,
+        height,
+    }
+}
+
+fn resize_composer_box(
+    start: ComposerBox,
+    direction: &'static str,
+    dx: f32,
+    dy: f32,
+    viewport_size: (f32, f32),
+) -> ComposerBox {
+    let margin = 12.0;
+    let minimum_width: f32 = 380.0;
+    let minimum_height: f32 = 300.0;
+    let right = start.x + start.width;
+    let bottom = start.y + start.height;
+    let west = direction.contains('w');
+    let east = direction.contains('e');
+    let north = direction.contains('n');
+    let south = direction.contains('s');
+    let maximum_width = minimum_width.max((viewport_size.0 - margin * 2.0).min(if west {
+        right - margin
+    } else {
+        viewport_size.0 - start.x - margin
+    }));
+    let maximum_height = minimum_height.max((viewport_size.1 - margin * 2.0).min(if north {
+        bottom - margin
+    } else {
+        viewport_size.1 - start.y - margin
+    }));
+    let width = (start.width + if east { dx } else { 0.0 } - if west { dx } else { 0.0 })
+        .clamp(minimum_width, maximum_width);
+    let height = (start.height + if south { dy } else { 0.0 } - if north { dy } else { 0.0 })
+        .clamp(minimum_height, maximum_height);
+    let x = if west { right - width } else { start.x }
+        .clamp(margin, (viewport_size.0 - width - margin).max(margin));
+    let y = if north { bottom - height } else { start.y }
+        .clamp(margin, (viewport_size.1 - height - margin).max(margin));
+    ComposerBox {
+        x: x.round(),
+        y: y.round(),
+        width: width.round(),
+        height: height.round(),
+    }
+}
+
+fn composer_resize_handle(
+    key: &'static str,
+    direction: &'static str,
+    geometry: (f32, f32, f32, f32),
+    cursor: Cursor,
+    viewport_size: (f32, f32),
+) -> El {
+    el().key(key)
+        .absolute(geometry.0, geometry.1)
+        .size(geometry.2, geometry.3)
+        .hit()
+        .cursor(cursor)
+        .drag_threshold(0.0)
+        .on_drag(move |s: &mut AppState, drag, _| {
+            let Some(compose) = &mut s.compose else {
+                return;
+            };
+            match drag.phase {
+                Phase::Down => {
+                    let start = compose
+                        .window_box
+                        .unwrap_or_else(|| default_composer_box(viewport_size));
+                    compose.resize_start_box = Some(start);
+                    compose.window_box = Some(start);
+                }
+                Phase::Move => {
+                    if let Some(start) = compose.resize_start_box {
+                        compose.window_box = Some(resize_composer_box(
+                            start,
+                            direction,
+                            drag.dx,
+                            drag.dy,
+                            viewport_size,
+                        ));
+                    }
+                }
+                Phase::Up => compose.resize_start_box = None,
+            }
+        })
 }
 
 fn composer_panel(
@@ -3029,18 +3128,27 @@ fn composer_panel(
         .border(if desktop { 1.0 } else { 0.0 }, theme.line_2)
         .shadow(6.0, 14.0, Color::BLACK.alpha(0.18))
         .clip_rounded(radius);
+    let default_box = default_composer_box(viewport_size);
+    let docked_box = compose
+        .window_box
+        .map(|value| resize_composer_box(value, "se", 0.0, 0.0, viewport_size));
+    let (panel_width, panel_height) = if !desktop {
+        (viewport_size.0, viewport_size.1)
+    } else if compose.expanded {
+        (
+            (viewport_size.0 - 96.0).clamp(320.0, 1000.0),
+            (viewport_size.1 - 96.0).max(320.0),
+        )
+    } else {
+        let value = docked_box.unwrap_or(default_box);
+        (value.width, value.height)
+    };
     let panel = if !desktop {
         panel.w_full().h_full()
-    } else if compose.expanded {
-        panel
-            .w((viewport_size.0 - 96.0).clamp(320.0, 1000.0))
-            .h((viewport_size.1 - 96.0).max(320.0))
     } else {
-        panel
-            .w((viewport_size.0 - 40.0).clamp(320.0, 720.0))
-            .h((viewport_size.1 - 96.0).clamp(320.0, 700.0))
+        panel.w(panel_width).h(panel_height)
     };
-    panel
+    let mut panel = panel
         .accepts_drag(|s: &AppState, paths| {
             s.compose
                 .as_ref()
@@ -3061,7 +3169,72 @@ fn composer_panel(
                 .child(fields)
                 .child(body_column),
         )
-        .child(composer_footer(state, theme, kit))
+        .child(composer_footer(state, theme, kit));
+    if desktop && !compose.expanded {
+        let horizontal_width = (panel_width - 28.0).max(0.0);
+        let vertical_height = (panel_height - 28.0).max(0.0);
+        for handle in [
+            composer_resize_handle(
+                "compose-resize-n",
+                "n",
+                (14.0, 0.0, horizontal_width, 12.0),
+                Cursor::ResizeNs,
+                viewport_size,
+            ),
+            composer_resize_handle(
+                "compose-resize-s",
+                "s",
+                (14.0, panel_height - 12.0, horizontal_width, 12.0),
+                Cursor::ResizeNs,
+                viewport_size,
+            ),
+            composer_resize_handle(
+                "compose-resize-e",
+                "e",
+                (panel_width - 12.0, 14.0, 12.0, vertical_height),
+                Cursor::ResizeEw,
+                viewport_size,
+            ),
+            composer_resize_handle(
+                "compose-resize-w",
+                "w",
+                (0.0, 14.0, 12.0, vertical_height),
+                Cursor::ResizeEw,
+                viewport_size,
+            ),
+            composer_resize_handle(
+                "compose-resize-ne",
+                "ne",
+                (panel_width - 18.0, 0.0, 18.0, 18.0),
+                Cursor::ResizeNesw,
+                viewport_size,
+            ),
+            composer_resize_handle(
+                "compose-resize-nw",
+                "nw",
+                (0.0, 0.0, 18.0, 18.0),
+                Cursor::ResizeNwse,
+                viewport_size,
+            ),
+            composer_resize_handle(
+                "compose-resize-se",
+                "se",
+                (panel_width - 18.0, panel_height - 18.0, 18.0, 18.0),
+                Cursor::ResizeNwse,
+                viewport_size,
+            ),
+            composer_resize_handle(
+                "compose-resize-sw",
+                "sw",
+                (0.0, panel_height - 18.0, 18.0, 18.0),
+                Cursor::ResizeNesw,
+                viewport_size,
+            ),
+        ] {
+            panel = panel.child(handle);
+        }
+    }
+    panel
 }
 
 pub fn view_composer_overlay(
@@ -3085,8 +3258,19 @@ pub fn view_composer_overlay(
     } else {
         layout.items_end().justify_end()
     };
-    let mut root =
-        el_overlay_root("composer-overlay", compose.expanded, theme).child(layout.child(panel));
+    let custom_box = if desktop && !compose.expanded && !compose.minimized {
+        compose
+            .window_box
+            .map(|value| resize_composer_box(value, "se", 0.0, 0.0, viewport_size))
+    } else {
+        None
+    };
+    let mut root = el_overlay_root("composer-overlay", compose.expanded, theme);
+    if let Some(value) = custom_box {
+        root = root.child(panel.absolute(value.x, value.y));
+    } else {
+        root = root.child(layout.child(panel));
+    }
     if let Some(suggestions) = recipient_suggestion_panel(state, theme, kit) {
         root = root.child(suggestions);
     }
@@ -3989,6 +4173,58 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn resize_composer_box_matches_electron_directional_math() {
+        let start = ComposerBox {
+            x: 100.0,
+            y: 100.0,
+            width: 500.0,
+            height: 400.0,
+        };
+        let viewport = (1000.0, 800.0);
+        let east = resize_composer_box(start, "se", 50.0, -20.0, viewport);
+        assert_eq!(east.width, 550.0);
+        assert_eq!(east.height, 380.0);
+        assert_eq!((east.x, east.y), (100.0, 100.0));
+
+        let west = resize_composer_box(start, "w", 50.0, 0.0, viewport);
+        assert_eq!(west.width, 450.0);
+        assert_eq!(west.x, 150.0);
+
+        let minimum = resize_composer_box(start, "se", -500.0, -500.0, viewport);
+        assert_eq!((minimum.width, minimum.height), (380.0, 300.0));
+    }
+
+    #[test]
+    fn composer_resize_handles_update_the_docked_window_box() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        let mut rt = Runtime::new(state, composer_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| { element.key.as_deref() == Some("compose-resize-se") })
+        );
+
+        let (x, y) = rt.find("compose-resize-se").expect("resize handle");
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 28.0, y + 28.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x + 28.0, y + 28.0);
+        rt.frame(2.0 / 60.0);
+
+        let value = rt
+            .state
+            .compose
+            .as_ref()
+            .and_then(|compose| compose.window_box);
+        assert!(value.is_some());
+        let value = value.unwrap();
+        assert_eq!((value.width, value.height), (728.0, 708.0));
     }
 
     #[test]

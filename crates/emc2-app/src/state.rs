@@ -809,6 +809,14 @@ pub enum ComposeSendPhase {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComposerBox {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposeState {
     pub draft_id: Option<String>,
@@ -830,6 +838,8 @@ pub struct ComposeState {
     pub body_revealed: bool,
     pub minimized: bool,
     pub expanded: bool,
+    pub window_box: Option<ComposerBox>,
+    pub resize_start_box: Option<ComposerBox>,
     pub inline_under_mail_id: Option<String>,
     pub save_status: String,
     /// "Send later" mode: when open, `schedule_edit` holds a UTC `YYYY-MM-DD HH:MM` value.
@@ -882,6 +892,8 @@ impl ComposeState {
             body_revealed: false,
             minimized: false,
             expanded: false,
+            window_box: None,
+            resize_start_box: None,
             inline_under_mail_id: None,
             save_status: String::new(),
             schedule_open: false,
