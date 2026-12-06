@@ -61,6 +61,55 @@ impl fmt::Debug for GoogleOAuthConfig {
     }
 }
 
+/// HTTP endpoints used by Google mail and calendar providers. Production uses
+/// Google's public endpoints; tests can point these at a loopback server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleEndpoints {
+    token_url: String,
+    gmail_base_url: String,
+    calendar_base_url: String,
+}
+
+impl Default for GoogleEndpoints {
+    fn default() -> Self {
+        Self {
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            gmail_base_url: "https://gmail.googleapis.com".into(),
+            calendar_base_url: "https://www.googleapis.com".into(),
+        }
+    }
+}
+
+impl GoogleEndpoints {
+    pub fn new(
+        token_url: impl Into<String>,
+        gmail_base_url: impl Into<String>,
+        calendar_base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            token_url: token_url.into(),
+            gmail_base_url: gmail_base_url.into().trim_end_matches('/').into(),
+            calendar_base_url: calendar_base_url.into().trim_end_matches('/').into(),
+        }
+    }
+
+    pub fn token_url(&self) -> &str {
+        &self.token_url
+    }
+
+    pub fn gmail_url(&self, path: &str) -> String {
+        format!("{}/{}", self.gmail_base_url, path.trim_start_matches('/'))
+    }
+
+    pub fn calendar_url(&self, path: &str) -> String {
+        format!(
+            "{}/{}",
+            self.calendar_base_url,
+            path.trim_start_matches('/')
+        )
+    }
+}
+
 fn valid_oauth_value(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 2000
@@ -298,13 +347,19 @@ fn parse_callback_request(head: &str) -> Result<OAuthCallback, CallbackParseErro
 pub struct LoopbackGmailOAuth {
     client: reqwest::Client,
     timeout: Duration,
+    endpoints: GoogleEndpoints,
 }
 
 impl LoopbackGmailOAuth {
     pub fn new() -> Self {
+        Self::with_endpoints(GoogleEndpoints::default())
+    }
+
+    pub fn with_endpoints(endpoints: GoogleEndpoints) -> Self {
         Self {
             client: reqwest::Client::new(),
             timeout: Duration::from_secs(600),
+            endpoints,
         }
     }
 
@@ -458,7 +513,7 @@ impl LoopbackGmailOAuth {
         }
         let response = self
             .client
-            .post("https://oauth2.googleapis.com/token")
+            .post(self.endpoints.token_url())
             .form(&form)
             .send()
             .await
@@ -480,7 +535,7 @@ impl LoopbackGmailOAuth {
         }
         let response = self
             .client
-            .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+            .get(self.endpoints.gmail_url("gmail/v1/users/me/profile"))
             .bearer_auth(access_token)
             .send()
             .await
@@ -3636,20 +3691,30 @@ fn gmail_send_body(draft: &DraftContent, raw: &[u8]) -> serde_json::Value {
 pub struct GmailTransport {
     client: reqwest::Client,
     oauth_config: Option<GoogleOAuthConfig>,
+    endpoints: GoogleEndpoints,
 }
 impl GmailTransport {
     pub fn new() -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            oauth_config: None,
-        }
+        Self::with_endpoints(None, GoogleEndpoints::default())
     }
 
     pub fn with_config(oauth_config: GoogleOAuthConfig) -> Self {
+        Self::with_endpoints(Some(oauth_config), GoogleEndpoints::default())
+    }
+
+    pub fn with_endpoints(
+        oauth_config: Option<GoogleOAuthConfig>,
+        endpoints: GoogleEndpoints,
+    ) -> Self {
         Self {
             client: reqwest::Client::new(),
-            oauth_config: Some(oauth_config),
+            oauth_config,
+            endpoints,
         }
+    }
+
+    fn gmail_url(&self, path: &str) -> String {
+        self.endpoints.gmail_url(path)
     }
     fn api_error(status: reqwest::StatusCode, action: &str) -> MailError {
         if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 429) {
@@ -3680,7 +3745,7 @@ impl GmailTransport {
         }
         let response = self
             .client
-            .post("https://oauth2.googleapis.com/token")
+            .post(self.endpoints.token_url())
             .form(&form)
             .send()
             .await
@@ -3745,11 +3810,11 @@ impl GmailTransport {
         let metadata: GmailMetadata = self
             .get_json_limited(
                 token,
-                format!(
-                    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=full&fields={}",
+                self.gmail_url(&format!(
+                    "gmail/v1/users/me/messages/{}?format=full&fields={}",
                     remote_id,
                     gmail_metadata_fields()
-                ),
+                )),
                 2 * 1024 * 1024,
             )
             .await?;
@@ -3809,10 +3874,10 @@ impl GmailTransport {
         let token = self.access_token(account).await?;
         let response = self
             .client
-            .post(format!(
-                "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/modify",
+            .post(self.gmail_url(&format!(
+                "gmail/v1/users/me/messages/{}/modify",
                 mail.remote_id
-            ))
+            )))
             .bearer_auth(token)
             .json(&serde_json::json!({"addLabelIds":add,"removeLabelIds":remove}))
             .send()
@@ -3846,16 +3911,24 @@ impl MailTransport for GmailTransport {
     ) -> BoxFuture<'a, MailResult<Vec<Mail>>> {
         Box::pin(async move {
             let token = self.access_token(account).await?;
-            let list: GmailList = self.get_json(&token, format!("https://gmail.googleapis.com/gmail/v1/users/me/messages?labelIds=INBOX&maxResults={}", limit.max(1))).await?;
+            let list: GmailList = self
+                .get_json(
+                    &token,
+                    self.gmail_url(&format!(
+                        "gmail/v1/users/me/messages?labelIds=INBOX&maxResults={}",
+                        limit.max(1)
+                    )),
+                )
+                .await?;
             let mut output = Vec::new();
             for item in list.messages.unwrap_or_default() {
                 let detail: GmailMessage = match self
                     .get_json(
                         &token,
-                        format!(
-                            "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=raw",
+                        self.gmail_url(&format!(
+                            "gmail/v1/users/me/messages/{}?format=raw",
                             item.id
-                        ),
+                        )),
                     )
                     .await
                 {
@@ -3908,7 +3981,7 @@ impl MailTransport for GmailTransport {
                 }
                 pages.insert(page_token.clone());
                 provider_search_cancelled(&cancel)?;
-                let mut url = Url::parse("https://gmail.googleapis.com/gmail/v1/users/me/messages")
+                let mut url = Url::parse(&self.gmail_url("gmail/v1/users/me/messages"))
                     .map_err(MailError::transport)?;
                 {
                     let mut query = url.query_pairs_mut();
@@ -3951,39 +4024,37 @@ impl MailTransport for GmailTransport {
                 let reads = batch.iter().map(|id| {
                     let token = token.clone();
                     async move {
-                    let detail: GmailMessage = self
-                        .get_json(
-                            &token,
-                            format!(
-                                "https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}?format=raw"
-                            ),
-                        )
-                        .await?;
-                    if detail.id != *id {
-                        return Err(MailError::rejected(
-                            "Gmail search returned an unavailable email identity.",
-                        ));
-                    }
-                    let labels = detail.label_ids.unwrap_or_default();
-                    let raw = detail.raw.ok_or(MailError::Parse)?;
-                    let bytes = decode_gmail_source(&raw)?;
-                    let mut mail = parse_raw_message(
-                        &bytes,
-                        &account.account.id,
-                        id,
-                        Some("received"),
-                    )?;
-                    mail.unread = labels.iter().any(|label| label == "UNREAD");
-                    mail.thread_id = detail.thread_id.or(mail.thread_id);
-                    mail.direction = Some(if labels.iter().any(|label| label == "SENT")
-                        && !labels.iter().any(|label| label == "INBOX")
-                    {
-                        MailDirection::Sent
-                    } else {
-                        MailDirection::Received
-                    });
-                    mail.label_ids = Some(labels);
-                    Ok::<Mail, MailError>(mail)
+                        let detail: GmailMessage = self
+                            .get_json(
+                                &token,
+                                self.gmail_url(&format!(
+                                    "gmail/v1/users/me/messages/{id}?format=raw"
+                                )),
+                            )
+                            .await?;
+                        if detail.id != *id {
+                            return Err(MailError::rejected(
+                                "Gmail search returned an unavailable email identity.",
+                            ));
+                        }
+                        let labels = detail.label_ids.unwrap_or_default();
+                        let raw = detail.raw.ok_or(MailError::Parse)?;
+                        let bytes = decode_gmail_source(&raw)?;
+                        let mut mail =
+                            parse_raw_message(&bytes, &account.account.id, id, Some("received"))?;
+                        mail.unread = labels.iter().any(|label| label == "UNREAD");
+                        mail.thread_id = detail.thread_id.or(mail.thread_id);
+                        mail.direction = Some(
+                            if labels.iter().any(|label| label == "SENT")
+                                && !labels.iter().any(|label| label == "INBOX")
+                            {
+                                MailDirection::Sent
+                            } else {
+                                MailDirection::Received
+                            },
+                        );
+                        mail.label_ids = Some(labels);
+                        Ok::<Mail, MailError>(mail)
                     }
                 });
                 for read in futures_util::future::join_all(reads).await {
@@ -4018,10 +4089,7 @@ impl MailTransport for GmailTransport {
             }
             let token = self.access_token(account).await?;
             let list: LabelList = self
-                .get_json(
-                    &token,
-                    "https://gmail.googleapis.com/gmail/v1/users/me/labels".into(),
-                )
+                .get_json(&token, self.gmail_url("gmail/v1/users/me/labels"))
                 .await?;
             Ok(list
                 .labels
@@ -4090,10 +4158,10 @@ impl MailTransport for GmailTransport {
             let response: GmailAttachmentResponse = self
                 .get_json_limited(
                     &token,
-                    format!(
-                        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/attachments/{}",
+                    self.gmail_url(&format!(
+                        "gmail/v1/users/me/messages/{}/attachments/{}",
                         mail.remote_id, attachment_id
-                    ),
+                    )),
                     (ATTACHMENT_BYTES as usize).div_ceil(3) * 4 + 65_536,
                 )
                 .await?;
@@ -4170,10 +4238,10 @@ impl MailTransport for GmailTransport {
                 .ok_or_else(|| MailError::rejected("Attachment part is unavailable."))?;
             let response = self
                 .client
-                .get(format!(
-                    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/attachments/{}",
+                .get(self.gmail_url(&format!(
+                    "gmail/v1/users/me/messages/{}/attachments/{}",
                     mail.remote_id, attachment_id
-                ))
+                )))
                 .bearer_auth(token)
                 .timeout(Duration::from_secs(60))
                 .send()
@@ -4251,10 +4319,10 @@ impl MailTransport for GmailTransport {
             let current: LabelMetadata = self
                 .get_json(
                     &token,
-                    format!(
-                        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=metadata&fields=labelIds",
+                    self.gmail_url(&format!(
+                        "gmail/v1/users/me/messages/{}?format=metadata&fields=labelIds",
                         mail.remote_id
-                    ),
+                    )),
                 )
                 .await?;
             let remove: Vec<String> = current
@@ -4272,10 +4340,10 @@ impl MailTransport for GmailTransport {
             }
             let response = self
                 .client
-                .post(format!(
-                    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}/modify",
+                .post(self.gmail_url(&format!(
+                    "gmail/v1/users/me/messages/{}/modify",
                     mail.remote_id
-                ))
+                )))
                 .bearer_auth(token)
                 .json(&serde_json::json!({"addLabelIds":label_ids,"removeLabelIds":remove}))
                 .send()
@@ -4304,7 +4372,7 @@ impl MailTransport for GmailTransport {
             let token = self.access_token(account).await?;
             let response = self
                 .client
-                .post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send")
+                .post(self.gmail_url("gmail/v1/users/me/messages/send"))
                 .bearer_auth(token)
                 .json(&gmail_send_body(draft, &prepared.gmail_raw))
                 .send()
@@ -4806,6 +4874,51 @@ impl MailTransport for MockTransport {
 }
 
 pub type SharedTransport = Arc<dyn MailTransport>;
+
+#[cfg(test)]
+pub(crate) mod test_http {
+    pub(crate) fn read_test_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let content_end = |bytes: &[u8]| {
+            let head_end = bytes.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
+            let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name.eq_ignore_ascii_case("content-length"))
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            Some(head_end + length)
+        };
+        loop {
+            if let Some(end) = content_end(&bytes)
+                && bytes.len() >= end
+            {
+                break;
+            }
+            let read = stream.read(&mut chunk).expect("read test request");
+            assert!(read > 0, "test HTTP connection closed early");
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8(bytes).expect("test request is utf8")
+    }
+
+    pub(crate) fn write_test_response(stream: &mut std::net::TcpStream, body: &str) {
+        use std::io::Write;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write test response");
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -5603,5 +5716,54 @@ mod tests {
             assert!(!smtp_response_is_rejection(Some(status)));
         }
         assert!(!smtp_response_is_rejection(None));
+    }
+
+    #[tokio::test]
+    async fn gmail_transport_uses_injected_loopback_endpoints() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept test request");
+                let request = test_http::read_test_request(&mut stream);
+                let target = request.split_whitespace().nth(1).unwrap_or_default();
+                let body = if target == "/token" {
+                    "{\"access_token\":\"synthetic-access\"}"
+                } else if target.starts_with("/gmail/v1/users/me/messages?") {
+                    "{\"messages\":[]}"
+                } else {
+                    panic!("unexpected Google test endpoint {target}")
+                };
+                test_http::write_test_response(&mut stream, body);
+                requests.push(request);
+            }
+            requests
+        });
+        let base = format!("http://{address}");
+        let endpoints = GoogleEndpoints::new(format!("{base}/token"), &base, &base);
+        let transport = GmailTransport::with_endpoints(
+            Some(GoogleOAuthConfig {
+                client_id: "synthetic-client".into(),
+                client_secret: None,
+            }),
+            endpoints,
+        );
+        let mut account = account();
+        account.credentials.refresh_token = Some("synthetic-refresh".into());
+        let messages = transport
+            .sync_inbox(&account, 5)
+            .await
+            .expect("loopback Gmail sync succeeds");
+        assert!(messages.is_empty());
+        let requests = server.join().expect("test server completes");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /token "));
+        assert!(requests[0].contains("refresh_token=synthetic-refresh"));
+        assert!(
+            requests[1].starts_with("GET /gmail/v1/users/me/messages?labelIds=INBOX&maxResults=5 ")
+        );
+        assert!(requests[1].contains("authorization: Bearer synthetic-access"));
     }
 }

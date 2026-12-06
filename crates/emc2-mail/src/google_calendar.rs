@@ -7,7 +7,7 @@ use emc2_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::provider::GoogleOAuthConfig;
+use crate::provider::{GoogleEndpoints, GoogleOAuthConfig};
 use crate::{MailError, MailResult};
 use emc2_core::StoredAccount;
 
@@ -25,17 +25,31 @@ pub struct GoogleCalendarSyncOutcome {
 pub struct GoogleCalendarClient {
     client: reqwest::Client,
     oauth_config: GoogleOAuthConfig,
+    endpoints: GoogleEndpoints,
 }
 
 impl GoogleCalendarClient {
     pub fn new(oauth_config: GoogleOAuthConfig) -> Self {
+        Self::with_endpoints(oauth_config, GoogleEndpoints::default())
+    }
+
+    pub fn with_endpoints(oauth_config: GoogleOAuthConfig, endpoints: GoogleEndpoints) -> Self {
         Self {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             oauth_config,
+            endpoints,
         }
+    }
+
+    fn gmail_url(&self, path: &str) -> String {
+        self.endpoints.gmail_url(path)
+    }
+
+    fn calendar_url(&self, path: &str) -> String {
+        self.endpoints.calendar_url(path)
     }
 
     async fn access_token(&self, account: &StoredAccount) -> MailResult<String> {
@@ -57,7 +71,7 @@ impl GoogleCalendarClient {
         }
         let response = self
             .client
-            .post("https://oauth2.googleapis.com/token")
+            .post(self.endpoints.token_url())
             .form(&form)
             .send()
             .await
@@ -133,7 +147,7 @@ impl GoogleCalendarClient {
         let profile: Profile = self
             .get_json(
                 &token,
-                "https://gmail.googleapis.com/gmail/v1/users/me/profile?fields=emailAddress",
+                &self.gmail_url("gmail/v1/users/me/profile?fields=emailAddress"),
             )
             .await?;
         if !profile
@@ -166,7 +180,7 @@ impl GoogleCalendarClient {
         });
         let response = self
             .client
-            .post("https://www.googleapis.com/calendar/v3/freeBusy")
+            .post(self.calendar_url("calendar/v3/freeBusy"))
             .bearer_auth(&token)
             .json(&body)
             .send()
@@ -253,6 +267,7 @@ impl GoogleCalendarClient {
         Ok(GoogleCalendarWriter {
             client: self.client.clone(),
             token: self.access_token(account).await?,
+            endpoints: self.endpoints.clone(),
         })
     }
 
@@ -273,9 +288,7 @@ impl GoogleCalendarClient {
         let mut page_token: Option<String> = None;
         let mut calendars_complete = false;
         for _ in 0..5 {
-            let mut url =
-                "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=100"
-                    .to_string();
+            let mut url = self.calendar_url("calendar/v3/users/me/calendarList?maxResults=100");
             if let Some(page) = &page_token {
                 url.push_str("&pageToken=");
                 url.push_str(&encode_query(page));
@@ -345,12 +358,12 @@ impl GoogleCalendarClient {
             let mut page_token: Option<String> = None;
             let mut events_complete = false;
             for _ in 0..10 {
-                let mut url = format!(
-                    "https://www.googleapis.com/calendar/v3/calendars/{}/events?timeMin={}&timeMax={}&singleEvents=true&showDeleted=false&maxResults=250&maxAttendees=50",
+                let mut url = self.calendar_url(&format!(
+                    "calendar/v3/calendars/{}/events?timeMin={}&timeMax={}&singleEvents=true&showDeleted=false&maxResults=250&maxAttendees=50",
                     encode_query(&calendar.id),
                     encode_query(from),
                     encode_query(to)
-                );
+                ));
                 if let Some(page) = &page_token {
                     url.push_str("&pageToken=");
                     url.push_str(&encode_query(page));
@@ -521,9 +534,18 @@ pub struct ApiEntryPoint {
 pub struct GoogleCalendarWriter {
     client: reqwest::Client,
     token: String,
+    endpoints: GoogleEndpoints,
 }
 
 impl GoogleCalendarWriter {
+    fn gmail_url(&self, path: &str) -> String {
+        self.endpoints.gmail_url(path)
+    }
+
+    fn calendar_url(&self, path: &str) -> String {
+        self.endpoints.calendar_url(path)
+    }
+
     pub async fn gmail_identity(&self) -> MailResult<String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -531,7 +553,7 @@ impl GoogleCalendarWriter {
             email_address: Option<String>,
         }
         let profile: Profile = self
-            .get_json("https://gmail.googleapis.com/gmail/v1/users/me/profile?fields=emailAddress")
+            .get_json(&self.gmail_url("gmail/v1/users/me/profile?fields=emailAddress"))
             .await?;
         profile
             .email_address
@@ -556,18 +578,20 @@ impl GoogleCalendarWriter {
     }
 
     pub async fn read_event(&self, calendar_id: &str, remote_id: &str) -> MailResult<ApiEvent> {
-        self.get_json(&format!(
-            "https://www.googleapis.com/calendar/v3/calendars/{}/events/{}",
+        self.get_json(&self.calendar_url(&format!(
+            "calendar/v3/calendars/{}/events/{}",
             encode_query(calendar_id),
             encode_query(remote_id)
-        ))
+        )))
         .await
     }
 
     pub async fn insert_event(&self, body: serde_json::Value) -> MailResult<ApiEvent> {
         let response = self
             .client
-            .post("https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all&conferenceDataVersion=1")
+            .post(self.calendar_url(
+                "calendar/v3/calendars/primary/events?sendUpdates=all&conferenceDataVersion=1",
+            ))
             .bearer_auth(&self.token)
             .json(&body)
             .send()
@@ -595,11 +619,11 @@ impl GoogleCalendarWriter {
         }
         let response = self
             .client
-            .patch(format!(
-                "https://www.googleapis.com/calendar/v3/calendars/{}/events/{}?sendUpdates=all",
+            .patch(self.calendar_url(&format!(
+                "calendar/v3/calendars/{}/events/{}?sendUpdates=all",
                 encode_query(calendar_id),
                 encode_query(remote_id)
-            ))
+            )))
             .bearer_auth(&self.token)
             .header("If-Match", etag)
             .json(&Patch {
@@ -888,6 +912,86 @@ mod tests {
         let converted = google_event(&bad_attendee, "acct", &calendar()).expect("event converts");
         assert!(converted.attendees.is_empty());
         assert_eq!(converted.my_response, None);
+    }
+
+    #[tokio::test]
+    async fn google_calendar_uses_injected_loopback_endpoints_for_free_busy() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept test request");
+                let request = crate::provider::test_http::read_test_request(&mut stream);
+                let target = request.split_whitespace().nth(1).unwrap_or_default();
+                let body = if target == "/token" {
+                    "{\"access_token\":\"synthetic-access\"}"
+                } else if target == "/gmail/v1/users/me/profile?fields=emailAddress" {
+                    "{\"emailAddress\":\"owner@example.com\"}"
+                } else if target == "/calendar/v3/freeBusy" {
+                    "{\"timeMin\":\"2026-11-10T10:00:00.000Z\",\"timeMax\":\"2026-11-10T11:00:00.000Z\",\"calendars\":{\"primary\":{\"busy\":[]}}}"
+                } else {
+                    panic!("unexpected Google Calendar test endpoint {target}")
+                };
+                crate::provider::test_http::write_test_response(&mut stream, body);
+                requests.push(request);
+            }
+            requests
+        });
+        let base = format!("http://{address}");
+        let client = GoogleCalendarClient::with_endpoints(
+            GoogleOAuthConfig {
+                client_id: "synthetic-client".into(),
+                client_secret: None,
+            },
+            GoogleEndpoints::new(format!("{base}/token"), &base, &base),
+        );
+        let account = StoredAccount {
+            account: emc2_core::Account {
+                id: "a".into(),
+                email: "owner@example.com".into(),
+                name: Some("Owner".into()),
+                provider: emc2_core::Provider::Gmail,
+                error: None,
+                sync_failure: None,
+                sync_warning: None,
+                sync_status: None,
+            },
+            has_synced: None,
+            credentials: emc2_core::AccountCredentials {
+                refresh_token: Some("synthetic-refresh".into()),
+                ..Default::default()
+            },
+        };
+        let connection = GoogleCalendarConnection {
+            account_id: "a".into(),
+            access: true,
+            free_busy_access: true,
+            generation: "generation".into(),
+            calendars: vec![calendar()],
+            selected_ids: Some(vec!["primary".into()]),
+            error: None,
+        };
+        let periods = client
+            .free_busy(
+                &account,
+                &connection,
+                &["primary".to_string()],
+                "2026-11-10T10:00:00Z",
+                "2026-11-10T11:00:00Z",
+                0,
+            )
+            .await
+            .expect("loopback free/busy read succeeds");
+        assert!(periods.is_empty());
+        let requests = server.join().expect("test server completes");
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("POST /token "));
+        assert!(requests[1].starts_with("GET /gmail/v1/users/me/profile?fields=emailAddress "));
+        assert!(requests[2].starts_with("POST /calendar/v3/freeBusy "));
+        assert!(requests[2].contains("authorization: Bearer synthetic-access"));
+        assert!(requests[2].contains("\"id\":\"primary\""));
     }
 }
 
