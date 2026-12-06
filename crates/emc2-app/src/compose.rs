@@ -2193,11 +2193,11 @@ fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> E
     row()
         .key("composer-title-bar")
         .w_full()
-        .h(38.0)
-        .pl(14.0)
+        .h(40.0)
+        .pl(16.0)
         .pr(8.0)
         .center_y()
-        .gap(8.0)
+        .gap(2.0)
         .fill(theme.raised)
         .child(
             text(title_for(compose.mode))
@@ -2231,14 +2231,6 @@ fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> E
                     compose.minimized = false;
                 }
             },
-        ))
-        .child(composer_icon_button_disabled(
-            &icons::TRASH,
-            "Delete draft",
-            "composer-delete-draft",
-            kit,
-            compose.send_frozen(),
-            request_composer_draft_delete,
         ))
         .child(composer_icon_button_disabled(
             &icons::CLOSE,
@@ -2414,16 +2406,6 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     .radius(10.0)
                     .fill(theme.primary_fill),
             )
-            .child(
-                text(save_status)
-                    .key("compose-footer-save-status")
-                    .font(kit.ty.text_xsmall)
-                    .color(theme.text_muted)
-                    .shrink()
-                    .min_w(0.0)
-                    .max_w(180.0)
-                    .truncate(),
-            )
             .child(text_button_disabled(
                 "Send later",
                 "compose-send-later",
@@ -2436,6 +2418,16 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 frozen,
                 toggle_schedule_open,
             ))
+            .child(
+                text(save_status)
+                    .key("compose-footer-save-status")
+                    .font(kit.ty.text_xsmall)
+                    .color(theme.text_muted)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
             .child(text_button_disabled(
                 "Save draft",
                 "compose-save-draft",
@@ -2443,7 +2435,18 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 ButtonVariant::Outline,
                 frozen,
                 |s: &mut AppState| s.save_current_draft(),
-            )),
+            ))
+            .child(
+                composer_icon_button_disabled(
+                    &icons::TRASH,
+                    "Delete draft",
+                    "composer-delete-draft",
+                    kit,
+                    frozen,
+                    request_composer_draft_delete,
+                )
+                .radius(16.0),
+            ),
     )
 }
 
