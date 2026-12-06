@@ -2258,6 +2258,9 @@ mod tests {
             }
             other => panic!("expected pointer menu anchor, got {other:?}"),
         }
+        for _ in 0..10 {
+            runtime.frame(1.0 / 60.0);
+        }
         let menu_rect = runtime
             .elements()
             .into_iter()
@@ -2317,6 +2320,10 @@ mod tests {
             .find(|element| element.key.as_deref() == Some(trigger.as_str()))
             .expect("trigger")
             .rect;
+        for _ in 0..10 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
         let menu_rect = elements
             .iter()
             .find(|element| element.key.as_deref() == Some("reader-more-menu"))
@@ -2374,6 +2381,30 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.dialog.is_none());
         assert!(runtime.state.menu_anchor.is_none());
+    }
+
+    #[test]
+    fn context_menu_entrance_matches_browser_fade_duration() {
+        let mut runtime = app_runtime(AppState::demo(), 1000.0);
+        let row_key = first_row_key(&runtime);
+        let (x, y) = runtime.find(&row_key).expect("row");
+        runtime.secondary_down(x, y);
+        runtime.secondary_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        let opacity = |runtime: &Runtime<AppState>| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("reader-more-menu"))
+                .expect("context menu")
+                .opacity
+        };
+        let first = opacity(&runtime);
+        assert!(first < 1.0, "menu entrance should still be fading: {first}");
+        for _ in 0..10 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(opacity(&runtime), 1.0);
     }
 
     #[test]

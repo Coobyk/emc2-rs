@@ -6,7 +6,8 @@ use emc2_core::{
     unsubscribe_url,
 };
 use rune::{
-    Align, Color, El, Key, Link, ScrollSpec, Side, Span, Tx, col, el, rich, row, spacer, text,
+    Align, Anim, Color, Curve, Easing, El, Key, Link, ScrollSpec, Side, Span, Transition, Tx, col,
+    el, rich, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Select,
@@ -3158,6 +3159,7 @@ fn context_menu_frame(
                 el().key(point_key)
                     .absolute(*x, *y)
                     .size(0.0, 0.0)
+                    .transition(Transition::none())
                     .a11y_hidden(),
             ),
         ),
@@ -3178,6 +3180,11 @@ fn context_menu_frame(
             10.0,
             28.0,
             Color::BLACK.alpha(if theme.is_dark { 0.42 } else { 0.18 }),
+        )
+        .transition(Transition::offset(0.0, -3.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.18, Easing::cubic(0.22, 1.0, 0.36, 1.0)),
+            Anim::INSTANT,
         )
         .clip_rounded(12.0)
         .scroll(ScrollSpec::default())
@@ -3201,6 +3208,7 @@ fn context_menu_frame(
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .transition(Transition::none())
             .on_layout(menu_overlay_layout);
         if let Some(point) = point {
             overlay = overlay.child(point);
@@ -3211,6 +3219,7 @@ fn context_menu_frame(
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .transition(Transition::none())
             .on_layout(menu_overlay_layout)
             .child(
                 col()
@@ -3218,6 +3227,7 @@ fn context_menu_frame(
                     .w_full()
                     .h_full()
                     .center()
+                    .transition(Transition::none())
                     .child(panel),
             )
     }
