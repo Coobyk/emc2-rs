@@ -58,10 +58,6 @@ type SceneEntry = (&'static str, fn(&mut AppState));
 
 const DEFAULT_WIDTH: f32 = 1440.0;
 
-fn mail_list_width(window_width: f32, font_scale: f32) -> f32 {
-    let upper = (448.0 * font_scale.max(1.0)).min(560.0);
-    (window_width * 0.31).clamp(320.0, upper)
-}
 const SCENES: &[SceneEntry] = &[
     ("inbox", scene_inbox),
     ("reader", scene_reader),
@@ -122,7 +118,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 && state.reading_layout == ReadingLayout::Split
                 && window_width >= 1200.0;
             if split_reader {
-                let list_width = mail_list_width(window_width, state.theme.font_scale);
+                let list_width = theme::mail_list_width(window_width, state.theme.font_scale);
                 row()
                     .key("mail-split")
                     .w_full()
