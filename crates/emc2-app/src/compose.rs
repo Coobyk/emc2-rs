@@ -1246,6 +1246,28 @@ fn send_current_compose_validated(s: &mut AppState, schedule_at: Option<i64>) {
     s.send_current_compose(schedule_at);
 }
 
+fn schedule_datetime_key(
+    target: crate::state::DateTimePickerTarget,
+) -> impl Fn(&mut AppState, &rune::KeyEvent, &mut rune::Tx) -> bool + 'static {
+    move |s: &mut AppState, event, _| {
+        if event.mods.shift
+            || event.mods.cmd
+            || event.mods.alt
+            || event.mods.ctrl
+            || event.mods.logo
+        {
+            return false;
+        }
+        match event.key {
+            rune::Key::Up => s.step_datetime_target(target, 1),
+            rune::Key::Down => s.step_datetime_target(target, -1),
+            rune::Key::Left => s.move_datetime_target_segment(target, -1),
+            rune::Key::Right => s.move_datetime_target_segment(target, 1),
+            _ => false,
+        }
+    }
+}
+
 fn parse_schedule_edit_ms(text: &str) -> Option<i64> {
     let naive = NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M").ok()?;
     Local
@@ -2307,6 +2329,15 @@ fn schedule_row(
                             .on_edit(|s: &mut AppState| {
                                 &mut s.compose.as_mut().expect("composer is open").schedule_edit
                             })
+                            .on_key(schedule_datetime_key(
+                                crate::state::DateTimePickerTarget::ComposeSchedule,
+                            ))
+                            .trailing(crate::datetime_picker::button_enabled(
+                                crate::state::DateTimePickerTarget::ComposeSchedule,
+                                format!("{key_prefix}-schedule-edit"),
+                                kit,
+                                !frozen,
+                            ))
                             .build(kit)
                             .key(format!("{key_prefix}-schedule-edit")),
                     )
@@ -3730,6 +3761,14 @@ fn scheduled_row(
                         .label("New send time (local time)")
                         .placeholder("YYYY-MM-DD HH:MM")
                         .on_edit(|s: &mut AppState| &mut s.outbox_reschedule_edit)
+                        .on_key(schedule_datetime_key(
+                            crate::state::DateTimePickerTarget::OutboxSchedule,
+                        ))
+                        .trailing(crate::datetime_picker::button(
+                            crate::state::DateTimePickerTarget::OutboxSchedule,
+                            format!("scheduled-reschedule-time-{}", entry.id),
+                            kit,
+                        ))
                         .on_submit(move |s: &mut AppState, _| {
                             request_reschedule_outbox(s, custom_submit_id.clone(), None)
                         })

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{Datelike, TimeZone, Utc};
+use chrono::{Datelike, TimeZone, Timelike, Utc};
 use emc2_core::{
     Account, AgentProposal, AgentProposalStatus, CalendarEvent, CalendarPerson, Category,
     Commitment, CommitmentChange, CommitmentStatus, ComposePreferences, ContactImportFormat,
@@ -938,6 +938,53 @@ impl ComposeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateTimePickerKind {
+    Date,
+    Time,
+    DateTime,
+    DateTimeSpace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateTimePickerTarget {
+    EventStartDate,
+    EventEndDate,
+    EventStartTime,
+    EventEndTime,
+    SnoozeUntil,
+    OfferFirstDay,
+    OfferLastDay,
+    OfferWorkingStart,
+    OfferWorkingEnd,
+    ComposeSchedule,
+    OutboxSchedule,
+}
+
+impl DateTimePickerTarget {
+    pub fn kind(self) -> DateTimePickerKind {
+        match self {
+            Self::EventStartDate
+            | Self::EventEndDate
+            | Self::OfferFirstDay
+            | Self::OfferLastDay => DateTimePickerKind::Date,
+            Self::EventStartTime
+            | Self::EventEndTime
+            | Self::OfferWorkingStart
+            | Self::OfferWorkingEnd => DateTimePickerKind::Time,
+            Self::SnoozeUntil => DateTimePickerKind::DateTime,
+            Self::ComposeSchedule | Self::OutboxSchedule => DateTimePickerKind::DateTimeSpace,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DateTimePickerState {
+    pub target: DateTimePickerTarget,
+    pub anchor_key: String,
+    pub month: chrono::NaiveDate,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OfferTimesForm {
     pub open: bool,
@@ -1734,6 +1781,7 @@ pub struct AppState {
     pub connection_client_secret: TextEdit,
     pub agent_grant_name: TextEdit,
     pub saved_view_name_edit: TextEdit,
+    pub datetime_picker: Option<DateTimePickerState>,
 
     pub accounts: Vec<Account>,
     pub messages: Vec<Mail>,
@@ -1948,6 +1996,7 @@ impl AppState {
             connection_client_secret: TextEdit::new(""),
             agent_grant_name: TextEdit::new(""),
             saved_view_name_edit: TextEdit::new(""),
+            datetime_picker: None,
             accounts: Vec::new(),
             messages: Vec::new(),
             labels: Vec::new(),
@@ -4388,6 +4437,361 @@ impl AppState {
         self.change_commitment_status(id, CommitmentStatus::NeedsWork, "Reopened by user");
     }
 
+    fn local_now_parts(&self) -> (chrono::NaiveDate, chrono::NaiveTime) {
+        let local = chrono::Local
+            .timestamp_millis_opt(self.now_ms())
+            .single()
+            .unwrap_or_else(chrono::Local::now);
+        (local.date_naive(), local.time())
+    }
+
+    pub(crate) fn datetime_target_value(&self, target: DateTimePickerTarget) -> Option<&str> {
+        match target {
+            DateTimePickerTarget::EventStartDate => self
+                .calendar_event_form
+                .as_ref()
+                .map(|form| form.start_date.text.as_str()),
+            DateTimePickerTarget::EventEndDate => self
+                .calendar_event_form
+                .as_ref()
+                .map(|form| form.end_date.text.as_str()),
+            DateTimePickerTarget::EventStartTime => self
+                .calendar_event_form
+                .as_ref()
+                .map(|form| form.start_time.text.as_str()),
+            DateTimePickerTarget::EventEndTime => self
+                .calendar_event_form
+                .as_ref()
+                .map(|form| form.end_time.text.as_str()),
+            DateTimePickerTarget::SnoozeUntil => Some(self.command_palette_edit.text.as_str()),
+            DateTimePickerTarget::OfferFirstDay => Some(self.offer_times.first_day.text.as_str()),
+            DateTimePickerTarget::OfferLastDay => Some(self.offer_times.last_day.text.as_str()),
+            DateTimePickerTarget::OfferWorkingStart => Some(self.offer_times.start.text.as_str()),
+            DateTimePickerTarget::OfferWorkingEnd => Some(self.offer_times.end.text.as_str()),
+            DateTimePickerTarget::ComposeSchedule => self
+                .compose
+                .as_ref()
+                .map(|compose| compose.schedule_edit.text.as_str()),
+            DateTimePickerTarget::OutboxSchedule => Some(self.outbox_reschedule_edit.text.as_str()),
+        }
+    }
+
+    fn datetime_target_edit(&mut self, target: DateTimePickerTarget) -> Option<&mut TextEdit> {
+        match target {
+            DateTimePickerTarget::EventStartDate => self
+                .calendar_event_form
+                .as_mut()
+                .map(|form| &mut form.start_date),
+            DateTimePickerTarget::EventEndDate => self
+                .calendar_event_form
+                .as_mut()
+                .map(|form| &mut form.end_date),
+            DateTimePickerTarget::EventStartTime => self
+                .calendar_event_form
+                .as_mut()
+                .map(|form| &mut form.start_time),
+            DateTimePickerTarget::EventEndTime => self
+                .calendar_event_form
+                .as_mut()
+                .map(|form| &mut form.end_time),
+            DateTimePickerTarget::SnoozeUntil => Some(&mut self.command_palette_edit),
+            DateTimePickerTarget::OfferFirstDay => Some(&mut self.offer_times.first_day),
+            DateTimePickerTarget::OfferLastDay => Some(&mut self.offer_times.last_day),
+            DateTimePickerTarget::OfferWorkingStart => Some(&mut self.offer_times.start),
+            DateTimePickerTarget::OfferWorkingEnd => Some(&mut self.offer_times.end),
+            DateTimePickerTarget::ComposeSchedule => self
+                .compose
+                .as_mut()
+                .map(|compose| &mut compose.schedule_edit),
+            DateTimePickerTarget::OutboxSchedule => Some(&mut self.outbox_reschedule_edit),
+        }
+    }
+
+    fn datetime_value_parts(
+        target: DateTimePickerTarget,
+        value: &str,
+    ) -> (Option<chrono::NaiveDate>, Option<chrono::NaiveTime>) {
+        match target.kind() {
+            DateTimePickerKind::Date => (
+                chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok(),
+                None,
+            ),
+            DateTimePickerKind::Time => {
+                (None, chrono::NaiveTime::parse_from_str(value, "%H:%M").ok())
+            }
+            DateTimePickerKind::DateTime | DateTimePickerKind::DateTimeSpace => {
+                let separator = if target.kind() == DateTimePickerKind::DateTime {
+                    'T'
+                } else {
+                    ' '
+                };
+                let mut parts = value.splitn(2, separator);
+                let date = parts
+                    .next()
+                    .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+                let time = parts
+                    .next()
+                    .and_then(|time| chrono::NaiveTime::parse_from_str(time, "%H:%M").ok());
+                (date, time)
+            }
+        }
+    }
+
+    pub fn toggle_datetime_picker(
+        &mut self,
+        target: DateTimePickerTarget,
+        anchor_key: impl Into<String>,
+    ) {
+        let anchor_key = anchor_key.into();
+        if self
+            .datetime_picker
+            .as_ref()
+            .is_some_and(|picker| picker.target == target && picker.anchor_key == anchor_key)
+        {
+            self.datetime_picker = None;
+            return;
+        }
+        let (today, _) = self.local_now_parts();
+        let value = self.datetime_target_value(target).unwrap_or("").to_string();
+        let (date, _) = Self::datetime_value_parts(target, &value);
+        let date = date.unwrap_or(today);
+        self.datetime_picker = Some(DateTimePickerState {
+            target,
+            anchor_key,
+            month: date.with_day(1).unwrap_or(date),
+        });
+    }
+
+    pub fn close_datetime_picker(&mut self) {
+        self.datetime_picker = None;
+    }
+
+    pub fn move_datetime_picker_month(&mut self, delta: i32) {
+        let Some(picker) = self.datetime_picker.as_mut() else {
+            return;
+        };
+        let current = picker.month.year() * 12 + picker.month.month() as i32 - 1;
+        let next = (current + delta).clamp(0, 9999 * 12 + 11);
+        picker.month = chrono::NaiveDate::from_ymd_opt(next / 12, (next % 12 + 1) as u32, 1)
+            .unwrap_or(picker.month);
+    }
+
+    pub fn datetime_picker_date_allowed(&self, date: chrono::NaiveDate) -> bool {
+        let Some(picker) = &self.datetime_picker else {
+            return false;
+        };
+        let (today, _) = self.local_now_parts();
+        match picker.target {
+            DateTimePickerTarget::EventStartDate => (chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+                .unwrap()
+                ..=chrono::NaiveDate::from_ymd_opt(9999, 12, 31).unwrap())
+                .contains(&date),
+            DateTimePickerTarget::EventEndDate => {
+                let start = self
+                    .calendar_event_form
+                    .as_ref()
+                    .and_then(|form| {
+                        chrono::NaiveDate::parse_from_str(&form.start_date.text, "%Y-%m-%d").ok()
+                    })
+                    .unwrap_or(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+                let max = start
+                    .checked_add_days(chrono::Days::new(14))
+                    .unwrap_or(chrono::NaiveDate::from_ymd_opt(9999, 12, 31).unwrap());
+                (start..=max).contains(&date)
+            }
+            DateTimePickerTarget::OfferLastDay => {
+                let first =
+                    chrono::NaiveDate::parse_from_str(&self.offer_times.first_day.text, "%Y-%m-%d")
+                        .ok();
+                first.is_none_or(|first| date >= first)
+            }
+            DateTimePickerTarget::SnoozeUntil => date >= today,
+            DateTimePickerTarget::ComposeSchedule | DateTimePickerTarget::OutboxSchedule => {
+                let max = today
+                    .checked_add_days(chrono::Days::new(366))
+                    .unwrap_or(chrono::NaiveDate::from_ymd_opt(9999, 12, 31).unwrap());
+                (today..=max).contains(&date)
+            }
+            _ => true,
+        }
+    }
+
+    pub fn choose_datetime_picker_date(&mut self, date: chrono::NaiveDate) {
+        let Some(picker) = self.datetime_picker.clone() else {
+            return;
+        };
+        if !self.datetime_picker_date_allowed(date) {
+            return;
+        }
+        let target = picker.target;
+        let value = self.datetime_target_value(target).unwrap_or("").to_string();
+        let (_, current_time) = Self::datetime_value_parts(target, &value);
+        let (_, now_time) = self.local_now_parts();
+        let time = current_time.unwrap_or_else(|| {
+            chrono::NaiveTime::from_hms_opt(now_time.hour(), now_time.minute(), 0).unwrap()
+        });
+        let formatted = match target.kind() {
+            DateTimePickerKind::Date => date.format("%Y-%m-%d").to_string(),
+            DateTimePickerKind::Time => return,
+            DateTimePickerKind::DateTime => {
+                format!("{}T{}", date.format("%Y-%m-%d"), time.format("%H:%M"))
+            }
+            DateTimePickerKind::DateTimeSpace => {
+                format!("{} {}", date.format("%Y-%m-%d"), time.format("%H:%M"))
+            }
+        };
+        if let Some(edit) = self.datetime_target_edit(target) {
+            edit.replace_text(formatted);
+            edit.set_caret(edit.text.len());
+        }
+        self.finish_datetime_picker_choice(target);
+    }
+
+    pub fn choose_datetime_picker_time(&mut self, time: chrono::NaiveTime) {
+        let Some(picker) = self.datetime_picker.clone() else {
+            return;
+        };
+        let target = picker.target;
+        let value = self.datetime_target_value(target).unwrap_or("").to_string();
+        let (current_date, _) = Self::datetime_value_parts(target, &value);
+        let (today, _) = self.local_now_parts();
+        let date = current_date.unwrap_or(today);
+        let formatted = match target.kind() {
+            DateTimePickerKind::Time => time.format("%H:%M").to_string(),
+            DateTimePickerKind::Date => return,
+            DateTimePickerKind::DateTime => {
+                format!("{}T{}", date.format("%Y-%m-%d"), time.format("%H:%M"))
+            }
+            DateTimePickerKind::DateTimeSpace => {
+                format!("{} {}", date.format("%Y-%m-%d"), time.format("%H:%M"))
+            }
+        };
+        if let Some(edit) = self.datetime_target_edit(target) {
+            edit.replace_text(formatted);
+            edit.set_caret(edit.text.len());
+        }
+        self.finish_datetime_picker_choice(target);
+    }
+
+    pub fn move_datetime_target_segment(
+        &mut self,
+        target: DateTimePickerTarget,
+        direction: i32,
+    ) -> bool {
+        let Some(edit) = self.datetime_target_edit(target) else {
+            return false;
+        };
+        let boundaries: &[usize] = match target.kind() {
+            DateTimePickerKind::Date => &[5, 8],
+            DateTimePickerKind::Time => &[3],
+            DateTimePickerKind::DateTime | DateTimePickerKind::DateTimeSpace => &[5, 8, 11, 14],
+        };
+        let caret = edit.focus;
+        let mut starts = vec![0usize];
+        starts.extend_from_slice(boundaries);
+        let current = starts
+            .iter()
+            .rposition(|start| *start <= caret)
+            .unwrap_or(0);
+        let next = if direction > 0 {
+            starts.get(current + 1).copied().unwrap_or(edit.text.len())
+        } else {
+            starts[current.saturating_sub(1)]
+        };
+        edit.set_caret(next);
+        true
+    }
+
+    pub fn step_datetime_target(&mut self, target: DateTimePickerTarget, delta: i32) -> bool {
+        let Some(edit) = self.datetime_target_edit(target) else {
+            return false;
+        };
+        let caret = edit.focus;
+        let value = edit.text.clone();
+        let next = match target.kind() {
+            DateTimePickerKind::Date => {
+                if target == DateTimePickerTarget::OfferLastDay {
+                    let first = self.offer_times.first_day.text.clone();
+                    let min = if chrono::NaiveDate::parse_from_str(&first, "%Y-%m-%d").is_ok() {
+                        first
+                    } else {
+                        "1970-01-01".into()
+                    };
+                    emc2_core::step_date_input_value_bounded(
+                        &value,
+                        caret,
+                        delta,
+                        &min,
+                        "9999-12-31",
+                    )
+                } else if target == DateTimePickerTarget::OfferFirstDay {
+                    emc2_core::step_date_input_value(&value, caret, delta)
+                } else {
+                    None
+                }
+            }
+            DateTimePickerKind::Time => emc2_core::step_time_input_value(&value, caret, delta),
+            DateTimePickerKind::DateTime => {
+                let min = chrono::Local
+                    .timestamp_millis_opt(self.now_ms())
+                    .single()
+                    .map(|time| time.format("%Y-%m-%dT%H:%M").to_string())
+                    .unwrap_or_default();
+                emc2_core::step_datetime_input_value(&value, caret, delta, &min)
+            }
+            DateTimePickerKind::DateTimeSpace => {
+                let as_datetime = value.replacen(' ', "T", 1);
+                let min = chrono::Local
+                    .timestamp_millis_opt(self.now_ms() + 60_000)
+                    .single()
+                    .map(|time| time.format("%Y-%m-%dT%H:%M").to_string())
+                    .unwrap_or_default();
+                emc2_core::step_datetime_input_value(&as_datetime, caret, delta, &min).map(|next| {
+                    let timestamp = chrono::NaiveDateTime::parse_from_str(&next, "%Y-%m-%dT%H:%M")
+                        .ok()
+                        .and_then(|naive| chrono::Local.from_local_datetime(&naive).earliest())
+                        .map(|time| time.timestamp_millis());
+                    if timestamp.is_some_and(|at| at > self.now_ms() + 366 * 86_400_000) {
+                        value.clone()
+                    } else {
+                        next.replacen('T', " ", 1)
+                    }
+                })
+            }
+        };
+        let Some(next) = next else { return false };
+        let Some(edit) = self.datetime_target_edit(target) else {
+            return false;
+        };
+        edit.replace_text(next);
+        edit.set_caret(caret.min(edit.text.len()));
+        if matches!(
+            target,
+            DateTimePickerTarget::OfferFirstDay | DateTimePickerTarget::OfferLastDay
+        ) {
+            self.offer_times.preview_offer_id = None;
+            self.offer_times.selected.clear();
+        }
+        true
+    }
+
+    fn finish_datetime_picker_choice(&mut self, target: DateTimePickerTarget) {
+        if matches!(
+            target,
+            DateTimePickerTarget::EventStartDate | DateTimePickerTarget::EventStartTime
+        ) {
+            self.move_calendar_event_start();
+        }
+        if matches!(
+            target,
+            DateTimePickerTarget::OfferFirstDay | DateTimePickerTarget::OfferLastDay
+        ) {
+            self.offer_times.preview_offer_id = None;
+            self.offer_times.selected.clear();
+        }
+        self.datetime_picker = None;
+    }
+
     fn normalize_calendar_event_form_account(&mut self) {
         if let Some(form) = self.calendar_event_form.as_mut() {
             form.lost_account = form.account_id.as_deref().is_some_and(|account_id| {
@@ -4469,19 +4873,16 @@ impl AppState {
             CalendarEventStepTarget::EndTime => (&mut form.end_time, &[3][..]),
         };
         let caret = edit.focus;
+        let mut starts = vec![0usize];
+        starts.extend_from_slice(boundaries);
+        let current = starts
+            .iter()
+            .rposition(|start| *start <= caret)
+            .unwrap_or(0);
         let next = if direction > 0 {
-            boundaries
-                .iter()
-                .copied()
-                .find(|boundary| *boundary > caret)
-                .unwrap_or(edit.text.len())
+            starts.get(current + 1).copied().unwrap_or(edit.text.len())
         } else {
-            boundaries
-                .iter()
-                .copied()
-                .rev()
-                .find(|boundary| *boundary < caret)
-                .unwrap_or(0)
+            starts[current.saturating_sub(1)]
         };
         edit.set_caret(next);
         true

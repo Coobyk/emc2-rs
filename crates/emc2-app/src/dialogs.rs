@@ -1062,20 +1062,15 @@ fn step_snooze_datetime(s: &mut AppState, delta: i32) -> bool {
 fn move_snooze_datetime_segment(s: &mut AppState, direction: i32) -> bool {
     let edit = &mut s.command_palette_edit;
     let caret = edit.focus;
-    let boundaries = [5usize, 8, 11, 14];
+    let starts = [0usize, 5, 8, 11, 14];
+    let current = starts
+        .iter()
+        .rposition(|start| *start <= caret)
+        .unwrap_or(0);
     let next = if direction > 0 {
-        boundaries
-            .iter()
-            .copied()
-            .find(|boundary| *boundary > caret)
-            .unwrap_or(edit.text.len())
+        starts.get(current + 1).copied().unwrap_or(edit.text.len())
     } else {
-        boundaries
-            .iter()
-            .copied()
-            .rev()
-            .find(|boundary| *boundary < caret)
-            .unwrap_or(0)
+        starts[current.saturating_sub(1)]
     };
     edit.set_caret(next);
     true
@@ -1242,6 +1237,11 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
                             .placeholder("2026-10-26T08:00")
                             .on_edit(|s: &mut AppState| &mut s.command_palette_edit)
                             .on_key(|s: &mut AppState, event, _| snooze_datetime_key(s, event))
+                            .trailing(crate::datetime_picker::button(
+                                crate::state::DateTimePickerTarget::SnoozeUntil,
+                                "snooze-custom-input",
+                                kit,
+                            ))
                             .on_submit({
                                 let id = mail_id.to_string();
                                 move |s: &mut AppState, _| save_custom_snooze(s, &id)
@@ -1726,6 +1726,15 @@ fn event_input_field(
     input_field(edit, label, placeholder, key, kit, select)
 }
 
+fn event_picker_target(target: CalendarEventStepTarget) -> crate::state::DateTimePickerTarget {
+    match target {
+        CalendarEventStepTarget::StartDate => crate::state::DateTimePickerTarget::EventStartDate,
+        CalendarEventStepTarget::EndDate => crate::state::DateTimePickerTarget::EventEndDate,
+        CalendarEventStepTarget::StartTime => crate::state::DateTimePickerTarget::EventStartTime,
+        CalendarEventStepTarget::EndTime => crate::state::DateTimePickerTarget::EventEndTime,
+    }
+}
+
 fn event_step_key(
     target: CalendarEventStepTarget,
 ) -> impl Fn(&mut AppState, &rune::KeyEvent, &mut rune::Tx) -> bool + 'static {
@@ -1759,6 +1768,11 @@ fn event_start_input_field(
         .on_edit(select)
         .on_change(|s: &mut AppState, _| s.move_calendar_event_start())
         .on_key(event_step_key(target))
+        .trailing(crate::datetime_picker::button(
+            event_picker_target(target),
+            key,
+            kit,
+        ))
         .build(kit)
         .key(key)
 }
@@ -1778,6 +1792,11 @@ fn event_end_input_field(
         .placeholder(placeholder)
         .on_edit(select)
         .on_key(event_step_key(target))
+        .trailing(crate::datetime_picker::button(
+            event_picker_target(target),
+            key,
+            kit,
+        ))
         .build(kit)
         .key(key)
 }
@@ -3978,6 +3997,9 @@ pub fn view_overlays(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Vec<El> 
         };
         overlays.push(element);
         overlays.extend(dialog_layer);
+    }
+    if let Some(picker) = crate::datetime_picker::view(state, theme, kit) {
+        overlays.push(picker);
     }
     if state.close_confirmation_open {
         overlays.push(close_confirmation_dialog(theme, kit));

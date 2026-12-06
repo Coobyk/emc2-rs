@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod compose;
+pub mod datetime_picker;
 pub mod dialogs;
 pub mod icons;
 pub mod mail_list;

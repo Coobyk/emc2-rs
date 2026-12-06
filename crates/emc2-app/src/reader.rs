@@ -967,6 +967,7 @@ fn offer_snapshot_line(offer: &emc2_core::CalendarOffer) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn offer_input(
     edit: &rune::TextEdit,
     label: &'static str,
@@ -974,16 +975,39 @@ fn offer_input(
     key: &'static str,
     kit: &Kit,
     locked: bool,
+    picker: Option<crate::state::DateTimePickerTarget>,
     select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
 ) -> El {
-    TextInput::new(edit)
+    let mut input = TextInput::new(edit)
         .width(None)
         .disabled(locked)
         .label(label)
         .placeholder(placeholder)
-        .on_edit(select)
-        .build(kit)
-        .key(key)
+        .on_edit(select);
+    if let Some(target) = picker {
+        input = input
+            .on_key(move |s: &mut AppState, event, _| {
+                if event.mods.shift
+                    || event.mods.cmd
+                    || event.mods.alt
+                    || event.mods.ctrl
+                    || event.mods.logo
+                {
+                    return false;
+                }
+                match event.key {
+                    rune::Key::Up => s.step_datetime_target(target, 1),
+                    rune::Key::Down => s.step_datetime_target(target, -1),
+                    rune::Key::Left => s.move_datetime_target_segment(target, -1),
+                    rune::Key::Right => s.move_datetime_target_segment(target, 1),
+                    _ => false,
+                }
+            })
+            .trailing(crate::datetime_picker::button_enabled(
+                target, key, kit, !locked,
+            ));
+    }
+    input.build(kit).key(key)
 }
 
 fn offer_action(
@@ -1394,6 +1418,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "offer-start",
                         kit,
                         locked,
+                        Some(crate::state::DateTimePickerTarget::OfferWorkingStart),
                         |s| &mut s.offer_times.start,
                     )))
                     .child(el().w(150.0).child(offer_input(
@@ -1403,6 +1428,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "offer-end",
                         kit,
                         locked,
+                        Some(crate::state::DateTimePickerTarget::OfferWorkingEnd),
                         |s| &mut s.offer_times.end,
                     )))
                     .child(el().w(150.0).child(offer_input(
@@ -1412,6 +1438,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "offer-duration",
                         kit,
                         locked,
+                        None,
                         |s| &mut s.offer_times.duration_minutes,
                     )))
                     .child(el().w(150.0).child(offer_input(
@@ -1421,6 +1448,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                         "offer-buffer",
                         kit,
                         locked,
+                        None,
                         |s| &mut s.offer_times.buffer_minutes,
                     ))),
             )
@@ -1431,6 +1459,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
                 "offer-timezone",
                 kit,
                 locked,
+                None,
                 |s| &mut s.offer_times.time_zone,
             ))
             .child(offer_action(
@@ -1457,9 +1486,11 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
             row().key("offer-dates").w_full().gap(8.0).flex_wrap()
                 .child(el().w(180.0).child(offer_input(&state.offer_times.first_day, "First offered day", "YYYY-MM-DD", "offer-first-day", kit,
                         locked,
+                        Some(crate::state::DateTimePickerTarget::OfferFirstDay),
                         |s| &mut s.offer_times.first_day)))
                 .child(el().w(180.0).child(offer_input(&state.offer_times.last_day, "Last offered day", "YYYY-MM-DD", "offer-last-day", kit,
                         locked,
+                        Some(crate::state::DateTimePickerTarget::OfferLastDay),
                         |s| &mut s.offer_times.last_day))),
         )
         .child(
@@ -1565,6 +1596,7 @@ fn offer_times_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail
         "offer-recipient-zone",
         kit,
         locked,
+        None,
         |s| &mut s.offer_times.recipient_zone,
     ));
     let recipient_zone = state.offer_times.recipient_zone.text.trim();
