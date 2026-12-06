@@ -983,6 +983,7 @@ pub struct DateTimePickerState {
     pub target: DateTimePickerTarget,
     pub anchor_key: String,
     pub month: chrono::NaiveDate,
+    pub focused_date: chrono::NaiveDate,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4559,6 +4560,7 @@ impl AppState {
             target,
             anchor_key,
             month: date.with_day(1).unwrap_or(date),
+            focused_date: date,
         });
     }
 
@@ -4616,6 +4618,83 @@ impl AppState {
         }
     }
 
+    pub fn move_datetime_picker_date(&mut self, delta_days: i64) {
+        let Some(picker) = self.datetime_picker.as_mut() else {
+            return;
+        };
+        let step = delta_days.signum();
+        let mut date = picker.focused_date;
+        for _ in 0..delta_days.abs() {
+            let Some(candidate) = date.checked_add_signed(chrono::Duration::days(step)) else {
+                break;
+            };
+            if !self.datetime_picker_date_allowed(candidate) {
+                break;
+            }
+            date = candidate;
+        }
+        let Some(picker) = self.datetime_picker.as_mut() else {
+            return;
+        };
+        picker.focused_date = date;
+        picker.month = date.with_day(1).unwrap_or(date);
+    }
+
+    pub fn move_datetime_picker_date_months(&mut self, delta_months: i32) {
+        let Some(picker) = self.datetime_picker.as_ref() else {
+            return;
+        };
+        let date = picker.focused_date;
+        let total = date.year() * 12 + date.month() as i32 - 1 + delta_months;
+        let Some(month) = chrono::NaiveDate::from_ymd_opt(
+            total.div_euclid(12),
+            total.rem_euclid(12) as u32 + 1,
+            1,
+        ) else {
+            return;
+        };
+        let next_month_total = month.year() * 12 + month.month() as i32;
+        let Some(following) = chrono::NaiveDate::from_ymd_opt(
+            next_month_total.div_euclid(12),
+            next_month_total.rem_euclid(12) as u32 + 1,
+            1,
+        ) else {
+            return;
+        };
+        let month_days = (following - chrono::Duration::days(1)).day();
+        let day = date.day().min(month_days);
+        let Some(candidate) = month.with_day(day) else {
+            return;
+        };
+        if !self.datetime_picker_date_allowed(candidate) {
+            return;
+        }
+        if let Some(picker) = self.datetime_picker.as_mut() {
+            picker.focused_date = candidate;
+            picker.month = month;
+        }
+    }
+
+    pub fn move_datetime_picker_date_to_week_edge(&mut self, end: bool) {
+        let Some(picker) = self.datetime_picker.as_ref() else {
+            return;
+        };
+        let weekday = picker.focused_date.weekday().num_days_from_sunday() as i64;
+        let delta = if end { 6 - weekday } else { -weekday };
+        self.move_datetime_picker_date(delta);
+    }
+
+    pub fn choose_focused_datetime_picker_date(&mut self) {
+        let Some(date) = self
+            .datetime_picker
+            .as_ref()
+            .map(|picker| picker.focused_date)
+        else {
+            return;
+        };
+        self.choose_datetime_picker_date(date);
+    }
+
     pub fn choose_datetime_picker_date(&mut self, date: chrono::NaiveDate) {
         let Some(picker) = self.datetime_picker.clone() else {
             return;
@@ -4643,6 +4722,9 @@ impl AppState {
         if let Some(edit) = self.datetime_target_edit(target) {
             edit.replace_text(formatted);
             edit.set_caret(edit.text.len());
+        }
+        if let Some(current) = self.datetime_picker.as_mut() {
+            current.focused_date = date;
         }
         self.finish_datetime_picker_choice(target);
     }

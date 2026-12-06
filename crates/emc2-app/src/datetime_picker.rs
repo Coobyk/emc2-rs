@@ -70,13 +70,14 @@ fn value_parts(
 fn day_cell(
     date: NaiveDate,
     month: NaiveDate,
-    selected: Option<NaiveDate>,
+    marked: (Option<NaiveDate>, Option<NaiveDate>),
     today: NaiveDate,
     allowed: bool,
     theme: &Emc2Theme,
     kit: &Kit,
 ) -> El {
     let in_month = date.month() == month.month() && date.year() == month.year();
+    let (selected, focused) = marked;
     let is_selected = selected == Some(date);
     let is_today = date == today;
     let ink = if is_selected {
@@ -109,10 +110,13 @@ fn day_cell(
             Color::TRANSPARENT
         })
         .child(text(label).font(kit.ty.text_small).color(ink));
+    if focused == Some(date) {
+        cell = cell.border(1.0, theme.accent);
+    }
     if !allowed {
         cell = cell.opacity(0.45).disabled(true);
     } else {
-        cell = cell.on_press(move |s: &mut AppState| {
+        cell = cell.focusable(true).on_press(move |s: &mut AppState| {
             s.choose_datetime_picker_date(date);
         });
     }
@@ -155,7 +159,15 @@ fn calendar_panel(
         for weekday in 0..7 {
             let date = grid_start + chrono::Duration::days(week * 7 + weekday);
             let allowed = state.datetime_picker_date_allowed(date);
-            line = line.child(day_cell(date, month, selected, today, allowed, theme, kit));
+            line = line.child(day_cell(
+                date,
+                month,
+                (selected, Some(picker.focused_date)),
+                today,
+                allowed,
+                theme,
+                kit,
+            ));
         }
         grid = grid.child(line);
     }
@@ -334,10 +346,25 @@ pub fn view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> Option<El> {
             if matches!(event.key, Key::Escape | Key::Tab) {
                 s.close_datetime_picker();
                 tx.return_focus(return_key.clone(), false);
-                true
-            } else {
-                false
+                return true;
             }
+            if has_date {
+                match event.key {
+                    Key::Left => s.move_datetime_picker_date(-1),
+                    Key::Right => s.move_datetime_picker_date(1),
+                    Key::Up => s.move_datetime_picker_date(-7),
+                    Key::Down => s.move_datetime_picker_date(7),
+                    Key::Home => s.move_datetime_picker_date_to_week_edge(false),
+                    Key::End => s.move_datetime_picker_date_to_week_edge(true),
+                    Key::PageUp => s.move_datetime_picker_date_months(-1),
+                    Key::PageDown => s.move_datetime_picker_date_months(1),
+                    Key::Enter => s.choose_focused_datetime_picker_date(),
+                    Key::Text(ref text) if text == " " => s.choose_focused_datetime_picker_date(),
+                    _ => return false,
+                }
+                return true;
+            }
+            false
         })
         .modal_tx(true, move |s: &mut AppState, tx: &mut rune::Tx| {
             s.close_datetime_picker();
@@ -406,6 +433,49 @@ mod tests {
         assert_eq!(form.start_date.text, start);
         assert_eq!(form.end_date.text, end);
         assert!(rt.state.datetime_picker.is_none());
+    }
+
+    #[test]
+    fn calendar_grid_arrow_keys_move_focus_and_enter_chooses_date() {
+        let mut state = AppState::demo();
+        state.open_new_calendar_event();
+        let start = NaiveDate::parse_from_str(
+            &state
+                .calendar_event_form
+                .as_ref()
+                .expect("form")
+                .start_date
+                .text,
+            "%Y-%m-%d",
+        )
+        .unwrap();
+        let mut rt = runtime(state);
+        click(&mut rt, "event-start-date-picker-button");
+        rt.key(rune::KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state
+                .datetime_picker
+                .as_ref()
+                .expect("picker")
+                .focused_date,
+            start + chrono::Duration::days(1)
+        );
+        rt.key(rune::KeyEvent::from(Key::Enter));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state
+                .calendar_event_form
+                .as_ref()
+                .expect("form")
+                .start_date
+                .text,
+            (start + chrono::Duration::days(1))
+                .format("%Y-%m-%d")
+                .to_string()
+        );
     }
 
     #[test]
