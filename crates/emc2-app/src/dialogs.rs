@@ -3159,10 +3159,15 @@ fn menu_overlay_layout(s: &mut AppState, rect: [f32; 4]) {
 }
 
 fn menu_panel_layout(s: &mut AppState, rect: [f32; 4]) {
-    // Browser menu clamping uses integer offsetWidth/offsetHeight.
-    let size = (rect[2].round(), rect[3].round());
-    if s.menu_panel_size != Some(size) {
-        s.menu_panel_size = Some(size);
+    // Browser menu clamping uses integer offsetWidth/offsetHeight once after mounting.
+    if s.menu_panel_size.is_none() {
+        s.menu_panel_size = Some((rect[2].round(), rect[3].round()));
+    }
+}
+
+fn menu_trigger_point_layout(s: &mut AppState, rect: [f32; 4]) {
+    if s.menu_anchor_point.is_none() {
+        s.menu_anchor_point = Some((rect[0], rect[1]));
     }
 }
 
@@ -3189,23 +3194,37 @@ fn context_menu_frame(
 ) -> El {
     let (estimated_size, viewport_size) = sizes;
     let point_key = format!("{key}-pointer");
+    let clamped_point = |x: f32, y: f32| {
+        let size = state.menu_panel_size.unwrap_or(estimated_size);
+        let (clamped_x, clamped_y) = browser_clamped_menu_point(x, y, size, viewport_size);
+        el().key(point_key.clone())
+            .absolute(clamped_x, clamped_y)
+            .size(0.0, 0.0)
+            .transition(Transition::none())
+            .a11y_hidden()
+    };
+    let mut trigger_probe = None;
     let (position_key, return_key, point) = match &state.menu_anchor {
-        Some(MenuAnchor::Trigger(anchor)) => (anchor.clone(), anchor.clone(), None),
-        Some(MenuAnchor::Pointer { x, y, return_key }) => {
-            let size = state.menu_panel_size.unwrap_or(estimated_size);
-            let (clamped_x, clamped_y) = browser_clamped_menu_point(*x, *y, size, viewport_size);
-            (
-                point_key.clone(),
-                return_key.clone(),
-                Some(
-                    el().key(point_key)
-                        .absolute(clamped_x, clamped_y)
-                        .size(0.0, 0.0)
-                        .transition(Transition::none())
-                        .a11y_hidden(),
-                ),
-            )
+        Some(MenuAnchor::Trigger(anchor)) => {
+            trigger_probe = Some(
+                el().key(format!("{key}-trigger-probe"))
+                    .size(0.0, 0.0)
+                    .transition(Transition::none())
+                    .a11y_hidden()
+                    .anchored(anchor.clone(), Side::Bottom, Align::Start, 0.0)
+                    .on_layout(menu_trigger_point_layout),
+            );
+            if let Some((x, y)) = state.menu_anchor_point {
+                (point_key.clone(), anchor.clone(), Some(clamped_point(x, y)))
+            } else {
+                (anchor.clone(), anchor.clone(), None)
+            }
         }
+        Some(MenuAnchor::Pointer { x, y, return_key }) => (
+            point_key.clone(),
+            return_key.clone(),
+            Some(clamped_point(*x, *y)),
+        ),
         None => (String::new(), String::new(), None),
     };
     let return_key_for_close = return_key.clone();
@@ -3255,6 +3274,9 @@ fn context_menu_frame(
             .h_full()
             .transition(Transition::none())
             .on_layout(menu_overlay_layout);
+        if let Some(probe) = trigger_probe {
+            overlay = overlay.child(probe);
+        }
         if let Some(point) = point {
             overlay = overlay.child(point);
         }
