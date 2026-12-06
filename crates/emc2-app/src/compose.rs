@@ -2481,19 +2481,15 @@ fn composer_panel(
         return row()
             .key("composer-panel")
             .w(320.0)
-            .h(42.0)
-            .pl(14.0)
+            .h(40.0)
+            .pl(16.0)
             .pr(8.0)
             .center_y()
-            .gap(8.0)
-            .radius(RADIUS_PANE)
+            .gap(2.0)
+            .radius(14.0)
             .fill(theme.raised)
-            .border(1.0, theme.control_border)
-            .shadow(
-                8.0,
-                24.0,
-                Color::BLACK.alpha(if theme.is_dark { 0.35 } else { 0.16 }),
-            )
+            .border(1.0, theme.line_2)
+            .shadow(6.0, 14.0, Color::BLACK.alpha(0.18))
             .child(
                 text(title_for(compose.mode))
                     .key("composer-minimized-title")
@@ -2503,18 +2499,29 @@ fn composer_panel(
                     .shrink()
                     .truncate(),
             )
-            .child(
-                Button::new("Restore")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState| {
-                        if let Some(compose) = &mut s.compose {
-                            compose.minimized = false;
-                        }
-                    })
-                    .build(kit)
-                    .key("composer-restore"),
-            )
+            .child(composer_icon_button(
+                &icons::MINUS,
+                "Restore message window",
+                "composer-restore",
+                kit,
+                |s: &mut AppState| {
+                    if let Some(compose) = &mut s.compose {
+                        compose.minimized = false;
+                    }
+                },
+            ))
+            .child(composer_icon_button(
+                &icons::EXTERNAL_LINK,
+                "Full screen composer",
+                "composer-expand",
+                kit,
+                |s: &mut AppState| {
+                    if let Some(compose) = &mut s.compose {
+                        compose.expanded = true;
+                        compose.minimized = false;
+                    }
+                },
+            ))
             .child(composer_icon_button(
                 &icons::CLOSE,
                 "Close composer",
