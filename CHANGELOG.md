@@ -31,6 +31,8 @@ unversioned history without treating it as a release record.
 - Contacts now support the Electron CSV/vCard import flow: provider export guidance, privacy-safe destination selection, strict UTF-8 file preview, changed-name review/update choice, revision-checked encrypted application, conflict repreview and exact completion counts.
 - Saved views now support the full Electron command flow: save the current search/filter/sort state from the toolbar or Commands, open, rename and delete saved views with exact name/definition validation, revision-checked encrypted persistence, privacy-masked command names and unavailable account/label handling.
 - Saved views now restore Gmail label and relevance filters as well as sort, and unavailable saved account/label references fail without changing the current location.
+- Filter dropdown controls now use the Electron surface fill at rest, left-aligned popups, and open dropdown rows use the selected-row wash for keyboard/pointer-active items.
+- Corrected mail context-menu hover behavior to the current Electron cascade: enabled items use the selected-row wash on hover rather than underline-only feedback.
 - Native dropdown rows now use the browser menu's 36 px height and 5 px row radius metrics.
 - Native modal dialog panels now use the Electron translucent surface, 14 px radius, line color, 16 px backdrop blur, 24 px/64 px dialog shadow metrics, 24 px viewport padding, 200 ms scrim fade, and 420 ms spring-style panel entrance.
 - Match the Electron mail filter popover more closely with dropdown controls for read status, relevance and sort, exact option labels/order, and popovers that stay open after a choice.

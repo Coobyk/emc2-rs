@@ -2334,7 +2334,7 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_hover_tracks_browser_style_underline_target() {
+    fn context_menu_hover_tracks_browser_style_fill_target() {
         let mut runtime = app_runtime(AppState::demo(), 1000.0);
         let row_key = first_row_key(&runtime);
         let (x, y) = runtime.find(&row_key).expect("row");
@@ -2352,14 +2352,20 @@ mod tests {
             .rect;
         let (item_x, item_y) = (item_rect[0] + 8.0, item_rect[1] + item_rect[3] / 2.0);
         runtime.pointer_move(item_x, item_y);
-        runtime.frame(1.0 / 60.0);
+        for _ in 0..20 {
+            runtime.frame(1.0 / 60.0);
+        }
         assert_eq!(runtime.state.menu_hover_key.as_deref(), Some("menu-open"));
         let hovered_item = runtime
             .elements()
             .into_iter()
             .find(|element| element.key.as_deref() == Some("menu-open"))
             .expect("hovered menu item");
-        assert_eq!(hovered_item.fill, Color::TRANSPARENT);
+        let expected_fill = Emc2Theme::resolve(&runtime.state.theme, true).selected;
+        assert!((hovered_item.fill.r - expected_fill.r).abs() < 0.001);
+        assert!((hovered_item.fill.g - expected_fill.g).abs() < 0.001);
+        assert!((hovered_item.fill.b - expected_fill.b).abs() < 0.001);
+        assert!((hovered_item.fill.a - expected_fill.a).abs() < 0.001);
         assert_eq!(hovered_item.rect[3], 36.0);
         let read_item = runtime
             .elements()

@@ -3,7 +3,7 @@ use rune::{
     Align, Anim, Color, Curve, Easing, El, ScrollSpec, Side, TextStyle, Transition, Tx, col, el,
     icon, row, text, text_input,
 };
-use rune_kit::{Kit, Loader, Select, SelectAppearance};
+use rune_kit::{Kit, Loader, Placement, Select, SelectAppearance};
 
 use crate::icons;
 use crate::state::{
@@ -634,7 +634,14 @@ pub fn view_toolbar(
     toolbar
 }
 
+fn filter_select_kit(theme: &Emc2Theme, kit: &Kit) -> Kit {
+    let mut select_kit = kit.clone();
+    select_kit.c.hover = theme.selected;
+    select_kit
+}
+
 fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let select_kit = filter_select_kit(theme, kit);
     let mut entries = Vec::new();
     for label in &state.labels {
         if label.label_type != emc2_core::GmailLabelType::User
@@ -674,6 +681,7 @@ fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut 
         .appearance(SelectAppearance::Field)
         .fill()
         .menu_width(186.0)
+        .placement(Placement::BottomStart)
         .backdrop_blur(12.0)
         .surface_fill(theme.raised.alpha(0.78))
         .label("Filter by Gmail label")
@@ -695,10 +703,10 @@ fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut 
             };
             state.label_filter_open = false;
         })
-        .build(kit, layer)
+        .build(&select_kit, layer)
         .w_full()
         .h(30.0)
-        .fill(theme.hover)
+        .fill(theme.surface)
         .hover_fill(theme.veil_hover);
     row()
         .key("filter-label-row")
@@ -729,6 +737,7 @@ fn filter_select_row(
     close: impl Fn(&mut AppState) + 'static,
     choose: impl Fn(&mut AppState, &str) + Clone + 'static,
 ) -> El {
+    let select_kit = filter_select_kit(theme, kit);
     row()
         .key(format!("{key}-row"))
         .gap(14.0)
@@ -744,6 +753,7 @@ fn filter_select_row(
                 .appearance(SelectAppearance::Field)
                 .fill()
                 .menu_width(186.0)
+                .placement(Placement::BottomStart)
                 .backdrop_blur(12.0)
                 .surface_fill(theme.raised.alpha(0.78))
                 .label(select_label)
@@ -754,10 +764,10 @@ fn filter_select_row(
                 .on_choose(move |state: &mut AppState, value: &str, _tx: &mut Tx| {
                     choose(state, value);
                 })
-                .build(kit, layer)
+                .build(&select_kit, layer)
                 .w_full()
                 .h(30.0)
-                .fill(theme.hover)
+                .fill(theme.surface)
                 .hover_fill(theme.veil_hover),
         )
 }

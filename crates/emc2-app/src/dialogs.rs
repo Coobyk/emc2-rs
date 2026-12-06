@@ -3037,14 +3037,7 @@ fn menu_action(
     } else {
         theme.text
     };
-    let label_element = if hovered {
-        rich(
-            label.clone(),
-            vec![Span::new(0, label.len()).underline(label_color)],
-        )
-    } else {
-        text(label.clone())
-    };
+    let label_element = text(label.clone());
     let mut item = row()
         .key(key)
         .role("menuitem")
@@ -3059,6 +3052,11 @@ fn menu_action(
         .center_y()
         .gap(16.0)
         .radius(RADIUS_CONTROL)
+        .fill(if hovered {
+            theme.selected
+        } else {
+            Color::TRANSPARENT
+        })
         .child(
             label_element
                 .key(label_key)
