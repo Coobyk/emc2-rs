@@ -2209,7 +2209,7 @@ fn composer_title_bar(compose: &ComposeState, theme: &Emc2Theme, kit: &Kit) -> E
                 .truncate(),
         )
         .child(composer_icon_button(
-            &icons::CHEVRON_DOWN,
+            &icons::MINUS,
             "Minimize composer",
             "composer-minimize",
             kit,
@@ -3101,7 +3101,7 @@ pub fn view_composer_overlay(
     {
         root = root.child(confirmation);
     }
-    Some(root)
+    Some(root.modal(false, close_composer))
 }
 
 fn el_overlay_root(key: &'static str, dimmed: bool, _theme: &Emc2Theme) -> El {
