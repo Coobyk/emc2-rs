@@ -3,7 +3,7 @@ use rune::{
     Align, Anim, Color, Curve, Easing, El, ScrollSpec, Side, TextStyle, Transition, Tx, col, el,
     icon, row, text, text_input,
 };
-use rune_kit::{Kit, Loader, Select};
+use rune_kit::{Kit, Loader, Select, SelectAppearance};
 
 use crate::icons;
 use crate::state::{
@@ -671,6 +671,11 @@ fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut 
         .find(|(_, value)| Some(value) == state.label_filter.as_ref())
         .map(|(display, _)| display.clone());
     let select = Select::new("mail-label-filter", &displays)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .menu_width(186.0)
+        .backdrop_blur(12.0)
+        .surface_fill(theme.raised.alpha(0.78))
         .label("Filter by Gmail label")
         .placeholder("All labels")
         .current(current.as_deref().or(Some("All labels")))
@@ -691,7 +696,10 @@ fn label_filter_row(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut 
             state.label_filter_open = false;
         })
         .build(kit, layer)
-        .w_full();
+        .w_full()
+        .h(30.0)
+        .fill(theme.hover)
+        .hover_fill(theme.veil_hover);
     row()
         .key("filter-label-row")
         .w_full()
@@ -733,6 +741,11 @@ fn filter_select_row(
         )
         .child(
             Select::new(key, options)
+                .appearance(SelectAppearance::Field)
+                .fill()
+                .menu_width(186.0)
+                .backdrop_blur(12.0)
+                .surface_fill(theme.raised.alpha(0.78))
                 .label(select_label)
                 .current(Some(current))
                 .open(open)
@@ -742,7 +755,10 @@ fn filter_select_row(
                     choose(state, value);
                 })
                 .build(kit, layer)
-                .w_full(),
+                .w_full()
+                .h(30.0)
+                .fill(theme.hover)
+                .hover_fill(theme.veil_hover),
         )
 }
 

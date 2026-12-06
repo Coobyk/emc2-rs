@@ -37,7 +37,7 @@ unversioned history without treating it as a release record.
 - Agent grants now expose Advanced manual OpenCode setup with the original scoped `mcp.emc2` config shape; the backend copies the credential-bearing config through the secure clipboard path without rendering the secret.
 - Local MCP now uses the original fixed loopback endpoint port and keeps `/mcp` in the reported endpoint consistently across server restarts, so client configuration remains stable.
 - Mail read/sort/Gmail-label controls are now consolidated in the toolbar filter popover like Electron, including the account-scoped privacy-safe label dropdown, instead of being duplicated in the mail rails.
-- The mail filter popover now includes the original pinned-mail shortcuts, conditional reset action, exact section labels, current-view preservation for pinned search, click-outside dismissal, original border/backdrop/shadow metrics, and 180 ms cubic-bezier entrance motion.
+- The mail filter popover now includes the original pinned-mail shortcuts, conditional reset action, exact section labels, current-view preservation for pinned search, click-outside dismissal, original border/backdrop/shadow metrics, 180 ms cubic-bezier entrance motion, and browser-style 30 px filled dropdown triggers.
 - IMAP archive and inbox restoration now validate exact mailbox bindings and Message-ID identity, use Gmail COPY semantics where appropriate, and commit confirmed post-move mailbox/UID identity.
 - Calendar event editing now uses a native account dropdown with privacy-safe labels and normalizes disconnected original accounts with the original explanatory guidance.
 - Compose rich-body pastes now insert plain clipboard text as in Electron, while privacy reveal preserves the editor caret and selection.
