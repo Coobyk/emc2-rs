@@ -1877,6 +1877,8 @@ pub struct AppState {
     pub dialog: Option<DialogKind>,
     pub menu_anchor: Option<MenuAnchor>,
     pub menu_focus_key: Option<String>,
+    pub menu_hover_key: Option<String>,
+    pub menu_viewport_size: Option<(f32, f32)>,
     pub close_confirmation_open: bool,
     pub opencode_replace_confirmation: Option<String>,
     pub opencode_setup_saved_id: Option<String>,
@@ -2093,6 +2095,8 @@ impl AppState {
             dialog: None,
             menu_anchor: None,
             menu_focus_key: None,
+            menu_hover_key: None,
+            menu_viewport_size: None,
             close_confirmation_open: false,
             opencode_replace_confirmation: None,
             opencode_setup_saved_id: None,
@@ -2616,6 +2620,8 @@ impl AppState {
         self.dialog = Some(DialogKind::Snooze(mail_id.to_string()));
         self.menu_anchor = None;
         self.menu_focus_key = None;
+        self.menu_hover_key = None;
+        self.menu_viewport_size = None;
         let now = self.now_ms();
         if let Some(until) = self
             .messages
@@ -2640,6 +2646,8 @@ impl AppState {
         self.dialog = Some(DialogKind::ReaderMoreMenu(mail_id.to_string()));
         self.menu_anchor = Some(anchor);
         self.menu_focus_key = None;
+        self.menu_hover_key = None;
+        self.menu_viewport_size = None;
     }
 
     pub fn menu_trigger_anchor(&self) -> Option<MenuAnchor> {
@@ -2655,6 +2663,8 @@ impl AppState {
     pub fn clear_menu_state(&mut self) {
         self.menu_anchor = None;
         self.menu_focus_key = None;
+        self.menu_hover_key = None;
+        self.menu_viewport_size = None;
     }
 
     pub fn close_search_options(&mut self) {

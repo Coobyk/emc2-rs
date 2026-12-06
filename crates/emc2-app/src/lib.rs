@@ -244,7 +244,11 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     overlays.extend(settings::theme_editor::view_theme_overlays(
         state, &theme, &kit,
     ));
-    rune_kit::root(base, overlays)
+    rune_kit::root(base, overlays).on_window_focus(|state: &mut AppState, focused, _| {
+        if !focused && state.menu_anchor.is_some() {
+            dialogs::close_dialog(state);
+        }
+    })
 }
 
 fn close_settings_action(state: &mut AppState) {

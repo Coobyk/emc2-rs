@@ -58,7 +58,7 @@ thread_local! {
     static GMAIL_LABEL_SELECTIONS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
 }
 
-fn close_dialog(s: &mut AppState) {
+pub(crate) fn close_dialog(s: &mut AppState) {
     if matches!(s.dialog, Some(DialogKind::SavedViewEditor)) {
         s.saved_view_edit = None;
         s.saved_view_name_edit.replace_text("");
@@ -1149,8 +1149,8 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
             key,
             Some(snooze_time_hint(timestamp)),
             disabled_reason.clone(),
-            theme,
-            kit,
+            state,
+            (theme, kit),
             move |s: &mut AppState| {
                 if !busy {
                     apply_snooze_time(s, &id, timestamp);
@@ -1169,8 +1169,8 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
             key,
             None,
             disabled_reason.clone(),
-            theme,
-            kit,
+            state,
+            (theme, kit),
             move |s: &mut AppState| {
                 if !busy {
                     if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == id)
@@ -1194,8 +1194,8 @@ fn snooze_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) 
         custom_key,
         None,
         disabled_reason,
-        theme,
-        kit,
+        state,
+        (theme, kit),
         move |s: &mut AppState| {
             let now = s.now_ms();
             let initial = s
@@ -2991,15 +2991,31 @@ fn menu_action(
     key: impl Into<String>,
     shortcut: Option<String>,
     disabled_reason: Option<String>,
-    theme: &Emc2Theme,
-    kit: &Kit,
+    state: &AppState,
+    style: (&Emc2Theme, &Kit),
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    let (theme, kit) = style;
     let disabled = disabled_reason.is_some();
     let key = key.into();
     let label_key = format!("{key}-label");
     let detail_key = format!("{key}-detail");
     let focus_key = key.clone();
+    let hover_key = key.clone();
+    let hovered = !disabled && state.menu_hover_key.as_deref() == Some(key.as_str());
+    let label_color = if disabled {
+        theme.text_faint
+    } else {
+        theme.text
+    };
+    let label_element = if hovered {
+        rich(
+            label.clone(),
+            vec![Span::new(0, label.len()).underline(label_color)],
+        )
+    } else {
+        text(label.clone())
+    };
     let mut item = row()
         .key(key)
         .role("menuitem")
@@ -3016,14 +3032,10 @@ fn menu_action(
         .radius(RADIUS_CONTROL)
         .hover(theme.hover)
         .child(
-            text(label)
+            label_element
                 .key(label_key)
                 .font(kit.ty.ui)
-                .color(if disabled {
-                    theme.text_faint
-                } else {
-                    theme.text
-                })
+                .color(label_color)
                 .grow(1.0)
                 .shrink(),
         );
@@ -3043,7 +3055,14 @@ fn menu_action(
                 .color(theme.text_faint),
         );
     }
-    item.on_focus_change(move |s: &mut AppState, focused, _| {
+    item.on_hover_change(move |s: &mut AppState, inside, _| {
+        if inside {
+            s.menu_hover_key = Some(hover_key.clone());
+        } else if s.menu_hover_key.as_deref() == Some(hover_key.as_str()) {
+            s.menu_hover_key = None;
+        }
+    })
+    .on_focus_change(move |s: &mut AppState, focused, _| {
         if focused {
             s.menu_focus_key = Some(focus_key.clone());
         }
@@ -3110,6 +3129,17 @@ fn menu_key_handler(
     }
 }
 
+fn menu_overlay_layout(s: &mut AppState, rect: [f32; 4]) {
+    let size = (rect[2], rect[3]);
+    if let Some(previous) = s.menu_viewport_size {
+        if previous != size {
+            close_dialog(s);
+        }
+    } else {
+        s.menu_viewport_size = Some(size);
+    }
+}
+
 fn context_menu_frame(
     key: &'static str,
     title: &'static str,
@@ -3170,7 +3200,8 @@ fn context_menu_frame(
             .key(format!("{key}-overlay"))
             .absolute(0.0, 0.0)
             .w_full()
-            .h_full();
+            .h_full()
+            .on_layout(menu_overlay_layout);
         if let Some(point) = point {
             overlay = overlay.child(point);
         }
@@ -3180,6 +3211,7 @@ fn context_menu_frame(
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .on_layout(menu_overlay_layout)
             .child(
                 col()
                     .key(format!("{key}-center"))
@@ -3381,8 +3413,8 @@ fn canonical_menu_rows(
             item_key.clone(),
             shortcut.map(str::to_string),
             reason,
-            theme,
-            kit,
+            state,
+            (theme, kit),
             move |s: &mut AppState| {
                 if label == "Snooze" {
                     if let Some(anchor) = s.menu_trigger_anchor() {

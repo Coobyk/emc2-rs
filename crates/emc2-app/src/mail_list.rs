@@ -2327,6 +2327,56 @@ mod tests {
     }
 
     #[test]
+    fn context_menu_hover_tracks_browser_style_underline_target() {
+        let mut runtime = app_runtime(AppState::demo(), 1000.0);
+        let row_key = first_row_key(&runtime);
+        let (x, y) = runtime.find(&row_key).expect("row");
+        runtime.secondary_down(x, y);
+        runtime.secondary_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        let item_rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("menu-open"))
+            .expect("menu item")
+            .rect;
+        let (item_x, item_y) = (item_rect[0] + 8.0, item_rect[1] + item_rect[3] / 2.0);
+        runtime.pointer_move(item_x, item_y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.menu_hover_key.as_deref(), Some("menu-open"));
+        runtime.pointer_move(990.0, 10.0);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.menu_hover_key, None);
+    }
+
+    #[test]
+    fn context_menu_closes_on_window_blur_and_resize() {
+        let mut runtime = app_runtime(AppState::demo(), 1000.0);
+        let row_key = first_row_key(&runtime);
+        let (x, y) = runtime.find(&row_key).expect("row");
+        runtime.secondary_down(x, y);
+        runtime.secondary_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        runtime.window_focus(false);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.dialog.is_none());
+        assert!(runtime.state.menu_anchor.is_none());
+
+        runtime.window_focus(true);
+        runtime.frame(1.0 / 60.0);
+        runtime.secondary_down(x, y);
+        runtime.secondary_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.menu_viewport_size.is_some());
+        runtime.set_viewport((900.0, 620.0), 1.0);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.dialog.is_none());
+        assert!(runtime.state.menu_anchor.is_none());
+    }
+
+    #[test]
     fn context_menu_keyboard_cycles_enabled_items_and_tab_closes() {
         let mut runtime = app_runtime(AppState::demo(), 1000.0);
         let row_key = first_row_key(&runtime);
