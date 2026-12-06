@@ -8,8 +8,8 @@ use emc2_core::{
     renders_formatted,
 };
 use rune::{
-    Align, Color, El, FileDialogOptions, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
-    hairline, icon, rich, row, text,
+    Align, Color, El, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el, hairline, icon, rich,
+    row, text,
 };
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, TextInput};
 
@@ -2782,7 +2782,7 @@ fn attachment_list(
             let mail_id = mail.id.clone();
             let attachment_id = attachment.id.clone();
             let filename = if attachment.filename.trim().is_empty() {
-                "attachment".to_string()
+                format!("attachment-{}", index + 1)
             } else {
                 attachment.filename.clone()
             };
@@ -2796,28 +2796,18 @@ fn attachment_list(
                 .center()
                 .radius(6.0)
                 .hover(theme.hover)
-                .on_press_tx(move |_state: &mut AppState, tx: &mut rune::Tx| {
-                    let mail_id = mail_id.clone();
-                    let attachment_id = attachment_id.clone();
-                    let options = FileDialogOptions {
-                        title: "Save attachment".into(),
-                        file_name: Some(filename.clone()),
-                        ..Default::default()
-                    };
-                    tx.save_file::<AppState>(options, move |state, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            state
-                                .attachment_downloads_busy
-                                .insert(format!("{mail_id}:{attachment_id}"));
-                            state
-                                .pending_commands
-                                .push(BackendCommand::DownloadAttachment {
-                                    mail_id: mail_id.clone(),
-                                    attachment_id: attachment_id.clone(),
-                                    path,
-                                });
-                        }
-                    });
+                .on_press(move |state: &mut AppState| {
+                    let path = crate::downloads::browser_download_path(&filename);
+                    state
+                        .attachment_downloads_busy
+                        .insert(format!("{mail_id}:{attachment_id}"));
+                    state
+                        .pending_commands
+                        .push(BackendCommand::DownloadAttachment {
+                            mail_id: mail_id.clone(),
+                            attachment_id: attachment_id.clone(),
+                            path,
+                        });
                 })
                 .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
                 .child(
@@ -2825,9 +2815,11 @@ fn attachment_list(
                         .font(TextStyle::new(12.0, 500.0))
                         .color(theme.link),
                 )
-        } else if let Some(bytes) = attachment.content.clone() {
+        } else if attachment.content.is_some() {
+            let mail_id = mail.id.clone();
+            let attachment_id = attachment.id.clone();
             let filename = if attachment.filename.trim().is_empty() {
-                "attachment".to_string()
+                format!("attachment-{}", index + 1)
             } else {
                 attachment.filename.clone()
             };
@@ -2841,17 +2833,11 @@ fn attachment_list(
                 .center()
                 .radius(6.0)
                 .hover(theme.hover)
-                .on_press_tx(move |_s: &mut AppState, tx: &mut rune::Tx| {
-                    let bytes = bytes.clone();
-                    let options = FileDialogOptions {
-                        title: "Save attachment".into(),
-                        file_name: Some(filename.clone()),
-                        ..Default::default()
-                    };
-                    tx.save_file::<AppState>(options, move |_s, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            let _ = std::fs::write(path, &bytes);
-                        }
+                .on_press(move |state: &mut AppState| {
+                    state.pending_commands.push(BackendCommand::SaveAttachment {
+                        mail_id: mail_id.clone(),
+                        attachment_id: attachment_id.clone(),
+                        path: crate::downloads::browser_download_path(&filename),
                     });
                 })
                 .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
@@ -2864,7 +2850,7 @@ fn attachment_list(
             let mail_id = mail.id.clone();
             let attachment_id = attachment.id.clone();
             let filename = if attachment.filename.trim().is_empty() {
-                "attachment".to_string()
+                format!("attachment-{}", index + 1)
             } else {
                 attachment.filename.clone()
             };
@@ -2878,22 +2864,11 @@ fn attachment_list(
                 .center()
                 .radius(6.0)
                 .hover(theme.hover)
-                .on_press_tx(move |_s: &mut AppState, tx: &mut rune::Tx| {
-                    let mail_id = mail_id.clone();
-                    let attachment_id = attachment_id.clone();
-                    let options = FileDialogOptions {
-                        title: "Save attachment".into(),
-                        file_name: Some(filename.clone()),
-                        ..Default::default()
-                    };
-                    tx.save_file::<AppState>(options, move |state, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            state.pending_commands.push(BackendCommand::SaveAttachment {
-                                mail_id: mail_id.clone(),
-                                attachment_id: attachment_id.clone(),
-                                path,
-                            });
-                        }
+                .on_press(move |state: &mut AppState| {
+                    state.pending_commands.push(BackendCommand::SaveAttachment {
+                        mail_id: mail_id.clone(),
+                        attachment_id: attachment_id.clone(),
+                        path: crate::downloads::browser_download_path(&filename),
                     });
                 })
                 .child(icon(&icons::DOWNLOAD, 13.0).color(theme.link).a11y_hidden())
@@ -4801,6 +4776,82 @@ mod tests {
                     command,
                     BackendCommand::CancelAttachmentDownload { mail_id, attachment_id }
                         if mail_id == "personal-005" && attachment_id == "download-1"
+                ))
+        );
+    }
+
+    #[test]
+    fn attachment_download_uses_unique_browser_style_target_names() {
+        let root = std::env::temp_dir().join(format!(
+            "emc2-download-test-{}",
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir(&root).expect("temp dir");
+        std::fs::write(root.join("report.pdf"), b"one").expect("first file");
+        std::fs::write(root.join("report (1).pdf"), b"two").expect("second file");
+        assert_eq!(
+            crate::downloads::unique_download_path(&root, "report.pdf"),
+            root.join("report (2).pdf")
+        );
+        assert_eq!(
+            crate::downloads::unique_download_path(&root, "../unsafe/name.txt"),
+            root.join("_unsafe_name.txt")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unavailable_attachment_click_queues_automatic_browser_style_download() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "personal-005")
+                .expect("fixture mail");
+            mail.attachments = Some(vec![emc2_core::MailAttachment {
+                id: "download-1".into(),
+                filename: "large.png".into(),
+                content_type: "image/png".into(),
+                size: 1024,
+                unavailable: Some(true),
+                content_id: None,
+                upload_id: None,
+                source_index: Some(0),
+                remote_part: Some("2".into()),
+                size_is_estimate: None,
+                content: None,
+            }]);
+        }
+        state.open_mail("personal-005");
+        state.pending_commands.clear();
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime
+            .find("attachment-download-download-1")
+            .expect("download control");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .state
+                .attachment_downloads_busy
+                .contains("personal-005:download-1")
+        );
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::DownloadAttachment { mail_id, attachment_id, path }
+                        if mail_id == "personal-005"
+                            && attachment_id == "download-1"
+                            && path.file_name().and_then(|name| name.to_str()) == Some("large.png")
                 ))
         );
     }

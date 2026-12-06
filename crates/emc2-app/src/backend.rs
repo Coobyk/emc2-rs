@@ -3008,7 +3008,7 @@ impl BackendWorker {
             ));
         }
         let bytes = Self::stored_attachment_bytes_for(store, mail_id, file)?;
-        std::fs::write(path, bytes)?;
+        crate::downloads::write_unique(path, &bytes)?;
         Ok(())
     }
 
