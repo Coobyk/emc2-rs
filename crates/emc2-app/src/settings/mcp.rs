@@ -13,8 +13,10 @@ fn update_mcp(s: &mut AppState, update: impl FnOnce(&mut McpSettings)) {
     if !s.mcp.enabled {
         s.mcp.allow_sending = false;
     }
-    s.pending_commands
-        .push(BackendCommand::UpdateMcp(s.mcp.clone()));
+    s.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Mcp),
+        BackendCommand::UpdateMcp(s.mcp.clone()),
+    );
 }
 
 fn token_controls_enabled(state: &AppState) -> bool {
@@ -36,7 +38,10 @@ fn copy_mcp_token(s: &mut AppState) {
 }
 
 fn regenerate_mcp_token(s: &mut AppState) {
-    s.pending_commands.push(BackendCommand::RegenerateMcpToken);
+    s.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Mcp),
+        BackendCommand::RegenerateMcpToken,
+    );
 }
 
 pub(crate) fn mcp_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {

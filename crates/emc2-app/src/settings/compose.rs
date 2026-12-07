@@ -73,10 +73,10 @@ fn privacy_text_area(input: TextArea, privacy_mode: bool, revealed: bool) -> Tex
 }
 
 fn persist_compose_preferences(s: &mut AppState) {
-    s.pending_commands
-        .push(BackendCommand::SaveComposePreferences(
-            s.compose_prefs.clone(),
-        ));
+    s.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Compose),
+        BackendCommand::SaveComposePreferences(s.compose_prefs.clone()),
+    );
 }
 
 fn selected_template_id(state: &AppState) -> Option<String> {

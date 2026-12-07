@@ -86,8 +86,10 @@ pub(crate) fn add_privacy_word(s: &mut AppState, hidden: bool) {
 }
 
 fn persist_privacy_words(s: &mut AppState) {
-    s.pending_commands
-        .push(BackendCommand::SavePrivacyWords(s.privacy_words.clone()));
+    s.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Privacy),
+        BackendCommand::SavePrivacyWords(s.privacy_words.clone()),
+    );
 }
 
 fn word_rows(

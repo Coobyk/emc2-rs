@@ -111,12 +111,14 @@ fn backup_status_banner(state: &AppState, theme: &Emc2Theme) -> Option<El> {
 }
 
 fn queue_backup_export(state: &mut AppState, passphrase: String, path: PathBuf) {
-    state.backup_busy = true;
-    state.backup_notice = None;
-    state.backup_error = None;
-    state
-        .pending_commands
-        .push(BackendCommand::ExportBackup { passphrase, path });
+    if state.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Backup),
+        BackendCommand::ExportBackup { passphrase, path },
+    ) {
+        state.backup_busy = true;
+        state.backup_notice = None;
+        state.backup_error = None;
+    }
 }
 
 fn start_backup_export(state: &mut AppState, tx: &mut rune::Tx) {
@@ -199,11 +201,15 @@ fn queue_backup_preview(state: &mut AppState) {
     let path = selected_import_path();
     match preview_command(&state.backup_import_passphrase.text, path.as_deref()) {
         Ok(command) => {
-            state.backup_busy = true;
-            state.backup_notice = None;
-            state.backup_error = None;
-            state.backup_preview = None;
-            state.pending_commands.push(command);
+            if state.perform_scoped(
+                crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Backup),
+                command,
+            ) {
+                state.backup_busy = true;
+                state.backup_notice = None;
+                state.backup_error = None;
+                state.backup_preview = None;
+            }
         }
         Err(error) => state.backup_error = Some(error),
     }
@@ -217,12 +223,16 @@ fn confirm_backup_import(state: &mut AppState) {
         state.backup_preview.as_ref(),
     ) {
         Ok(command) => {
-            state.backup_busy = true;
-            state.backup_notice = None;
-            state.backup_error = None;
-            state.pending_commands.push(command);
-            state.backup_import_passphrase.replace_text("");
-            state.backup_preview = None;
+            if state.perform_scoped(
+                crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Backup),
+                command,
+            ) {
+                state.backup_busy = true;
+                state.backup_notice = None;
+                state.backup_error = None;
+                state.backup_import_passphrase.replace_text("");
+                state.backup_preview = None;
+            }
         }
         Err(error) => state.backup_error = Some(error),
     }

@@ -42,8 +42,10 @@ fn save_inbox_autopilot(s: &mut AppState, settings: emc2_core::InboxAutopilotSet
         return;
     }
     s.inbox_autopilot = settings.clone();
-    s.pending_commands
-        .push(BackendCommand::SaveInboxAutopilotSettings(settings));
+    s.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Sorting),
+        BackendCommand::SaveInboxAutopilotSettings(settings),
+    );
 }
 
 fn toggle_autopilot_enabled(s: &mut AppState) {
@@ -193,8 +195,12 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
-                            s.pending_commands
-                                .push(BackendCommand::DeleteRule(id.clone()));
+                            s.perform_scoped(
+                                crate::state::ActionScope::Settings(
+                                    crate::state::SettingsScopeSection::Sorting,
+                                ),
+                                BackendCommand::DeleteRule(id.clone()),
+                            );
                         })
                         .build(kit)
                         .key(format!("delete-rule-{}", rule.id)),

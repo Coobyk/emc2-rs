@@ -975,13 +975,24 @@ fn summary_controls(
                             .map(|id| vec![id.clone()])
                             .unwrap_or_default()
                     };
-                    state.sent_sync_pending = true;
-                    state.sent_sync_accounts = account_ids.iter().cloned().collect();
-                    state.sent_sync_notice_pending = true;
-                    state.pending_commands.push(BackendCommand::SyncSent {
-                        account_ids,
-                        notice: true,
-                    });
+                    let scope = if all_accounts {
+                        crate::state::ActionScope::Accounts
+                    } else {
+                        crate::state::ActionScope::Account(
+                            state.account_filter.clone().unwrap_or_default(),
+                        )
+                    };
+                    if state.perform_scoped(
+                        scope,
+                        BackendCommand::SyncSent {
+                            account_ids: account_ids.clone(),
+                            notice: true,
+                        },
+                    ) {
+                        state.sent_sync_pending = true;
+                        state.sent_sync_accounts = account_ids.iter().cloned().collect();
+                        state.sent_sync_notice_pending = true;
+                    }
                 })
                 .build(kit)
                 .key("fetch-sent"),
@@ -2735,6 +2746,8 @@ mod tests {
             state.pending_commands.clear();
             state.sent_sync_pending = false;
             state.sent_sync_notice_pending = false;
+            // The first scoped submission settles before the next click.
+            state.active_action_scopes.clear();
             state.account_filter = Some("acct-work".into());
         });
         runtime.frame(0.0);
@@ -2842,14 +2855,17 @@ mod tests {
         assert_ne!(first, second);
         state.selected_mail_ids.insert(first.clone());
         state.bulk_mark_read(false);
-        assert!(!state.messages[0].unread);
+        assert!(state.messages[0].unread, "bulk read is not optimistic");
         assert!(state.messages[1].unread);
         assert!(state.pending_commands.iter().any(|command| {
             matches!(command, BackendCommand::SaveMailReadBatch(mails) if mails.iter().any(|mail| mail.account_id == "account-a"))
         }));
         state.finish_demo_mail_mutations();
+        assert!(!state.messages[0].unread);
+        assert!(state.messages[1].unread);
         state.selected_mail_ids.insert("same".to_string());
         state.bulk_mark_read(true);
+        state.finish_demo_mail_mutations();
         assert!(!state.messages[0].unread);
         assert!(state.messages[1].unread);
     }

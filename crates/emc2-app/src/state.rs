@@ -1575,9 +1575,65 @@ impl ActiveBulkMailBatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SettingsScopeSection {
+    Connection,
+    Backup,
+    Sorting,
+    Privacy,
+    Branding,
+    Mcp,
+    Compose,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActionScope {
+    Connect,
+    Accounts,
+    Account(String),
+    Settings(SettingsScopeSection),
+}
+
+impl ActionScope {
+    pub fn exclusive(&self) -> bool {
+        matches!(
+            self,
+            Self::Settings(SettingsScopeSection::Connection | SettingsScopeSection::Backup)
+        )
+    }
+
+    fn backup(&self) -> bool {
+        matches!(self, Self::Settings(SettingsScopeSection::Backup))
+    }
+
+    fn provider_work(&self) -> bool {
+        !matches!(self, Self::Settings(_))
+            || matches!(
+                self,
+                Self::Settings(SettingsScopeSection::Connection | SettingsScopeSection::Sorting)
+            )
+    }
+
+    pub fn conflicts(&self, other: &Self) -> bool {
+        self == other
+            || self.backup()
+            || other.backup()
+            || matches!(
+                (self, other),
+                (Self::Accounts, Self::Account(_)) | (Self::Account(_), Self::Accounts)
+            )
+            || (self.exclusive() && other.provider_work())
+            || (other.exclusive() && self.provider_work())
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendCommand {
+    /// Marker queued immediately after a scoped command. Because the worker
+    /// processes commands sequentially, its completion event ends the scope
+    /// exactly when the preceding command has settled.
+    FinishActionScope(ActionScope),
     SyncAll,
     SaveMail(Mail),
     SaveMailBulkAction {
@@ -2109,6 +2165,7 @@ pub struct AppState {
     pub pending_reads: BTreeSet<(String, String)>,
     pub pending_mail_success_notices: BTreeMap<(String, String), String>,
     pub pending_mail_action_commands: BTreeMap<(String, String), BackendCommand>,
+    pub active_action_scopes: BTreeSet<ActionScope>,
     pub forward_preparation: Option<PendingForwardPreparation>,
     pub compose_generation: u64,
     pub(crate) bulk_mail_batch: Option<ActiveBulkMailBatch>,
@@ -2355,6 +2412,7 @@ impl AppState {
             pending_reads: BTreeSet::new(),
             pending_mail_success_notices: BTreeMap::new(),
             pending_mail_action_commands: BTreeMap::new(),
+            active_action_scopes: BTreeSet::new(),
             forward_preparation: None,
             compose_generation: 0,
             bulk_mail_batch: None,
@@ -3724,10 +3782,26 @@ impl AppState {
         );
     }
 
-    pub fn account_mail_busy(&self, account_id: &str) -> bool {
-        self.mail_mutations
+    pub fn background_scope_blocked(&self, scope: &ActionScope) -> bool {
+        self.active_action_scopes
             .iter()
-            .any(|(_, account)| account == account_id)
+            .any(|active| active.conflicts(scope))
+    }
+
+    pub fn background_blocks_mail(&self, account_id: &str) -> bool {
+        self.active_action_scopes.iter().any(|scope| {
+            scope.exclusive()
+                || matches!(scope, ActionScope::Accounts)
+                || matches!(scope, ActionScope::Account(id) if id == account_id)
+        })
+    }
+
+    pub fn account_mail_busy(&self, account_id: &str) -> bool {
+        self.background_scope_blocked(&ActionScope::Account(account_id.to_string()))
+            || self
+                .mail_mutations
+                .iter()
+                .any(|(_, account)| account == account_id)
             || self
                 .pending_reads
                 .iter()
@@ -3740,13 +3814,48 @@ impl AppState {
             })
     }
 
+    pub fn scope_busy(&self, scope: &ActionScope) -> bool {
+        self.background_scope_blocked(scope)
+            || (scope.exclusive() && self.mail_work_pending())
+            || match scope {
+                ActionScope::Accounts => self
+                    .accounts
+                    .iter()
+                    .any(|account| self.account_mail_busy(&account.id)),
+                ActionScope::Account(account_id) => self.account_mail_busy(account_id),
+                _ => false,
+            }
+    }
+
+    pub fn mail_work_pending(&self) -> bool {
+        self.bulk_mail_batch_pending()
+            || !self.mail_mutations.is_empty()
+            || !self.pending_reads.is_empty()
+    }
+
+    pub fn perform_scoped(&mut self, scope: ActionScope, command: BackendCommand) -> bool {
+        if self.scope_busy(&scope) {
+            return false;
+        }
+        self.active_action_scopes.insert(scope.clone());
+        self.pending_commands.push(command);
+        self.pending_commands
+            .push(BackendCommand::FinishActionScope(scope));
+        true
+    }
+
+    pub fn finish_scoped_action(&mut self, scope: &ActionScope) {
+        self.active_action_scopes.remove(scope);
+    }
+
     pub fn mail_mutation_busy(&self, id: &str) -> bool {
         if !self.pending_sends.is_empty() {
             return true;
         }
         selection_key_index(&self.messages, id).is_some_and(|index| {
             let mail = &self.messages[index];
-            self.bulk_batch_has_index(index)
+            self.background_blocks_mail(&mail.account_id)
+                || self.bulk_batch_has_index(index)
                 || self.sent_sync_accounts.contains(&mail.account_id)
                 || self
                     .pending_reads
@@ -4132,7 +4241,6 @@ impl AppState {
                     immediate.insert(identity, BulkMailItemStatus::Done);
                 }
                 Ok(true) => {
-                    self.messages[index] = candidate.clone();
                     changed.push(candidate);
                 }
             }
@@ -4152,14 +4260,23 @@ impl AppState {
         match action {
             BulkMailAction::Read | BulkMailAction::Unread => {
                 if !changed.is_empty() {
-                    self.pending_commands
-                        .push(BackendCommand::SaveMailReadBatch(changed));
+                    let command = BackendCommand::SaveMailReadBatch(changed.clone());
+                    for mail in &changed {
+                        self.pending_mail_action_commands
+                            .insert((mail.id.clone(), mail.account_id.clone()), command.clone());
+                    }
+                    self.pending_commands.push(command);
                 }
             }
             _ => {
                 for mail in changed {
-                    self.pending_commands
-                        .push(BackendCommand::SaveMailBulkAction { mail, action });
+                    let command = BackendCommand::SaveMailBulkAction {
+                        mail: mail.clone(),
+                        action,
+                    };
+                    self.pending_mail_action_commands
+                        .insert((mail.id.clone(), mail.account_id.clone()), command.clone());
+                    self.pending_commands.push(command);
                 }
             }
         }
@@ -5373,8 +5490,10 @@ impl AppState {
         }
         self.rules.retain(|existing| existing.id != rule.id);
         self.rules.push(rule.clone());
-        self.pending_commands
-            .push(BackendCommand::SaveRule(rule.clone()));
+        self.perform_scoped(
+            ActionScope::Settings(SettingsScopeSection::Sorting),
+            BackendCommand::SaveRule(rule.clone()),
+        );
         if form.apply_existing {
             let mut updated = Vec::new();
             for mail in &mut self.messages {
@@ -7252,7 +7371,7 @@ impl AppState {
     }
 
     pub fn finish_demo_mail_mutations(&mut self) -> bool {
-        if !self.demo_mode || (self.mail_mutations.is_empty() && self.pending_reads.is_empty()) {
+        if self.mail_mutations.is_empty() && self.pending_reads.is_empty() {
             return false;
         }
         let pending_reads = self.pending_reads.iter().cloned().collect::<Vec<_>>();
@@ -7369,6 +7488,27 @@ impl AppState {
                     }
                     BulkMailAction::Read | BulkMailAction::Unread => {}
                 },
+                BackendCommand::SaveMailReadBatch(requested) => {
+                    for requested_mail in requested {
+                        if let Some(index) = self.messages.iter().position(|current| {
+                            current.id == requested_mail.id
+                                && current.account_id == requested_mail.account_id
+                        }) {
+                            self.messages[index].unread = requested_mail.unread;
+                            if requested_mail.unread {
+                                let mut labels =
+                                    self.messages[index].label_ids.take().unwrap_or_default();
+                                if !labels.iter().any(|label| label == "UNREAD") {
+                                    labels.push("UNREAD".into());
+                                    labels.sort();
+                                }
+                                self.messages[index].label_ids = Some(labels);
+                            } else if let Some(labels) = self.messages[index].label_ids.as_mut() {
+                                labels.retain(|label| label != "UNREAD");
+                            }
+                        }
+                    }
+                }
                 BackendCommand::SaveMail(requested) => {
                     if let Some(index) = self.messages.iter().position(|current| {
                         current.id == requested.id && current.account_id == requested.account_id
@@ -8198,12 +8338,17 @@ mod tests {
         state.messages[0].snoozed_until = Some(future);
         state.selected_mail_ids = [first_key.clone()].into_iter().collect();
         state.bulk_archive();
-        assert!(state.messages[0].archived);
+        assert!(
+            !state.messages[0].archived,
+            "bulk archive is not optimistic"
+        );
         assert_eq!(state.messages[0].snoozed_until, Some(future));
         assert!(state.pending_commands.iter().any(|command| {
             matches!(command, BackendCommand::SaveMailBulkAction { mail, action: BulkMailAction::Archive } if mail.id == first)
         }));
         state.finish_demo_mail_mutations();
+        assert!(state.messages[0].archived);
+        assert_eq!(state.messages[0].snoozed_until, Some(future));
 
         state.messages[0].handled = Some(MailHandled {
             at: state.now_ms(),
@@ -8227,6 +8372,11 @@ mod tests {
             .mail_mutations
             .remove(&(second.clone(), state.messages[1].account_id.clone()));
         state.bulk_restore_inbox();
+        assert!(
+            state.messages[0].archived,
+            "bulk inbox restoration is not optimistic"
+        );
+        state.finish_demo_mail_mutations();
         assert!(!state.messages[0].archived);
         assert_eq!(state.messages[0].snoozed_until, Some(future));
         assert!(state.messages[0].handled.is_some());
@@ -8234,6 +8384,108 @@ mod tests {
             state.messages[1].archived,
             "the Sent row is a failed batch item, not an Inbox mutation"
         );
+    }
+
+    #[test]
+    fn scoped_actions_conflict_and_block_mail_exactly() {
+        let mut state = AppState::demo();
+        let account = state.accounts[0].id.clone();
+        let other = state
+            .accounts
+            .get(1)
+            .map(|account| account.id.clone())
+            .unwrap_or_else(|| "acct-other".into());
+        assert!(state.perform_scoped(
+            ActionScope::Account(account.clone()),
+            BackendCommand::SyncAccount(account.clone()),
+        ));
+        assert!(
+            !state.perform_scoped(
+                ActionScope::Account(account.clone()),
+                BackendCommand::SyncAccount(account.clone()),
+            ),
+            "the same account scope conflicts with itself"
+        );
+        assert!(
+            !state.scope_busy(&ActionScope::Connect),
+            "unrelated connect work is not blocked by one account action"
+        );
+        assert!(
+            state.scope_busy(&ActionScope::Accounts),
+            "the aggregate accounts scope conflicts with any account action"
+        );
+        assert!(
+            !state.scope_busy(&ActionScope::Account(other.clone())),
+            "a different account scope remains available"
+        );
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.account_id == account)
+            .expect("account mail")
+            .id
+            .clone();
+        assert!(
+            state.mail_mutation_busy(&mail),
+            "an active account action blocks mail mutations for that account"
+        );
+        state.finish_scoped_action(&ActionScope::Account(account.clone()));
+        assert!(!state.scope_busy(&ActionScope::Accounts));
+        assert!(!state.mail_mutation_busy(&mail));
+    }
+
+    #[test]
+    fn backup_scope_conflicts_with_every_scope_and_exclusive_scopes_block_provider_work() {
+        let mut state = AppState::demo();
+        let backup = ActionScope::Settings(SettingsScopeSection::Backup);
+        let connection = ActionScope::Settings(SettingsScopeSection::Connection);
+        let privacy = ActionScope::Settings(SettingsScopeSection::Privacy);
+        assert!(state.perform_scoped(backup.clone(), BackendCommand::SyncAll));
+        assert!(state.scope_busy(&ActionScope::Connect));
+        assert!(state.scope_busy(&ActionScope::Accounts));
+        assert!(state.scope_busy(&privacy));
+        assert!(state.scope_busy(&connection));
+        state.finish_scoped_action(&backup);
+
+        assert!(state.perform_scoped(connection.clone(), BackendCommand::SyncAll));
+        assert!(
+            state.scope_busy(&ActionScope::Connect),
+            "exclusive connection settings block provider work"
+        );
+        assert!(
+            !state.scope_busy(&privacy),
+            "exclusive connection settings do not block unrelated settings sections"
+        );
+        state.finish_scoped_action(&connection);
+
+        assert!(state.perform_scoped(privacy.clone(), BackendCommand::SyncAll));
+        assert!(
+            !state.scope_busy(&ActionScope::Connect),
+            "non-exclusive settings sections never block provider work"
+        );
+        assert!(
+            !state.mail_mutation_busy(&state.messages[0].id.clone()),
+            "non-exclusive settings sections never block mail"
+        );
+    }
+
+    #[test]
+    fn exclusive_scope_stays_busy_while_mail_work_is_pending() {
+        let mut state = AppState::demo();
+        let backup = ActionScope::Settings(SettingsScopeSection::Backup);
+        assert!(!state.scope_busy(&backup));
+        let id = state.messages[0].id.clone();
+        state.archive_mail(&id);
+        assert!(
+            state.scope_busy(&backup),
+            "pending mail mutations block exclusive settings work"
+        );
+        assert!(
+            !state.perform_scoped(backup.clone(), BackendCommand::SyncAll),
+            "exclusive settings work is refused while mail work is pending"
+        );
+        state.finish_demo_mail_mutations();
+        assert!(state.perform_scoped(backup, BackendCommand::SyncAll));
     }
 
     #[test]

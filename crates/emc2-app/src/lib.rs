@@ -673,7 +673,9 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
         // their synthetic sends through the same acknowledgement path instead of
         // leaving a frozen composer pending forever.
         let demo_changed = state.finish_demo_pending_sends() | state.finish_demo_mail_mutations();
-        return shell_changed || demo_changed;
+        let scopes_released = !state.active_action_scopes.is_empty();
+        state.active_action_scopes.clear();
+        return shell_changed || demo_changed || scopes_released;
     };
 
     let mut changed = failed > 0 || shell_changed;
@@ -744,6 +746,9 @@ fn outbox_cancel_completion_copy(completion: OutboxCancelCompletion) -> (&'stati
 
 fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
     match event {
+        BackendEvent::ScopedActionFinished { scope } => {
+            state.finish_scoped_action(&scope);
+        }
         BackendEvent::ConnectAccountFinished { error } => {
             state.connect_form.pending = false;
             let calendar_connect = state.google_calendar_connect_pending.take().is_some();
@@ -900,7 +905,10 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     if let Some(success_notice) = success_notice {
                         push_backend_toast(state, ToastKind::Success, success_notice);
                     }
-                    if individual_trash && state.open_mail_id.as_deref() == Some(mail_id.as_str()) {
+                    if individual_trash
+                        && !was_bulk
+                        && state.open_mail_id.as_deref() == Some(mail_id.as_str())
+                    {
                         state.close_reader();
                     }
                 }

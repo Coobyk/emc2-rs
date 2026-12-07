@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Bulk mail actions no longer mutate rows optimistically: archive, inbox, trash, pin, snooze and read/unread batches keep the cached rows unchanged until backend completion, matching the Electron lock-then-confirm flow, with demo completion applying the same post-confirmation results.
+- Background operations now use the Electron resource-scope interlocks: connecting accounts, disconnecting, renaming, retrying, Sent evidence sync, backup export/preview/import, connection settings, sorting rules and autopilot, privacy words, MCP settings and compose preferences each activate their exact account/accounts/connect/settings scope; conflicting scopes are refused, exclusive connection/backup work is blocked while mail mutations or pending reads are active, and active scopes block mail mutations for the affected accounts.
 - Individual archive, inbox-restore, mark-unread and Move to Trash now wait for provider confirmation instead of mutating local state optimistically; success copy ("Email archived.", "Email moved to Trash.") is published only after the backend confirms, failures surface the exact Electron error copy including the Trash provider-check suffix, bulk rows stay silent inside the outcome review, and a confirmed Trash closes the reader.
 - IMAP read/unread writes now use the original non-silent STORE commands and permanent-flag preflight, and collapse command failure into the original singular/plural “Could not mark … Sync and try again.” outcome rather than exposing transport-specific failure text.
 

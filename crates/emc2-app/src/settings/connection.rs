@@ -96,13 +96,15 @@ fn save_connection_settings(s: &mut AppState) {
     let client_secret = nonempty(&s.connection_client_secret.text);
     let provider = selected_provider(s);
     let api_key = nonempty(&s.ai_sort_api_key.text);
-    s.pending_commands
-        .push(BackendCommand::SaveConnectionSettings {
+    s.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Connection),
+        BackendCommand::SaveConnectionSettings {
             client_id,
             client_secret,
             provider,
             api_key,
-        });
+        },
+    );
     s.connection_client_id.replace_text("");
     s.connection_client_secret.replace_text("");
     s.ai_sort_api_key.replace_text("");
@@ -408,7 +410,12 @@ mod tests {
             client_secret,
             provider,
             api_key,
-        }) = rt.state.pending_commands.last()
+        }) = rt.state.pending_commands.iter().find(|command| {
+            matches!(
+                command,
+                crate::state::BackendCommand::SaveConnectionSettings { .. }
+            )
+        })
         else {
             panic!("missing connection command");
         };

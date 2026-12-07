@@ -3283,18 +3283,23 @@ pub(crate) fn connect_account(s: &mut AppState) {
         client_id: nonempty(form.oauth_client_id.text.trim()),
         client_secret: nonempty(form.oauth_client_secret.text.trim()),
     });
-    s.pending_commands.push(BackendCommand::ConnectAccount {
-        provider: form.provider,
-        email: email.clone(),
-        name: name.clone(),
-        password,
-        username,
-        imap_host,
-        imap_port,
-        smtp_host,
-        smtp_port,
-        oauth,
-    });
+    if !s.perform_scoped(
+        crate::state::ActionScope::Connect,
+        BackendCommand::ConnectAccount {
+            provider: form.provider,
+            email: email.clone(),
+            name: name.clone(),
+            password,
+            username,
+            imap_host,
+            imap_port,
+            smtp_host,
+            smtp_port,
+            oauth,
+        },
+    ) {
+        return;
+    }
     s.connect_form.pending = true;
     s.connect_form.error = None;
     s.status_note = Some(if form.provider == Provider::Gmail {
@@ -4896,8 +4901,10 @@ fn disconnect_dialog(account_id: &str, state: &AppState, theme: &Emc2Theme, kit:
                     kit,
                     ButtonVariant::Neutral,
                     move |s: &mut AppState| {
-                        s.pending_commands
-                            .push(BackendCommand::RemoveAccount(remove_id.clone()));
+                        s.perform_scoped(
+                            crate::state::ActionScope::Account(remove_id.clone()),
+                            BackendCommand::RemoveAccount(remove_id.clone()),
+                        );
                         close_dialog(s);
                     },
                 )),
@@ -5413,6 +5420,11 @@ mod tests {
         click(&mut rt, "bulk-snooze-submit");
         assert_eq!(rt.state.dialog, None);
         assert!(rt.state.bulk_mail_batch_pending());
+        assert_eq!(
+            rt.state.messages[0].snoozed_until, None,
+            "bulk snooze is not optimistic"
+        );
+        rt.state.finish_demo_mail_mutations();
         assert_eq!(rt.state.messages[0].snoozed_until, Some(until));
     }
 

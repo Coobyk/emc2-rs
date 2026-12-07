@@ -278,6 +278,9 @@ pub enum OfferTimesOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendEvent {
+    ScopedActionFinished {
+        scope: crate::state::ActionScope,
+    },
     ConnectAccountFinished {
         error: Option<String>,
     },
@@ -2340,6 +2343,10 @@ impl BackendWorker {
 
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
+            BackendCommand::FinishActionScope(scope) => {
+                self.sink.emit(BackendEvent::ScopedActionFinished { scope });
+                return;
+            }
             // Mail mutations report through their completion events. The UI
             // decides between the exact individual-action error copy and the
             // silent bulk outcome review, so these must not also produce a
@@ -7127,6 +7134,7 @@ mod tests {
                     assert_eq!(error, None);
                 }
                 BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::ScopedActionFinished { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
                 | BackendEvent::ForwardFinished { .. }
@@ -7270,6 +7278,7 @@ mod tests {
                 BackendEvent::ConnectAccountFinished { error } => connect_error = error,
                 BackendEvent::SyncStarted => sync_started = true,
                 BackendEvent::SyncFinished { .. }
+                | BackendEvent::ScopedActionFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
@@ -7561,6 +7570,7 @@ mod tests {
                     saw_sync_finished = true;
                 }
                 BackendEvent::Notice { .. }
+                | BackendEvent::ScopedActionFinished { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
                 | BackendEvent::ForwardFinished { .. }
@@ -7647,6 +7657,7 @@ mod tests {
                 BackendEvent::ConnectAccountFinished { error } => connect_error = error,
                 BackendEvent::SyncStarted => sync_started = true,
                 BackendEvent::SyncFinished { .. }
+                | BackendEvent::ScopedActionFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
@@ -8075,6 +8086,7 @@ mod tests {
                 }
                 BackendEvent::SyncStarted
                 | BackendEvent::SyncFinished { .. }
+                | BackendEvent::ScopedActionFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }

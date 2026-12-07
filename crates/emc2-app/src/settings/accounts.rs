@@ -63,6 +63,8 @@ fn account_row(
     let status = crate::shell::account_status_copy(account);
     let attention =
         account.error.is_some() || account.sync_failure.is_some() || account.sync_warning.is_some();
+    let account_busy = state.account_mail_busy(&id);
+    let account_scope_busy = state.scope_busy(&crate::state::ActionScope::Account(id.clone()));
     let main = row()
         .key(format!("settings-account-{id}"))
         .label(label.clone())
@@ -96,7 +98,7 @@ fn account_row(
         .child(account_action(
             format!("rename-account-{id}"),
             "Rename",
-            renaming,
+            renaming || account_scope_busy,
             theme,
             move |s: &mut AppState| {
                 let current = s
@@ -119,17 +121,19 @@ fn account_row(
         .child(account_action(
             format!("retry-account-{id}"),
             "Retry connection",
-            account.sync_status.is_some(),
+            account.sync_status.is_some() || account_busy,
             theme,
             move |s: &mut AppState| {
-                s.pending_commands
-                    .push(BackendCommand::SyncAccount(retry_id.clone()));
+                s.perform_scoped(
+                    crate::state::ActionScope::Account(retry_id.clone()),
+                    BackendCommand::SyncAccount(retry_id.clone()),
+                );
             },
         ))
         .child(account_action(
             format!("disconnect-account-{id}"),
             "Disconnect",
-            false,
+            account_busy,
             theme,
             move |s: &mut AppState| {
                 s.dialog = Some(DialogKind::DisconnectAccount(confirm_id.clone()));
@@ -191,10 +195,13 @@ fn account_row(
                                         Some(value.clone())
                                     };
                                 }
-                                s.pending_commands.push(BackendCommand::RenameAccount {
-                                    account_id: save_id.clone(),
-                                    name: if value.is_empty() { None } else { Some(value) },
-                                });
+                                s.perform_scoped(
+                                    crate::state::ActionScope::Account(save_id.clone()),
+                                    BackendCommand::RenameAccount {
+                                        account_id: save_id.clone(),
+                                        name: if value.is_empty() { None } else { Some(value) },
+                                    },
+                                );
                                 s.connect_form.name.replace_text("");
                                 s.connect_form.error = None;
                                 settings_ui_mut(|ui| {

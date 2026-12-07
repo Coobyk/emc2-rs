@@ -1360,10 +1360,10 @@ fn set_compose_undo_delay(s: &mut AppState, index: usize) {
     let seconds = [0_u8, 5, 10, 30][index.min(3)];
     s.undo_send_delay_secs = u64::from(seconds);
     s.compose_prefs.undo_send_seconds = Some(seconds);
-    s.pending_commands
-        .push(BackendCommand::SaveComposePreferences(
-            s.compose_prefs.clone(),
-        ));
+    s.perform_scoped(
+        crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Compose),
+        BackendCommand::SaveComposePreferences(s.compose_prefs.clone()),
+    );
 }
 
 fn signature_text(state: &AppState, account_id: &str) -> Option<String> {
