@@ -221,6 +221,30 @@ fn form_text_button(
     browser_form_button_metrics(text_button(label, key, kit, variant, action))
 }
 
+fn form_icon_button_maybe_disabled(
+    label: &'static str,
+    key: impl Into<String>,
+    glyph: &'static rune::Icon,
+    kit: &Kit,
+    variant: ButtonVariant,
+    disabled: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let mut button = Button::new(label)
+        .variant(variant)
+        .label_with(move |font, ink| {
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(text(label).font(font).color(ink))
+                .child(rune::icon(glyph, 12.0).color(ink).a11y_hidden())
+        });
+    if disabled {
+        button = button.state(State::Disabled);
+    }
+    browser_form_button_metrics(button.on_press(action).build(kit).key(key))
+}
+
 fn form_text_button_maybe_disabled(
     label: impl Into<String>,
     key: impl Into<String>,
@@ -644,7 +668,9 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
             .or_else(pending_reason)
             .or_else(syncing_reason),
         MailActionKind::Track | MailActionKind::Meeting => compose_reason(),
-        MailActionKind::Teach => compose_reason().or_else(syncing_reason),
+        MailActionKind::Teach => pending_reason()
+            .or_else(compose_reason)
+            .or_else(syncing_reason),
     }
 }
 
@@ -1940,6 +1966,22 @@ struct TeachTextSpec<'a> {
     placeholder: &'static str,
     key: &'static str,
     privacy_mode: bool,
+    max_chars: usize,
+}
+
+fn truncate_edit_chars(edit: &mut rune::TextEdit, max_chars: usize) {
+    if edit.text.chars().count() <= max_chars {
+        return;
+    }
+    let cut = edit
+        .text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(edit.text.len());
+    edit.text.truncate(cut);
+    edit.anchor = edit.anchor.min(cut);
+    edit.focus = edit.focus.min(cut);
 }
 
 fn teach_text_field(
@@ -1948,6 +1990,7 @@ fn teach_text_field(
     kit: &Kit,
     select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
 ) -> El {
+    debug_assert!(spec.edit.text.chars().count() <= spec.max_chars);
     let mut input = TextInput::new(spec.edit)
         .height(40.0)
         .width(None)
@@ -2238,10 +2281,14 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<
                 placeholder: "Literal text",
                 key: "teach-condition-text",
                 privacy_mode: state.privacy_mode,
+                max_chars: 300,
             },
             theme,
             kit,
-            |s: &mut AppState| &mut s.command_palette_edit,
+            |s: &mut AppState| {
+                truncate_edit_chars(&mut s.command_palette_edit, 300);
+                &mut s.command_palette_edit
+            },
         ));
     }
     body = body
@@ -2252,15 +2299,18 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<
                 placeholder: "Manually confirmed sender rule.",
                 key: "teach-instruction",
                 privacy_mode: state.privacy_mode,
+                max_chars: 500,
             },
             theme,
             kit,
             |s: &mut AppState| {
-                &mut s
+                let edit = &mut s
                     .teach_form
                     .as_mut()
                     .expect("teach form is open")
-                    .instruction
+                    .instruction;
+                truncate_edit_chars(edit, 500);
+                edit
             },
         ))
         .child(
@@ -2300,9 +2350,10 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(form_text_button_maybe_disabled(
+                .child(form_icon_button_maybe_disabled(
                     "Apply reviewed rule",
                     "teach-save-rule",
+                    &icons::CHECK,
                     kit,
                     ButtonVariant::Neutral,
                     !preview_ready,
@@ -5273,6 +5324,32 @@ mod tests {
         rt.elements()
             .iter()
             .any(|element| element.key.as_deref() == Some(key) && !element.exiting)
+    }
+
+    #[test]
+    fn teach_fields_enforce_the_original_character_limits() {
+        let mut edit = rune::TextEdit::new("x".repeat(305));
+        edit.anchor = edit.text.len();
+        edit.focus = edit.text.len();
+        truncate_edit_chars(&mut edit, 300);
+        assert_eq!(edit.text.chars().count(), 300);
+        assert_eq!(edit.focus, edit.text.len());
+        let mut edit = rune::TextEdit::new("x".repeat(505));
+        truncate_edit_chars(&mut edit, 500);
+        assert_eq!(edit.text.chars().count(), 500);
+    }
+
+    #[test]
+    fn teach_action_is_unavailable_while_the_message_is_mutating() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state
+            .mail_mutations
+            .insert((mail.id.clone(), mail.account_id.clone()));
+        assert_eq!(
+            action_disabled(&state, Some(&mail), MailActionKind::Teach).as_deref(),
+            Some("An action is pending for this email")
+        );
     }
 
     #[test]

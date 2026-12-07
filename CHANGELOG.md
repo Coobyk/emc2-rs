@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Teach dialogs now enforce the original 300-character literal-condition and 500-character reason limits, disable Teach while that message already has a mutation pending, and show the original small confirmation icon in the reviewed-rule apply action.
+
 - Bulk Snooze and Trash now use the original centered dialogs: Snooze selected messages has one browser-style datetime input with future/one-year validation and a count-specific submit button, Trash asks the exact recovery warning before submission, row Trash quick actions open the single-message confirmation dialog, selection submission preserves click insertion order, and archive/inbox/snooze/pin/unpin/trash execution carries the explicit action through the backend instead of inferring it from optimistic field diffs. Trash now uses the provider trash operation and removes the cached row; repeated archive operations still reach the provider, while pin/unpin/snooze remain local-only.
 
 - Bulk mail actions now expose the original action set and outcome review contract: separate Pin/Unpin controls, no bulk Handled action, mixed selections keep non-Sent actions visible, one busy row or an active sync blocks the whole submission, read/unread batch failures keep every affected row reviewable as unknown, provider-attempted individual failures are unknown while pre-provider/local failures are failed, partial outcomes can be expanded to failed/unknown message rows and dismissed, and successful batches publish the original “N messages updated.” notice without retaining review chrome.
