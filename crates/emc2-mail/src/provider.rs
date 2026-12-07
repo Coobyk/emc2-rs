@@ -7165,6 +7165,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn imap_trash_moves_to_declared_trash_mailbox_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[
+            ("\\HasNoChildren", "INBOX"),
+            ("\\HasNoChildren \\Trash", "Trash"),
+        ]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        transport
+            .trash_remote(&account, &imap_bound_mail("one", 11))
+            .await
+            .expect("loopback trash succeeds");
+        let commands = harness.commands();
+        let mv = commands
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID MOVE"))
+            .expect("atomic MOVE reached the server");
+        assert!(
+            mv.contains("UID MOVE 11") && mv.contains("Trash"),
+            "trash targets the declared mailbox: {mv}"
+        );
+    }
+
+    #[tokio::test]
+    async fn imap_mutation_fails_closed_when_server_rejects_store() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind rejecting harness");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let Ok((stream, _)) = listener.accept() else { return };
+            let mut writer = stream.try_clone().expect("clone");
+            writer.write_all(b"* OK IMAP4rev1 harness ready\r\n").expect("greeting");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let trimmed = line.trim_end().to_string();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut parts = trimmed.splitn(3, ' ');
+                let tag = parts.next().unwrap_or("a0").to_string();
+                let verb = parts.next().unwrap_or_default().to_ascii_uppercase();
+                let rest = parts.next().unwrap_or_default().to_ascii_uppercase();
+                let respond = |writer: &mut std::net::TcpStream, text: String| {
+                    writer.write_all(format!("{text}\r\n").as_bytes()).expect("write");
+                    writer.flush().expect("flush");
+                };
+                match verb.as_str() {
+                    "CAPABILITY" => {
+                        respond(&mut writer, "* CAPABILITY IMAP4rev1 UIDPLUS MOVE".into());
+                        respond(&mut writer, format!("{tag} OK CAPABILITY completed"));
+                    }
+                    "LOGIN" => respond(&mut writer, format!("{tag} OK LOGIN completed")),
+                    "SELECT" => {
+                        for line in [
+                            "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)",
+                            "* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Flags permitted",
+                            "* 1 EXISTS",
+                            "* 0 RECENT",
+                            "* OK [UIDVALIDITY 4242] UIDs valid",
+                        ] {
+                            respond(&mut writer, line.into());
+                        }
+                        respond(&mut writer, format!("{tag} OK [READ-WRITE] SELECT completed"));
+                    }
+                    "UID" if rest.starts_with("STORE") => {
+                        respond(&mut writer, format!("{tag} NO STORE rejected"));
+                    }
+                    "LOGOUT" => {
+                        respond(&mut writer, "* BYE bye".into());
+                        respond(&mut writer, format!("{tag} OK LOGOUT completed"));
+                        return;
+                    }
+                    _ => respond(&mut writer, format!("{tag} OK completed")),
+                }
+            }
+        });
+        let account = imap_loopback_account(port);
+        let transport = ImapSmtpTransport::new();
+        let result = transport
+            .set_unread_remote(&account, &imap_bound_mail("one", 11), false)
+            .await;
+        assert!(
+            result.is_err(),
+            "a rejected STORE must surface as a mutation failure"
+        );
+    }
+
+    #[tokio::test]
     async fn imap_uidvalidity_mismatch_never_reaches_the_server() {
         let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
         let _guard = LoopbackPlaintextGuard::arm();
