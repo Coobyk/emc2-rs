@@ -841,6 +841,13 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 None => format!("Sync complete: {messages} messages across {accounts} accounts"),
             });
         }
+        BackendEvent::MailSaveFinished {
+            mail_id,
+            account_id,
+            result: _,
+        } => {
+            state.mail_mutations.remove(&(mail_id, account_id));
+        }
         BackendEvent::DraftSaveFinished {
             client_draft_id,
             result,

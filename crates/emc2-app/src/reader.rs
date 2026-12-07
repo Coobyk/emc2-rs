@@ -245,20 +245,10 @@ fn reader_action_groups(
     let id = mail.id.clone();
     let sent = mail.direction == Some(MailDirection::Sent);
     let mutation_busy = state
-        .pending_commands
-        .iter()
-        .any(|command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail.id));
+        .mail_mutations
+        .contains(&(mail.id.clone(), mail.account_id.clone()));
     let syncing = state.syncing;
-    let compose_busy = state.pending_commands.iter().any(|command| {
-        matches!(
-            command,
-            BackendCommand::SaveDraft(_)
-                | BackendCommand::SaveDraftChecked { .. }
-                | BackendCommand::DeleteDraft(_)
-                | BackendCommand::DeleteDraftChecked { .. }
-                | BackendCommand::SendMail { .. }
-        )
-    });
+    let compose_busy = !state.pending_sends.is_empty();
     let snoozed = mail
         .snoozed_until
         .is_some_and(|until| until > state.now_ms());
@@ -696,25 +686,11 @@ fn reader_close_hint(theme: &Emc2Theme) -> El {
 }
 
 fn unhandle_mail(state: &mut AppState, id: &str) {
-    let Some(mail) = state.messages.iter_mut().find(|mail| mail.id == id) else {
-        return;
-    };
-    if mail.handled.take().is_none() {
-        return;
-    }
-    let saved = mail.clone();
-    state.pending_commands.push(BackendCommand::SaveMail(saved));
+    state.unhandle_mail(id);
 }
 
 fn unsnooze_mail(state: &mut AppState, id: &str) {
-    let Some(mail) = state.messages.iter_mut().find(|mail| mail.id == id) else {
-        return;
-    };
-    if mail.snoozed_until.take().is_none() {
-        return;
-    }
-    let saved = mail.clone();
-    state.pending_commands.push(BackendCommand::SaveMail(saved));
+    state.unsnooze_mail(id);
 }
 
 fn open_adjacent(state: &mut AppState, id: &str, forward: bool) {

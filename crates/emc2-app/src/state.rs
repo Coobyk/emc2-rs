@@ -1312,15 +1312,21 @@ pub enum ToastKind {
 pub enum UndoAction {
     Archive {
         mail_id: String,
+        account_id: String,
         was_archived: bool,
+        fingerprint: String,
     },
     Handled {
         mail_id: String,
+        account_id: String,
         previous: Option<MailHandled>,
+        fingerprint: String,
     },
     Snooze {
         mail_id: String,
+        account_id: String,
         previous: Option<i64>,
+        fingerprint: String,
     },
     UndoSend {
         outbox_id: String,
@@ -1912,6 +1918,7 @@ pub struct AppState {
     pub demo_mode: bool,
     pub linux_local_key_fallback: bool,
     pub pending_commands: Vec<BackendCommand>,
+    pub mail_mutations: BTreeSet<(String, String)>,
     pub pending_sends: Vec<PendingSend>,
     pub pending_outbox_cancels: BTreeMap<String, PendingOutboxCancel>,
     pub draft_id_aliases: BTreeMap<(String, String), String>,
@@ -2137,6 +2144,7 @@ impl AppState {
             demo_mode,
             linux_local_key_fallback: false,
             pending_commands: Vec::new(),
+            mail_mutations: BTreeSet::new(),
             pending_sends: Vec::new(),
             pending_outbox_cancels: BTreeMap::new(),
             draft_id_aliases: BTreeMap::new(),
@@ -3418,11 +3426,37 @@ impl AppState {
         conversation
     }
 
+    fn mail_undo_fingerprint(&self, mail_id: &str, account_id: &str) -> Option<String> {
+        self.messages
+            .iter()
+            .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+            .and_then(|mail| serde_json::to_vec(mail).ok())
+            .map(|bytes| emc2_core::sha256_hex(&bytes))
+    }
+
+    fn undo_mail_version_matches(
+        &self,
+        mail_id: &str,
+        account_id: &str,
+        fingerprint: &str,
+    ) -> bool {
+        self.mail_undo_fingerprint(mail_id, account_id).as_deref() == Some(fingerprint)
+    }
+
+    fn reject_changed_mail_undo(&mut self) {
+        self.status_note = Some(
+            "Undo was not confirmed and was not retried. Refresh mail before acting again. Undo unavailable: email changed."
+                .into(),
+        );
+    }
+
     pub fn archive_mail(&mut self, id: &str) {
         let mut was_archived = false;
         let mut changed = false;
+        let mut account_id = String::new();
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
             was_archived = mail.archived;
+            account_id = mail.account_id.clone();
             if !mail.archived && !is_sent(mail) {
                 mail.archived = true;
                 changed = true;
@@ -3431,6 +3465,9 @@ impl AppState {
         if !changed {
             return;
         }
+        let fingerprint = self
+            .mail_undo_fingerprint(id, &account_id)
+            .expect("changed mail remains present");
         self.selected_mail_ids.remove(id);
         self.save_mail_command(id);
         self.push_toast(
@@ -3438,7 +3475,9 @@ impl AppState {
             ToastKind::Success,
             Some(UndoAction::Archive {
                 mail_id: id.to_string(),
+                account_id,
                 was_archived,
+                fingerprint,
             }),
         );
     }
@@ -3447,11 +3486,13 @@ impl AppState {
         let now = self.now_ms();
         let mut previous = None;
         let mut changed = false;
+        let mut account_id = String::new();
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
             && mail.handled.is_none()
             && !mail.archived
             && !is_sent(mail)
         {
+            account_id = mail.account_id.clone();
             previous = mail.handled.clone();
             mail.handled = Some(MailHandled {
                 at: now,
@@ -3465,6 +3506,9 @@ impl AppState {
         if !changed {
             return;
         }
+        let fingerprint = self
+            .mail_undo_fingerprint(id, &account_id)
+            .expect("changed mail remains present");
         self.selected_mail_ids.remove(id);
         self.save_mail_command(id);
         self.push_toast(
@@ -3472,9 +3516,23 @@ impl AppState {
             ToastKind::Success,
             Some(UndoAction::Handled {
                 mail_id: id.to_string(),
+                account_id,
                 previous,
+                fingerprint,
             }),
         );
+    }
+
+    pub fn unhandle_mail(&mut self, id: &str) {
+        let mut changed = false;
+        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
+            && mail.handled.take().is_some()
+        {
+            changed = true;
+        }
+        if changed {
+            self.save_mail_command(id);
+        }
     }
 
     pub fn toggle_unread(&mut self, id: &str) {
@@ -3504,6 +3562,7 @@ impl AppState {
     pub fn snooze_mail(&mut self, id: &str, until_ms: i64) {
         let mut previous = None;
         let mut changed = false;
+        let mut account_id = String::new();
         let now = self.now_ms();
         if until_ms < now || until_ms > now + 366 * 86_400_000 {
             return;
@@ -3512,6 +3571,7 @@ impl AppState {
             && !mail.archived
             && !is_sent(mail)
         {
+            account_id = mail.account_id.clone();
             previous = mail.snoozed_until;
             mail.snoozed_until = Some(until_ms);
             changed = true;
@@ -3519,6 +3579,9 @@ impl AppState {
         if !changed {
             return;
         }
+        let fingerprint = self
+            .mail_undo_fingerprint(id, &account_id)
+            .expect("changed mail remains present");
         self.selected_mail_ids.remove(id);
         self.save_mail_command(id);
         self.push_toast(
@@ -3526,7 +3589,9 @@ impl AppState {
             ToastKind::Success,
             Some(UndoAction::Snooze {
                 mail_id: id.to_string(),
+                account_id,
                 previous,
+                fingerprint,
             }),
         );
     }
@@ -3738,45 +3803,100 @@ impl AppState {
         self.cursor_mail_id = Some(previous);
     }
 
+    pub fn undo_action_blocked(&self, action: &UndoAction) -> bool {
+        let compose_busy = !self.pending_sends.is_empty();
+        if self.syncing || compose_busy || self.dialog.is_some() {
+            return true;
+        }
+        match action {
+            UndoAction::Archive {
+                mail_id,
+                account_id,
+                ..
+            }
+            | UndoAction::Handled {
+                mail_id,
+                account_id,
+                ..
+            }
+            | UndoAction::Snooze {
+                mail_id,
+                account_id,
+                ..
+            } => self
+                .mail_mutations
+                .contains(&(mail_id.clone(), account_id.clone())),
+            UndoAction::UndoSend { .. } => false,
+        }
+    }
+
     pub fn undo_toast(&mut self, toast_id: u64) {
         let Some(index) = self.toasts.iter().position(|toast| toast.id == toast_id) else {
             return;
         };
-        let toast = self.toasts.remove(index);
-        let Some(action) = toast.undo_action else {
+        let Some(action) = self.toasts[index].undo_action.clone() else {
+            self.toasts.remove(index);
             return;
         };
+        if self.undo_action_blocked(&action) {
+            return;
+        }
+        self.toasts.remove(index);
         match action {
             UndoAction::Archive {
                 mail_id,
+                account_id,
                 was_archived,
+                fingerprint,
             } => {
-                let mut changed = false;
-                if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id) {
+                if !self.undo_mail_version_matches(&mail_id, &account_id, &fingerprint) {
+                    self.reject_changed_mail_undo();
+                    return;
+                }
+                if let Some(mail) = self
+                    .messages
+                    .iter_mut()
+                    .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+                {
                     mail.archived = was_archived;
-                    changed = true;
-                }
-                if changed {
                     self.save_mail_command(&mail_id);
                 }
             }
-            UndoAction::Handled { mail_id, previous } => {
-                let mut changed = false;
-                if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id) {
+            UndoAction::Handled {
+                mail_id,
+                account_id,
+                previous,
+                fingerprint,
+            } => {
+                if !self.undo_mail_version_matches(&mail_id, &account_id, &fingerprint) {
+                    self.reject_changed_mail_undo();
+                    return;
+                }
+                if let Some(mail) = self
+                    .messages
+                    .iter_mut()
+                    .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+                {
                     mail.handled = previous;
-                    changed = true;
-                }
-                if changed {
                     self.save_mail_command(&mail_id);
                 }
             }
-            UndoAction::Snooze { mail_id, previous } => {
-                let mut changed = false;
-                if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id) {
-                    mail.snoozed_until = previous;
-                    changed = true;
+            UndoAction::Snooze {
+                mail_id,
+                account_id,
+                previous,
+                fingerprint,
+            } => {
+                if !self.undo_mail_version_matches(&mail_id, &account_id, &fingerprint) {
+                    self.reject_changed_mail_undo();
+                    return;
                 }
-                if changed {
+                if let Some(mail) = self
+                    .messages
+                    .iter_mut()
+                    .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+                {
+                    mail.snoozed_until = previous;
                     self.save_mail_command(&mail_id);
                 }
             }
@@ -6374,8 +6494,22 @@ impl AppState {
 
     fn save_mail_command(&mut self, id: &str) {
         if let Some(mail) = self.messages.iter().find(|mail| mail.id == id).cloned() {
+            self.mail_mutations
+                .insert((mail.id.clone(), mail.account_id.clone()));
             self.pending_commands.push(BackendCommand::SaveMail(mail));
         }
+    }
+
+    pub fn finish_demo_mail_mutation(&mut self, mail_id: &str, account_id: &str) {
+        self.mail_mutations
+            .remove(&(mail_id.to_string(), account_id.to_string()));
+        self.pending_commands.retain(|command| {
+            !matches!(
+                command,
+                BackendCommand::SaveMail(mail)
+                    if mail.id == mail_id && mail.account_id == account_id
+            )
+        });
     }
 
     fn push_toast(
@@ -6812,6 +6946,13 @@ mod tests {
         state.route = NavRoute::Mail(MailView::Inbox);
         state.inbox_tab = InboxTab::Primary;
         let id = first_visible_id(&state);
+        let account_id = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("visible mail")
+            .account_id
+            .clone();
         let command_start = state.pending_commands.len();
         state.archive_mail(&id);
         assert!(
@@ -6835,6 +6976,7 @@ mod tests {
             toast.undo_action,
             Some(UndoAction::Archive { .. })
         ));
+        state.finish_demo_mail_mutation(&id, &account_id);
         state.undo_toast(toast.id);
         assert!(
             state
@@ -6842,6 +6984,59 @@ mod tests {
                 .iter()
                 .find(|mail| mail.id == id)
                 .is_some_and(|mail| !mail.archived)
+        );
+    }
+
+    #[test]
+    fn undo_waits_for_the_original_mutation_and_rejects_intervening_writes() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.inbox_tab = InboxTab::Primary;
+        let id = first_visible_id(&state);
+        let account_id = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("visible mail")
+            .account_id
+            .clone();
+        state.archive_mail(&id);
+        let toast = state
+            .toasts
+            .last()
+            .expect("archive produces an undo toast")
+            .clone();
+
+        state.undo_toast(toast.id);
+        assert!(
+            state.toasts.iter().any(|current| current.id == toast.id),
+            "a busy undo remains available instead of consuming its receipt"
+        );
+
+        state.finish_demo_mail_mutation(&id, &account_id);
+        state.toggle_pin(&id);
+        state.finish_demo_mail_mutation(&id, &account_id);
+        state.undo_toast(toast.id);
+
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("message remains present");
+        assert!(
+            mail.archived,
+            "a changed mail is not reverted by a stale undo"
+        );
+        assert_eq!(mail.pinned, Some(true));
+        assert!(
+            state
+                .status_note
+                .as_deref()
+                .is_some_and(|note| note.contains("Undo unavailable: email changed."))
+        );
+        assert!(
+            !state.toasts.iter().any(|current| current.id == toast.id),
+            "a conflict consumes the undo receipt without retrying it"
         );
     }
 

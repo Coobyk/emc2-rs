@@ -165,7 +165,14 @@ still require current test receipts before being claimed for a change:
 - Draft and outbox operations use exact source revisions. Undo restores a
   draft only before provider submission. Unknown send outcomes require manual
   delivery review; a Sent-copy warning means delivery succeeded and is never a
-  reason to retry.
+  reason to retry. Local archive/handled/snooze Undo receipts bind account
+  identity and a post-action semantic mail fingerprint, remain blocked while
+  the original mutation/sync/modal work is pending, stay available while busy
+  and are consumed without reverting after an intervening write. Backend
+  completion events now keep per-mail mutation busy state active until
+  provider/local persistence finishes; the exact Electron random-ciphertext
+  record-version plus HMAC receipt token representation is still approximated
+  by in-memory semantic fingerprints.
 - MCP is loopback-only on the original fixed `127.0.0.1:32145/mcp` endpoint
   and off by default. The legacy/master token has no account access. Agent
   grants enforce exact account/tool scope, proposal digests and current

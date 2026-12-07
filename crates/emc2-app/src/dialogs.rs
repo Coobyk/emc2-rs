@@ -573,9 +573,8 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
     };
     let sent = mail.direction == Some(emc2_core::MailDirection::Sent);
     let pending = state
-        .pending_commands
-        .iter()
-        .any(|command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail.id));
+        .mail_mutations
+        .contains(&(mail.id.clone(), mail.account_id.clone()));
     let pending_reason = || pending.then(|| "An action is pending for this email".into());
     let syncing_reason = || state.syncing.then(|| "Mail is syncing".into());
     let compose_reason = || {
@@ -647,15 +646,7 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
 fn execute_mail_action(s: &mut AppState, kind: MailActionKind, mail_id: &str) {
     match kind {
         MailActionKind::Open => s.open_mail(mail_id),
-        MailActionKind::Read => {
-            if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == mail_id)
-                && mail.unread
-            {
-                mail.unread = false;
-                let saved = mail.clone();
-                s.pending_commands.push(BackendCommand::SaveMail(saved));
-            }
-        }
+        MailActionKind::Read => s.set_mail_unread(mail_id, false),
         MailActionKind::Unread => s.toggle_unread(mail_id),
         MailActionKind::Inbox => s.restore_mail_to_inbox(mail_id),
         MailActionKind::Unsnooze => s.unsnooze_mail(mail_id),
@@ -665,13 +656,7 @@ fn execute_mail_action(s: &mut AppState, kind: MailActionKind, mail_id: &str) {
         MailActionKind::Forward => s.open_forward(mail_id),
         MailActionKind::Archive => s.archive_mail(mail_id),
         MailActionKind::Handle => s.mark_handled(mail_id),
-        MailActionKind::Unhandle => {
-            if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == mail_id) {
-                mail.handled = None;
-                let saved = mail.clone();
-                s.pending_commands.push(BackendCommand::SaveMail(saved));
-            }
-        }
+        MailActionKind::Unhandle => s.unhandle_mail(mail_id),
         MailActionKind::Snooze => {
             s.open_snooze_dialog(mail_id);
         }
@@ -3916,11 +3901,7 @@ fn canonical_menu_rows(
                         s.open_snooze_dialog(&id);
                     }
                 } else if label == "Return to inbox (undo Handled)" {
-                    if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == id) {
-                        mail.handled = None;
-                        let saved = mail.clone();
-                        s.pending_commands.push(BackendCommand::SaveMail(saved));
-                    }
+                    s.unhandle_mail(&id);
                     close_dialog(s);
                 } else {
                     execute_mail_action(s, actual_kind, &id);
@@ -4261,6 +4242,7 @@ fn toast_stack(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .map(|toast| {
                     toast_view(
                         toast,
+                        state,
                         theme,
                         kit,
                         state.notifications.open_mail,
@@ -4289,6 +4271,7 @@ fn toast_link_button(
     label: &'static str,
     key: impl Into<String>,
     chevron: bool,
+    disabled: bool,
     theme: &Emc2Theme,
     kit: &Kit,
     action: impl Fn(&mut AppState) + 'static,
@@ -4301,23 +4284,36 @@ fn toast_link_button(
                 line_height: theme.scaled(14.85),
                 ..kit.ty.text_xsmall
             })
-            .color(theme.accent),
+            .color(if disabled {
+                theme.text_faint
+            } else {
+                theme.accent
+            }),
     );
     if chevron {
-        content = content.child(rune::icon(&icons::CHEVRON_RIGHT, 13.0).color(theme.accent));
+        content = content.child(rune::icon(&icons::CHEVRON_RIGHT, 13.0).color(if disabled {
+            theme.text_faint
+        } else {
+            theme.accent
+        }));
     }
     row()
         .key(key)
         .role("button")
         .label(label)
-        .focusable(true)
+        .focusable(!disabled)
+        .disabled(disabled)
         .hit()
         .min_h(28.0)
         .px(4.0)
         .py(3.0)
         .center_y()
         .child(content)
-        .on_press(action)
+        .on_press(move |s: &mut AppState| {
+            if !disabled {
+                action(s);
+            }
+        })
 }
 
 fn toast_dismiss_button(
@@ -4423,6 +4419,7 @@ fn toast_overflow_bar(
 
 fn toast_view(
     toast: &crate::state::AppToast,
+    state: &AppState,
     theme: &Emc2Theme,
     kit: &Kit,
     open_mail_enabled: bool,
@@ -4431,11 +4428,13 @@ fn toast_view(
 ) -> El {
     let id = toast.id;
     let mut actions = row().key("toast-actions").center_y();
-    if toast.undo_action.is_some() {
+    if let Some(undo_action) = &toast.undo_action {
+        let disabled = state.undo_action_blocked(undo_action);
         actions = actions.child(toast_link_button(
             "Undo",
             format!("toast-undo-{id}"),
             false,
+            disabled,
             theme,
             kit,
             move |s: &mut AppState| s.undo_toast(id),
@@ -4446,6 +4445,7 @@ fn toast_view(
             "Open",
             format!("toast-open-{id}"),
             true,
+            false,
             theme,
             kit,
             move |s: &mut AppState| {

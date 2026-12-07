@@ -275,6 +275,11 @@ pub enum BackendEvent {
         reset: bool,
         result: Result<bool, String>,
     },
+    MailSaveFinished {
+        mail_id: String,
+        account_id: String,
+        result: Result<(), String>,
+    },
     DraftSaveFinished {
         client_draft_id: String,
         result: Result<Draft, String>,
@@ -1809,7 +1814,20 @@ impl BackendWorker {
 
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
-            BackendCommand::SaveMail(mail) => self.save_mail_provider_backed(mail).await,
+            BackendCommand::SaveMail(mail) => {
+                let mail_id = mail.id.clone();
+                let account_id = mail.account_id.clone();
+                let result = self.save_mail_provider_backed(mail).await;
+                self.sink.emit(BackendEvent::MailSaveFinished {
+                    mail_id,
+                    account_id,
+                    result: result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                });
+                result
+            }
             BackendCommand::RetrieveAttachment {
                 mail_id,
                 attachment_id,
@@ -6207,6 +6225,7 @@ mod tests {
                     assert_eq!(error, None);
                 }
                 BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
@@ -6346,6 +6365,7 @@ mod tests {
                 BackendEvent::SyncStarted => sync_started = true,
                 BackendEvent::SyncFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
@@ -6631,6 +6651,7 @@ mod tests {
                     saw_sync_finished = true;
                 }
                 BackendEvent::Notice { .. }
+                | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
@@ -6713,6 +6734,7 @@ mod tests {
                 BackendEvent::SyncStarted => sync_started = true,
                 BackendEvent::SyncFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
@@ -7136,6 +7158,7 @@ mod tests {
                 BackendEvent::SyncStarted
                 | BackendEvent::SyncFinished { .. }
                 | BackendEvent::GmailOAuthStarted { .. }
+                | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
@@ -8512,6 +8535,17 @@ mod tests {
                 .snoozed_until,
             mail.snoozed_until,
             "provider archive preserves the independent local snooze state"
+        );
+        assert!(
+            bridge.drain_events().iter().any(|event| matches!(
+                event,
+                BackendEvent::MailSaveFinished {
+                    mail_id,
+                    account_id,
+                    result: Ok(()),
+                } if *mail_id == mail.id && *account_id == mail.account_id
+            )),
+            "provider completion emits the exact mail mutation acknowledgement"
         );
     }
 
