@@ -309,6 +309,11 @@ pub enum BackendEvent {
         result: Result<(), String>,
         provider_attempted: bool,
     },
+    ConversationExpansionFinished {
+        mail_id: String,
+        account_id: String,
+        result: Result<(), String>,
+    },
     DraftSaveFinished {
         client_draft_id: String,
         result: Result<Draft, String>,
@@ -524,6 +529,17 @@ impl MailTransport for ProviderDispatch {
         })
     }
 
+    fn fetch_thread<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        thread_id: &'a str,
+    ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<Vec<emc2_core::Mail>>> {
+        Box::pin(async move {
+            let transport = self.for_account(account);
+            transport.fetch_thread(account, thread_id).await
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -736,6 +752,17 @@ impl MailTransport for SerializingTransport {
             self.inner
                 .update_labels_remote(account, mail, label_ids, custom_ids)
                 .await
+        })
+    }
+
+    fn fetch_thread<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        thread_id: &'a str,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<Vec<Mail>>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.fetch_thread(account, thread_id).await
         })
     }
 
@@ -1075,6 +1102,7 @@ impl BackendBridge {
                         key_source,
                         commands: worker_commands,
                         attachment_downloads: BTreeMap::new(),
+                        conversation_expansions: BTreeSet::new(),
                         provider_search_cancel: None,
                     };
                     worker.recover_outbox_on_restart();
@@ -1843,6 +1871,7 @@ struct BackendWorker {
     key_source: Option<KeySource>,
     commands: tokio_mpsc::UnboundedSender<BackendCommand>,
     attachment_downloads: BTreeMap<String, watch::Sender<bool>>,
+    conversation_expansions: BTreeSet<String>,
     provider_search_cancel: Option<(u64, Arc<AtomicBool>)>,
 }
 
@@ -2231,6 +2260,14 @@ impl BackendWorker {
             }
             BackendCommand::SaveMailReadBatch(mails) => {
                 self.save_read_batch_with_events(mails).await
+            }
+            BackendCommand::ExpandConversation {
+                mail_id,
+                account_id,
+            } => self.start_conversation_expansion(mail_id, account_id),
+            BackendCommand::ConversationExpansionTaskSettled { mail_id } => {
+                self.conversation_expansions.remove(&mail_id);
+                return;
             }
             BackendCommand::PrepareForward {
                 mail_id,
@@ -3015,6 +3052,136 @@ impl BackendWorker {
             periods.append(&mut values);
         }
         Ok(periods)
+    }
+
+    fn start_conversation_expansion(
+        &mut self,
+        mail_id: String,
+        account_id: String,
+    ) -> Result<(), BackendError> {
+        if self.conversation_expansions.contains(&mail_id) {
+            return Ok(());
+        }
+        let source = match self.store.get_mail(&mail_id) {
+            Ok(Some(mail)) if mail.account_id == account_id => mail,
+            _ => {
+                self.sink.emit(BackendEvent::ConversationExpansionFinished {
+                    mail_id,
+                    account_id,
+                    result: Err(CONVERSATION_REFRESH_ERROR.into()),
+                });
+                return Ok(());
+            }
+        };
+        let valid = source
+            .thread_id
+            .as_deref()
+            .is_some_and(|thread| !thread.is_empty())
+            && self
+                .store
+                .get_account(&account_id)
+                .ok()
+                .flatten()
+                .is_some_and(|account| account.account.provider == emc2_core::Provider::Gmail);
+        if !valid {
+            self.sink.emit(BackendEvent::ConversationExpansionFinished {
+                mail_id,
+                account_id,
+                result: Err(CONVERSATION_REFRESH_ERROR.into()),
+            });
+            return Ok(());
+        }
+        self.conversation_expansions.insert(mail_id.clone());
+        let store = Arc::clone(&self.store);
+        let service = Arc::clone(&self.service);
+        let snapshots = Arc::clone(&self.snapshots);
+        let sink = self.sink.clone();
+        let commands = self.commands.clone();
+        let event_mail_id = mail_id.clone();
+        let event_account_id = account_id.clone();
+        tokio::spawn(async move {
+            let result =
+                BackendWorker::expand_conversation(store.clone(), service, mail_id.clone())
+                    .await
+                    .map_err(|_| CONVERSATION_REFRESH_ERROR.to_string());
+            publish_state_snapshot(&store, &snapshots);
+            let _ = commands.send(BackendCommand::ConversationExpansionTaskSettled {
+                mail_id: mail_id.clone(),
+            });
+            sink.emit(BackendEvent::ConversationExpansionFinished {
+                mail_id: event_mail_id,
+                account_id: event_account_id,
+                result,
+            });
+        });
+        Ok(())
+    }
+
+    async fn expand_conversation(
+        store: Arc<MailStore>,
+        service: Arc<MailService>,
+        mail_id: String,
+    ) -> Result<(), BackendError> {
+        let source = store
+            .get_mail(&mail_id)
+            .map_err(BackendError::from)?
+            .ok_or_else(|| BackendError("Message not found.".into()))?;
+        let account = store
+            .get_account(&source.account_id)
+            .map_err(BackendError::from)?
+            .ok_or_else(|| BackendError("Account not found.".into()))?;
+        if account.account.provider != emc2_core::Provider::Gmail {
+            return Err(BackendError(
+                "Remote conversation expansion requires Gmail.".into(),
+            ));
+        }
+        let thread_id = source
+            .thread_id
+            .clone()
+            .filter(|thread| !thread.is_empty())
+            .ok_or_else(|| BackendError("Conversation identity is unavailable.".into()))?;
+        let unchanged_before = store
+            .get_account(&account.account.id)
+            .map_err(BackendError::from)?
+            .is_some_and(|current| same_account_identity(&current, &account));
+        if !unchanged_before {
+            return Err(BackendError(
+                "Account changed during conversation expansion.".into(),
+            ));
+        }
+        let messages = service
+            .transport()
+            .fetch_thread(&account, &thread_id)
+            .await
+            .map_err(BackendError::new)?;
+        let unchanged = store
+            .list_accounts()
+            .map_err(BackendError::from)?
+            .into_iter()
+            .any(|current| same_account_identity(&current, &account));
+        if !unchanged {
+            return Err(BackendError(
+                "Account changed during conversation expansion.".into(),
+            ));
+        }
+        for mut incoming in messages {
+            let existing = store.get_mail(&incoming.id).map_err(BackendError::from)?;
+            incoming.archived = existing
+                .as_ref()
+                .map(|mail| mail.archived)
+                .unwrap_or_else(|| {
+                    !incoming
+                        .label_ids
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|label| label == "INBOX")
+                });
+            store
+                .upsert_synced_mail(&incoming)
+                .map_err(BackendError::new)?;
+        }
+        Ok(())
     }
 
     fn start_provider_search(
@@ -6295,6 +6462,15 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 const SYNC_FETCH_LIMIT: usize = 500;
+const CONVERSATION_REFRESH_ERROR: &str =
+    "Conversation refresh could not be completed. Cached messages remain available.";
+
+fn same_account_identity(left: &StoredAccount, right: &StoredAccount) -> bool {
+    left.account.id == right.account.id
+        && left.account.provider == right.account.provider
+        && left.account.email == right.account.email
+        && left.credentials == right.credentials
+}
 
 async fn sync_and_record_account(
     store: Arc<MailStore>,
@@ -6531,7 +6707,7 @@ fn collect_image_nodes(nodes: &[MailContentNode], sources: &mut BTreeSet<String>
 mod tests {
     use super::*;
     use emc2_core::{OutboxState, Provider, SyntheticDataset};
-    use emc2_mail::{GmailOAuthOutcome, MockTransport};
+    use emc2_mail::{GmailOAuthOutcome, MockCall, MockTransport};
 
     struct UnavailableSafeStorage;
 
@@ -6727,6 +6903,7 @@ mod tests {
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
@@ -6868,6 +7045,7 @@ mod tests {
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
@@ -7154,6 +7332,7 @@ mod tests {
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
@@ -7239,6 +7418,7 @@ mod tests {
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
@@ -7664,6 +7844,7 @@ mod tests {
                 | BackendEvent::ContactImportFinished { .. }
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
+                | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. } => {}
             }
         }
@@ -8928,6 +9109,83 @@ mod tests {
                 .unwrap()
                 .unavailable,
             Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_expansion_imports_thread_and_preserves_local_state() {
+        let (store, _dir) = synthetic_store("conversation-expansion");
+        let transport = Arc::new(MockTransport::new());
+        let service = Arc::new(MailService::new_shared(
+            Arc::clone(&store),
+            transport.clone(),
+        ));
+        let mut source = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| {
+                mail.account_id == "acct-work" && mail.thread_id.as_deref() == Some("thread-atlas")
+            })
+            .expect("Gmail thread source");
+        source.archived = true;
+        source.pinned = Some(true);
+        source.snoozed_until = Some(now_ms() + 60_000);
+        source.handled = Some(MailHandled {
+            at: now_ms(),
+            by: MailHandledBy::You,
+            agent_id: None,
+            agent_name: None,
+            reason: None,
+        });
+        store.save_mail(&source).expect("save source state");
+
+        let mut replacement = source.clone();
+        replacement.unread = false;
+        replacement.body = "Provider replacement body".into();
+        replacement.label_ids = Some(vec!["INBOX".into()]);
+        replacement.direction = Some(MailDirection::Received);
+        let mut older = source.clone();
+        older.id = "acct-work:thread-older".into();
+        older.remote_id = "thread-older".into();
+        older.date -= 3_600_000;
+        older.direction = Some(MailDirection::Sent);
+        older.label_ids = Some(vec!["SENT".into()]);
+        older.archived = false;
+        older.pinned = None;
+        older.snoozed_until = None;
+        older.handled = None;
+        transport.set_thread_messages(vec![replacement, older]);
+
+        BackendWorker::expand_conversation(Arc::clone(&store), service, source.id.clone())
+            .await
+            .expect("conversation expansion");
+        let current = store
+            .get_mail(&source.id)
+            .expect("read source")
+            .expect("source");
+        assert_eq!(current.body, "Provider replacement body");
+        assert!(current.archived, "local archive placement is preserved");
+        assert_eq!(current.pinned, Some(true));
+        assert!(current.snoozed_until.is_some());
+        assert!(current.handled.is_some());
+        let imported = store
+            .get_mail("acct-work:thread-older")
+            .expect("read imported")
+            .expect("imported thread mail");
+        assert_eq!(imported.direction, Some(MailDirection::Sent));
+        assert!(
+            imported.archived,
+            "sent-only mail is archived outside the inbox"
+        );
+        assert_eq!(imported.thread_id.as_deref(), Some("thread-atlas"));
+        assert!(
+            transport.calls().iter().any(|call| matches!(
+                call,
+                MockCall::Thread { account_id, thread_id }
+                    if account_id == "acct-work" && thread_id == "thread-atlas"
+            )),
+            "provider thread read was not recorded"
         );
     }
 

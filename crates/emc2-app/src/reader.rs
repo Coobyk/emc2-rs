@@ -737,8 +737,8 @@ fn reader_scroll(
     if let Some(banner) = unsubscribe_banner(state, theme, open_mail) {
         measure = measure.child(banner);
     }
-    if conversation.len() > 1 {
-        measure = measure.child(conversation_summary(state, theme, open_mail, &conversation));
+    if let Some(summary) = conversation_summary(state, theme, open_mail, &conversation) {
+        measure = measure.child(summary);
     }
     for mail in &conversation {
         let selected = mail.id == open_mail.id;
@@ -950,8 +950,9 @@ fn conversation_summary(
     theme: &Emc2Theme,
     open_mail: &Mail,
     conversation: &[&Mail],
-) -> El {
+) -> Option<El> {
     let ids: Vec<String> = conversation.iter().map(|mail| mail.id.clone()).collect();
+    let multiple = conversation.len() > 1;
     let all_expanded = conversation.iter().all(|mail| {
         state.expanded_thread_ids.contains(&mail.id)
             || (mail.id == open_mail.id && !state.collapsed_thread_ids.contains(&mail.id))
@@ -964,54 +965,110 @@ fn conversation_summary(
     let summary = format!("{} messages in this conversation", conversation.len());
     let toggle_ids = ids.clone();
     let open_id = open_mail.id.clone();
-    let mut block = col().key("conversation-notes").w_full().gap(3.0).child(
-        row()
-            .key("conversation-expand-toggle")
-            .role("button")
-            .label(format!("{summary}. {action_label}"))
-            .focusable(true)
-            .h(28.0)
-            .gap(6.0)
-            .center_y()
-            .hover(theme.hover)
-            .on_press(move |s: &mut AppState| {
-                if all_expanded {
-                    for id in &toggle_ids {
-                        if id != &open_id {
-                            s.expanded_thread_ids.remove(id);
-                        }
-                    }
-                } else {
-                    s.expanded_thread_ids.extend(toggle_ids.iter().cloned());
-                    for id in &toggle_ids {
-                        s.collapsed_thread_ids.remove(id);
-                    }
-                }
-            })
-            .child(
-                icon(
-                    if all_expanded {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    13.0,
+    let can_expand = open_mail
+        .thread_id
+        .as_deref()
+        .is_some_and(|thread| !thread.is_empty())
+        && state
+            .accounts
+            .iter()
+            .find(|account| account.id == open_mail.account_id)
+            .is_some_and(|account| account.provider == Provider::Gmail);
+    let error = state.conversation_expansion_errors.get(&open_mail.id);
+    let gaps = conversation_gaps(conversation);
+    if !multiple && !can_expand && error.is_none() && gaps.is_empty() {
+        return None;
+    }
+
+    let mut block = col().key("conversation-notes").w_full().gap(3.0);
+    if multiple || can_expand || error.is_some() {
+        let mut bar = row().key("conversation-bar").h(28.0).gap(6.0).center_y();
+        if multiple {
+            bar = bar
+                .child(
+                    icon(
+                        if all_expanded {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        13.0,
+                    )
+                    .color(theme.text_muted)
+                    .a11y_hidden(),
                 )
-                .color(theme.text_muted)
-                .a11y_hidden(),
-            )
-            .child(
-                text(summary)
-                    .font(TextStyle::new(12.0, 500.0))
-                    .color(theme.text_secondary),
-            )
-            .child(
-                text(action_label)
-                    .font(TextStyle::new(12.0, 500.0))
-                    .color(theme.link),
-            ),
-    );
-    for gap in conversation_gaps(conversation).into_iter().take(4) {
+                .child(
+                    text(summary.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.text_secondary),
+                )
+                .child(
+                    text(action_label)
+                        .key("conversation-expand-toggle")
+                        .role("button")
+                        .label(format!("{summary}. {action_label}"))
+                        .focusable(true)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.link)
+                        .on_press(move |s: &mut AppState| {
+                            if all_expanded {
+                                for id in &toggle_ids {
+                                    if id != &open_id {
+                                        s.expanded_thread_ids.remove(id);
+                                    }
+                                }
+                            } else {
+                                s.expanded_thread_ids.extend(toggle_ids.iter().cloned());
+                                for id in &toggle_ids {
+                                    s.collapsed_thread_ids.remove(id);
+                                }
+                            }
+                        }),
+                );
+        }
+        if can_expand {
+            let pending = state.conversation_expansions.contains(&open_mail.id);
+            let busy = state.syncing || state.compose.is_some() || !state.pending_sends.is_empty();
+            let disabled = pending || busy;
+            let expand_id = open_mail.id.clone();
+            bar = bar.child(
+                text(if pending {
+                    "Loading conversation…"
+                } else {
+                    "Load full conversation"
+                })
+                .key(format!("load-full-conversation-{expand_id}"))
+                .role("button")
+                .label(if pending {
+                    "Loading conversation"
+                } else {
+                    "Load full conversation"
+                })
+                .focusable(!disabled)
+                .font(TextStyle::new(12.0, 500.0))
+                .color(if disabled {
+                    theme.text_muted
+                } else {
+                    theme.link
+                })
+                .on_press(move |s: &mut AppState| {
+                    if !disabled {
+                        s.start_conversation_expansion(&expand_id);
+                    }
+                }),
+            );
+        }
+        block = block.child(bar);
+    }
+    if let Some(error) = error {
+        block = block.child(
+            text(error.clone())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.danger)
+                .wrap(),
+        );
+    }
+    for gap in gaps.into_iter().take(4) {
         block = block.child(
             text(state.display_text(&gap, Some(open_mail)))
                 .font(TextStyle::new(11.5, 400.0))
@@ -1020,7 +1077,7 @@ fn conversation_summary(
                 .pl(THREAD_CHEVRON_WIDTH),
         );
     }
-    block
+    Some(block)
 }
 
 fn reader_paper_theme(theme: &Emc2Theme) -> Emc2Theme {
@@ -5498,6 +5555,62 @@ mod tests {
         let text = visible_text(&runtime);
         assert!(text.contains("Selected for actions"), "{text}");
         assert!(text.contains("Expand all messages"), "{text}");
+    }
+
+    #[test]
+    fn gmail_reader_loads_full_conversation_through_backend_command() {
+        let mut runtime = runtime_with("work-001");
+        let (x, y) = runtime
+            .find("load-full-conversation-work-001")
+            .expect("Gmail full-conversation control");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.conversation_expansions.contains("work-001"));
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::ExpandConversation { mail_id, account_id }
+                        if mail_id == "work-001" && account_id == "acct-work"
+                )),
+            "full-conversation command was not queued"
+        );
+        assert!(visible_text(&runtime).contains("Loading conversation…"));
+
+        let mut state = runtime.state.clone();
+        state.finish_conversation_expansion(
+            "work-001",
+            "acct-work",
+            Err(
+                "Conversation refresh could not be completed. Cached messages remain available."
+                    .into(),
+            ),
+        );
+        let mut failed = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        failed.frame(0.0);
+        let text = visible_text(&failed);
+        assert!(
+            text.contains(
+                "Conversation refresh could not be completed. Cached messages remain available."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn single_gmail_message_can_expand_without_a_conversation_count() {
+        let runtime = runtime_with("work-008");
+        assert!(
+            runtime.find("load-full-conversation-work-008").is_some(),
+            "single Gmail messages still expose provider expansion"
+        );
+        assert!(runtime.find("conversation-expand-toggle").is_none());
+        let text = visible_text(&runtime);
+        assert!(!text.contains("1 messages in this conversation"), "{text}");
     }
 
     #[test]

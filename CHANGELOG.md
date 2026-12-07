@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Gmail conversations can now load their full provider thread from the reader. Expansion uses the bounded Gmail thread/message identity checks, preserves local category/relevance/reason/archive/snooze/pin/handled state, stores returned messages and cached attachments encrypted, and keeps cached mail available with the original inline failure notice when provider expansion cannot complete.
+
 - Draft attachment validation now matches the Electron schema: safe filename/MIME metadata, canonical inline base64 up to 512 KiB per file and 1 MiB total, hyphenated UUID stored references, per-file 25 MiB stored size, 20 attachments and 25 MiB total. Forward preparation covers both encrypted cached inline bytes and completed stored upload references.
 
 - Forward now uses backend preparation like Electron: one mutation-tracked request per source message, no duplicate or composer replacement while busy, persisted encrypted drafts built from cached plain text with validated cached/stored attachments and explicit omission names, exact no-send failure/background notices, and generation/navigation/source/account invalidation before the delayed composer opens. The composer title follows the draft contract rather than a separate Forward mode.

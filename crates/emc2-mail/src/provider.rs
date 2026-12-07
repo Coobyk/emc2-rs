@@ -755,6 +755,20 @@ pub trait MailTransport: Send + Sync {
     ) -> BoxFuture<'a, MailResult<Vec<GmailLabel>>> {
         Box::pin(async move { Ok(Vec::new()) })
     }
+    /// Fetch every raw message in one provider thread. Implementations must
+    /// reject cross-thread or unavailable identities instead of substituting
+    /// partial cached data.
+    fn fetch_thread<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _thread_id: &'a str,
+    ) -> BoxFuture<'a, MailResult<Vec<Mail>>> {
+        Box::pin(async move {
+            Err(MailError::Unavailable(
+                "This provider cannot expand conversations remotely.".into(),
+            ))
+        })
+    }
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -2570,6 +2584,8 @@ struct GmailMessage {
     thread_id: Option<String>,
     #[serde(rename = "labelIds")]
     label_ids: Option<Vec<String>>,
+    #[serde(rename = "internalDate")]
+    internal_date: Option<String>,
     raw: Option<String>,
 }
 
@@ -4103,6 +4119,95 @@ impl GmailTransport {
         }
     }
 }
+impl GmailTransport {
+    async fn fetch_thread_with_token(
+        &self,
+        token: &str,
+        account: &StoredAccount,
+        thread_id: &str,
+    ) -> MailResult<Vec<Mail>> {
+        let valid = !thread_id.is_empty()
+            && thread_id.len() <= 100
+            && thread_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        if !valid {
+            return Err(MailError::rejected("Conversation identity is unavailable."));
+        }
+        #[derive(Deserialize)]
+        struct GmailThread {
+            messages: Option<Vec<GmailId>>,
+        }
+        let thread: GmailThread = self
+            .get_json(
+                token,
+                self.gmail_url(&format!(
+                    "gmail/v1/users/me/threads/{thread_id}?format=minimal"
+                )),
+            )
+            .await?;
+        let items = thread.messages.unwrap_or_default();
+        if items.len() > 100 {
+            return Err(MailError::rejected(
+                "This conversation exceeds the 100 message retrieval bound.",
+            ));
+        }
+        let mut messages = Vec::new();
+        for item in items {
+            if item.id.is_empty() {
+                return Err(MailError::rejected(
+                    "Conversation email identity is unavailable.",
+                ));
+            }
+            let detail: GmailMessage = self
+                .get_json(
+                    token,
+                    self.gmail_url(&format!(
+                        "gmail/v1/users/me/messages/{}?format=raw",
+                        item.id
+                    )),
+                )
+                .await?;
+            let Some(raw) = detail.raw else {
+                return Err(MailError::rejected(
+                    "Conversation email source is unavailable.",
+                ));
+            };
+            if detail.thread_id.as_deref() != Some(thread_id) {
+                return Err(MailError::rejected(
+                    "Conversation identity changed. Sync before opening it.",
+                ));
+            }
+            let bytes = decode_gmail_source(&raw)?;
+            let mut mail =
+                parse_raw_message(&bytes, &account.account.id, &item.id, Some("received"))?;
+            if let Some(date) = detail
+                .internal_date
+                .as_deref()
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value != 0)
+            {
+                mail.date = date;
+            }
+            let labels = detail.label_ids.unwrap_or_default();
+            mail.unread = labels.iter().any(|label| label == "UNREAD");
+            mail.direction = Some(
+                if labels.iter().any(|label| label == "SENT")
+                    && !labels.iter().any(|label| label == "INBOX")
+                {
+                    MailDirection::Sent
+                } else {
+                    MailDirection::Received
+                },
+            );
+            mail.thread_id = Some(thread_id.to_string());
+            mail.label_ids = Some(labels);
+            messages.push(mail);
+        }
+        Ok(messages)
+    }
+}
+
 impl Default for GmailTransport {
     fn default() -> Self {
         Self::new()
@@ -4322,6 +4427,18 @@ impl MailTransport for GmailTransport {
                     })
                 })
                 .collect())
+        })
+    }
+
+    fn fetch_thread<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, MailResult<Vec<Mail>>> {
+        Box::pin(async move {
+            let token = self.access_token(account).await?;
+            self.fetch_thread_with_token(&token, account, thread_id)
+                .await
         })
     }
 
@@ -4665,6 +4782,19 @@ impl MailTransport for LiveTransport {
         })
     }
 
+    fn fetch_thread<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, MailResult<Vec<Mail>>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => inner.fetch_thread(account, thread_id).await,
+                Self::Imap(inner) => inner.fetch_thread(account, thread_id).await,
+            }
+        })
+    }
+
     fn archive_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -4828,12 +4958,32 @@ impl MailTransport for LiveTransport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockCall {
-    Sync { account_id: String, limit: usize },
-    Archive { mail_id: String },
-    Unread { mail_id: String, unread: bool },
-    UnreadBatch { mail_ids: Vec<String>, unread: bool },
-    Trash { mail_id: String },
-    Send { account_id: String, subject: String },
+    Sync {
+        account_id: String,
+        limit: usize,
+    },
+    Thread {
+        account_id: String,
+        thread_id: String,
+    },
+    Archive {
+        mail_id: String,
+    },
+    Unread {
+        mail_id: String,
+        unread: bool,
+    },
+    UnreadBatch {
+        mail_ids: Vec<String>,
+        unread: bool,
+    },
+    Trash {
+        mail_id: String,
+    },
+    Send {
+        account_id: String,
+        subject: String,
+    },
 }
 
 pub struct MockTransport {
@@ -4841,6 +4991,7 @@ pub struct MockTransport {
 }
 struct MockState {
     inbox: Vec<Mail>,
+    thread_messages: Vec<Mail>,
     calls: Vec<MockCall>,
     send_results: Vec<MailResult<SendResult>>,
     sync_error: Option<String>,
@@ -4868,6 +5019,7 @@ impl MockTransport {
         Self {
             inner: Mutex::new(MockState {
                 inbox: Vec::new(),
+                thread_messages: Vec::new(),
                 calls: Vec::new(),
                 send_results: Vec::new(),
                 sync_error: None,
@@ -4885,6 +5037,13 @@ impl MockTransport {
         this.inner.lock().expect("mock transport lock").inbox = messages;
         this
     }
+    pub fn set_thread_messages(&self, messages: Vec<Mail>) {
+        self.inner
+            .lock()
+            .expect("mock transport lock")
+            .thread_messages = messages;
+    }
+
     pub fn push_send_result(&self, result: MailResult<SendResult>) {
         self.inner
             .lock()
@@ -4963,6 +5122,29 @@ impl Default for MockTransport {
 }
 
 impl MailTransport for MockTransport {
+    fn fetch_thread<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, MailResult<Vec<Mail>>> {
+        Box::pin(async move {
+            let mut state = self.state();
+            state.calls.push(MockCall::Thread {
+                account_id: account.account.id.clone(),
+                thread_id: thread_id.to_string(),
+            });
+            Ok(state
+                .thread_messages
+                .iter()
+                .filter(|mail| {
+                    mail.account_id == account.account.id
+                        && mail.thread_id.as_deref() == Some(thread_id)
+                })
+                .cloned()
+                .collect())
+        })
+    }
+
     fn sync_inbox<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -6122,6 +6304,77 @@ mod tests {
                 .as_object()
                 .expect("object")
                 .contains_key("addLabelIds")
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_thread_fetch_uses_thread_listing_and_validates_message_identity() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept test request");
+                let request = test_http::read_test_request(&mut stream);
+                let target = request.split_whitespace().nth(1).unwrap_or_default();
+                let body = if target == "/token" {
+                    r#"{"access_token":"synthetic-access"}"#.to_string()
+                } else if target == "/gmail/v1/users/me/threads/thread-1?format=minimal" {
+                    r#"{"messages":[{"id":"remote-1"}]}"#.to_string()
+                } else if target == "/gmail/v1/users/me/messages/remote-1?format=raw" {
+                    let raw = b"From: Sender <sender@example.org>\r\nTo: Owner <owner@example.com>\r\nSubject: Thread\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <remote-1@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThread body\r\n";
+                    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+                    format!(
+                        "{{\"id\":\"remote-1\",\"threadId\":\"thread-1\",\"labelIds\":[\"SENT\"],\"internalDate\":\"1700000000000\",\"raw\":\"{encoded}\"}}"
+                    )
+                } else {
+                    panic!("unexpected Google test endpoint {target}")
+                };
+                test_http::write_test_response(&mut stream, &body);
+                requests.push(request);
+            }
+            requests
+        });
+        let base = format!("http://{address}");
+        let endpoints = GoogleEndpoints::new(format!("{base}/token"), &base, &base);
+        let transport = GmailTransport::with_endpoints(
+            Some(GoogleOAuthConfig {
+                client_id: "synthetic-client".into(),
+                client_secret: None,
+            }),
+            endpoints,
+        );
+        let mut account = account();
+        account.account.provider = Provider::Gmail;
+        account.credentials.refresh_token = Some("synthetic-refresh".into());
+        let messages = transport
+            .fetch_thread(&account, "thread-1")
+            .await
+            .expect("loopback Gmail thread succeeds");
+        assert_eq!(messages.len(), 1);
+        let mail = &messages[0];
+        assert_eq!(mail.remote_id, "remote-1");
+        assert_eq!(mail.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(mail.direction, Some(MailDirection::Sent));
+        assert_eq!(mail.date, 1_700_000_000_000);
+        assert_eq!(mail.body.trim(), "Thread body");
+        assert!(!mail.unread);
+        assert_eq!(
+            mail.label_ids.as_deref(),
+            Some(["SENT".to_string()].as_slice())
+        );
+        let requests = server.join().expect("test server completes");
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[1].starts_with("GET /gmail/v1/users/me/threads/thread-1?format=minimal "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[2].starts_with("GET /gmail/v1/users/me/messages/remote-1?format=raw "),
+            "{}",
+            requests[2]
         );
     }
 

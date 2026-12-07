@@ -865,6 +865,13 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 );
             }
         },
+        BackendEvent::ConversationExpansionFinished {
+            mail_id,
+            account_id,
+            result,
+        } => {
+            state.finish_conversation_expansion(&mail_id, &account_id, result);
+        }
         BackendEvent::ForwardFinished {
             mail_id,
             account_id,

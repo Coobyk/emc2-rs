@@ -1584,6 +1584,13 @@ pub enum BackendCommand {
         action: BulkMailAction,
     },
     SaveMailReadBatch(Vec<Mail>),
+    ExpandConversation {
+        mail_id: String,
+        account_id: String,
+    },
+    ConversationExpansionTaskSettled {
+        mail_id: String,
+    },
     PrepareForward {
         mail_id: String,
         account_id: String,
@@ -2046,6 +2053,8 @@ pub struct AppState {
     pub reader_paper_for: Option<String>,
     pub selected_mail_ids: MailSelection,
     pub expanded_thread_ids: BTreeSet<String>,
+    pub conversation_expansions: BTreeSet<String>,
+    pub conversation_expansion_errors: BTreeMap<String, String>,
     pub invitation_reviewed: BTreeSet<String>,
     /// Messages the user explicitly collapsed while they were the open
     /// (selected) message, which wins over the default expanded state.
@@ -2282,6 +2291,8 @@ impl AppState {
             reader_paper_for: None,
             selected_mail_ids: MailSelection::default(),
             expanded_thread_ids: BTreeSet::new(),
+            conversation_expansions: BTreeSet::new(),
+            conversation_expansion_errors: BTreeMap::new(),
             invitation_reviewed: BTreeSet::new(),
             collapsed_thread_ids: BTreeSet::new(),
             expanded_quote_ids: BTreeSet::new(),
@@ -3586,6 +3597,63 @@ impl AppState {
             .filter(|mail| self.mail_in_view(mail, MailView::Inbox, now))
             .filter(|mail| mail.unread)
             .count()
+    }
+
+    pub fn start_conversation_expansion(&mut self, mail_id: &str) {
+        if self.conversation_expansions.contains(mail_id) {
+            return;
+        }
+        let Some(mail) = self
+            .messages
+            .iter()
+            .find(|mail| mail.id == mail_id)
+            .cloned()
+        else {
+            return;
+        };
+        let can_expand = mail
+            .thread_id
+            .as_deref()
+            .is_some_and(|thread| !thread.is_empty())
+            && self
+                .accounts
+                .iter()
+                .find(|account| account.id == mail.account_id)
+                .is_some_and(|account| account.provider == Provider::Gmail);
+        if !can_expand {
+            return;
+        }
+        self.conversation_expansions.insert(mail.id.clone());
+        self.conversation_expansion_errors.remove(&mail.id);
+        self.pending_commands
+            .push(BackendCommand::ExpandConversation {
+                mail_id: mail.id,
+                account_id: mail.account_id,
+            });
+    }
+
+    pub fn finish_conversation_expansion(
+        &mut self,
+        mail_id: &str,
+        account_id: &str,
+        result: Result<(), String>,
+    ) {
+        let Some(mail) = self.messages.iter().find(|mail| mail.id == mail_id) else {
+            return;
+        };
+        if mail.account_id != account_id {
+            return;
+        }
+        self.conversation_expansions.remove(mail_id);
+        match result {
+            Ok(()) => {
+                self.conversation_expansion_errors.remove(mail_id);
+            }
+            Err(error) => {
+                self.conversation_expansion_errors
+                    .insert(mail_id.to_string(), error);
+            }
+        }
     }
 
     pub fn conversation_for(&self, mail_id: &str) -> Vec<&Mail> {
