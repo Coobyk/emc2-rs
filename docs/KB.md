@@ -173,17 +173,31 @@ still require current test receipts before being claimed for a change:
   provider/local persistence finishes. Opening a message is not blocked by a
   pending mutation, but its read update and other archive/snooze/handled/pin/
   trash/inbox/read mutations wait for that mail action or active send enqueue;
-  bulk operations skip busy messages, and bulk selection resolves composite
-  account/message keys exactly while refusing ambiguous bare ids. Mail-list
+  one busy row blocks the whole bulk action, and bulk selection resolves
+  composite account/message keys exactly while refusing ambiguous bare ids. Mail-list
   bulk buttons, confirmations, row quick actions and row opening all route
   through that shared mutation pipeline rather than writing mail records
   directly. Bulk read/unread work groups by account and
   uses Gmail `batchModify` or eligible IMAP Inbox UID batching; provider-
   untouched rows fall back singly, while post-submission partial failures are
-  treated as unknown and are not retried automatically. The exact Electron
-  random-ciphertext record-version plus HMAC receipt token representation is
-  still approximated by in-memory semantic fingerprints, batch outcome review
-  UI is not yet pixel/behavior complete, and IMAP success confirmation is
+  treated as unknown and are not retried automatically. Structured bulk
+  outcome review is implemented: submitted results are done, failed or
+  unknown, whole-batch request failures are unknown for every submitted row,
+  provider-attempted individual errors are unknown, pre-provider/local errors
+  are failed, successful batches publish only the original success notice, and
+  partial outcomes remain in nested Review action results / See failed and
+  unknown messages disclosures until dismissed. Bulk controls expose the
+  original read/unread/archive-or-Done/inbox/snooze/pin/unpin/trash action set
+  without a bulk Handled action, separate Pin and Unpin actions for mixed
+  selections, and sync/pending/busy blocking of the entire submission. The
+  exact Electron random-ciphertext record-version plus HMAC receipt token
+  representation is still approximated by in-memory semantic fingerprints,
+  selection submission order follows canonical sorted key order rather than
+  click insertion order, bulk mutations remain optimistic locally instead of
+  waiting for canonical reload, refresh-failure outcome copy has no separate
+  Rust reload-failure signal, non-read actions still use individual backend
+  commands rather than one batch transaction, snooze/trash confirmation chrome
+  is not yet the exact Electron dialog form, and IMAP success confirmation is
   limited by the protocol crate's command result surface.
 - MCP is loopback-only on the original fixed `127.0.0.1:32145/mcp` endpoint
   and off by default. The legacy/master token has no account access. Agent

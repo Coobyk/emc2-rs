@@ -844,8 +844,10 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         BackendEvent::MailSaveFinished {
             mail_id,
             account_id,
-            result: _,
+            result,
+            provider_attempted,
         } => {
+            state.record_bulk_mail_result(&mail_id, &account_id, &result, provider_attempted);
             state.mail_mutations.remove(&(mail_id, account_id));
         }
         BackendEvent::DraftSaveFinished {

@@ -279,6 +279,7 @@ pub enum BackendEvent {
         mail_id: String,
         account_id: String,
         result: Result<(), String>,
+        provider_attempted: bool,
     },
     DraftSaveFinished {
         client_draft_id: String,
@@ -1831,6 +1832,7 @@ impl BackendWorker {
         mail_id: String,
         account_id: String,
         result: &Result<(), BackendError>,
+        provider_attempted: bool,
     ) {
         self.sink.emit(BackendEvent::MailSaveFinished {
             mail_id,
@@ -1839,14 +1841,18 @@ impl BackendWorker {
                 .as_ref()
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
+            provider_attempted,
         });
     }
 
     async fn save_mail_with_event(&self, mail: Mail) -> Result<(), BackendError> {
         let mail_id = mail.id.clone();
         let account_id = mail.account_id.clone();
-        let result = self.save_mail_provider_backed(mail).await;
-        self.emit_mail_save_completion(mail_id, account_id, &result);
+        let mut provider_attempted = false;
+        let result = self
+            .save_mail_provider_backed_with_flag(mail, &mut provider_attempted)
+            .await;
+        self.emit_mail_save_completion(mail_id, account_id, &result, provider_attempted);
         result
     }
 
@@ -1873,14 +1879,28 @@ impl BackendWorker {
     }
 
     async fn finish_read_batch_candidate(&self, before: &Mail, unread: bool, fallback: bool) {
+        let mut provider_attempted = false;
         let result = if fallback {
             let mut requested = before.clone();
             requested.unread = unread;
-            self.save_mail_provider_backed(requested).await
+            self.save_mail_provider_backed_with_flag(requested, &mut provider_attempted)
+                .await
         } else {
             self.commit_read_batch_local(before, unread)
         };
-        self.emit_mail_save_completion(before.id.clone(), before.account_id.clone(), &result);
+        let outcome_unknown = if fallback {
+            provider_attempted
+        } else {
+            // A local commit error after a successful provider batch cannot
+            // prove whether that row's remote flags changed.
+            result.is_err()
+        };
+        self.emit_mail_save_completion(
+            before.id.clone(),
+            before.account_id.clone(),
+            &result,
+            outcome_unknown,
+        );
     }
 
     async fn save_read_batch_with_events(&self, requested: Vec<Mail>) -> Result<(), BackendError> {
@@ -1888,20 +1908,33 @@ impl BackendWorker {
             return Err(BackendError("Choose at least one message.".into()));
         };
         let unread = first.unread;
-        if requested.len() > 200 {
-            return Err(BackendError("Choose at most 200 messages.".into()));
-        }
-        if requested.iter().any(|mail| mail.unread != unread) {
-            return Err(BackendError(
-                "Batch read state must be identical for every message.".into(),
-            ));
-        }
         let mut seen_ids = HashSet::new();
-        if requested
+        let batch_error = if requested.len() > 200 {
+            Some("Choose at most 200 messages.")
+        } else if requested.iter().any(|mail| mail.unread != unread) {
+            Some("Batch read state must be identical for every message.")
+        } else if requested
             .iter()
             .any(|mail| !seen_ids.insert(mail.id.as_str()))
         {
-            return Err(BackendError("Choose each message once.".into()));
+            Some("Choose each message once.")
+        } else {
+            None
+        };
+        if let Some(error) = batch_error {
+            // The Electron batch endpoint failure boundary is the request as a
+            // whole: its client cannot know whether any item was applied, so
+            // every submitted row is reviewable as unknown rather than failed.
+            for mail in &requested {
+                let result = Err(BackendError(error.into()));
+                self.emit_mail_save_completion(
+                    mail.id.clone(),
+                    mail.account_id.clone(),
+                    &result,
+                    true,
+                );
+            }
+            return Err(BackendError(error.into()));
         }
         let mut groups: Vec<(String, Vec<Mail>)> = Vec::new();
         for mail in requested {
@@ -1915,6 +1948,7 @@ impl BackendWorker {
                             before.id.clone(),
                             before.account_id.clone(),
                             &Ok(()),
+                            false,
                         );
                     } else {
                         if let Some((_, group)) = groups
@@ -1931,15 +1965,15 @@ impl BackendWorker {
                     let result = Err(BackendError(
                         "Cached message identity changed. Refresh before acting.".into(),
                     ));
-                    self.emit_mail_save_completion(mail.id, mail.account_id, &result);
+                    self.emit_mail_save_completion(mail.id, mail.account_id, &result, false);
                 }
                 Ok(None) => {
                     let result = Err(BackendError("Message not found.".into()));
-                    self.emit_mail_save_completion(mail.id, mail.account_id, &result);
+                    self.emit_mail_save_completion(mail.id, mail.account_id, &result, false);
                 }
                 Err(error) => {
                     let result = Err(BackendError::from(error));
-                    self.emit_mail_save_completion(mail.id, mail.account_id, &result);
+                    self.emit_mail_save_completion(mail.id, mail.account_id, &result, false);
                 }
             }
         }
@@ -1953,6 +1987,7 @@ impl BackendWorker {
                             before.id.clone(),
                             before.account_id.clone(),
                             &result,
+                            false,
                         );
                     }
                     continue;
@@ -1965,6 +2000,7 @@ impl BackendWorker {
                             before.id.clone(),
                             before.account_id.clone(),
                             &result,
+                            false,
                         );
                     }
                     continue;
@@ -2009,6 +2045,7 @@ impl BackendWorker {
                                 before.id.clone(),
                                 before.account_id.clone(),
                                 &result,
+                                true,
                             );
                         }
                     }
@@ -3235,7 +3272,11 @@ impl BackendWorker {
         Self::save_attachment_bytes(&self.store, mail_id, attachment_id, path)
     }
 
-    async fn save_mail_provider_backed(&self, requested: Mail) -> Result<(), BackendError> {
+    async fn save_mail_provider_backed_with_flag(
+        &self,
+        requested: Mail,
+        provider_attempted: &mut bool,
+    ) -> Result<(), BackendError> {
         let Some(before) = self.store.get_mail(&requested.id)? else {
             // A command for unknown local mail cannot be a provider mutation.
             // Keep it cache-local rather than inventing provider state.
@@ -3310,6 +3351,7 @@ impl BackendWorker {
             let mut deduped = requested_ids;
             deduped.sort();
             deduped.dedup();
+            *provider_attempted = true;
             provider_label_ids = Some(
                 self.service
                     .transport()
@@ -3320,12 +3362,14 @@ impl BackendWorker {
         // The worker queue serializes UI commands, and SerializingTransport
         // extends the same ordering to MCP users of this MailService.
         if unread_changed {
+            *provider_attempted = true;
             self.service
                 .transport()
                 .set_unread_remote(&account, &before, requested.unread)
                 .await?;
         }
         let move_identity = if archive_changed {
+            *provider_attempted = true;
             if restore_inbox {
                 Some(
                     self.service
@@ -8851,6 +8895,65 @@ mod tests {
             )),
             "unknown row was retried through the single-message path: {calls:?}"
         );
+        let events = bridge.drain_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                BackendEvent::MailSaveFinished {
+                    mail_id,
+                    result: Err(_),
+                    provider_attempted: true,
+                    ..
+                } if *mail_id == mails[1].id
+            )),
+            "post-submission batch failure must be reported as provider-attempted: {events:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_read_batch_marks_every_submitted_row_unknown() {
+        let (store, dir) = synthetic_store("read-batch-invalid");
+        let transport = Arc::new(MockTransport::new());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let mails = seed_read_batch_pair(&store, "batch-invalid");
+        let requested = vec![mails[0].clone(), mails[0].clone()];
+        bridge
+            .send(BackendCommand::SaveMailReadBatch(requested))
+            .expect("batch command accepted");
+        let mut events = Vec::new();
+        for _ in 0..30 {
+            if let Some(event) = bridge.recv_event(Duration::from_millis(100)) {
+                events.push(event);
+            }
+            if events
+                .iter()
+                .filter(|event| matches!(event, BackendEvent::MailSaveFinished { .. }))
+                .count()
+                >= 2
+            {
+                break;
+            }
+        }
+        let outcomes: Vec<&BackendEvent> = events
+            .iter()
+            .filter(|event| matches!(event, BackendEvent::MailSaveFinished { .. }))
+            .collect();
+        assert_eq!(outcomes.len(), 2, "expected per-row outcomes: {events:?}");
+        assert!(
+            outcomes.iter().all(|event| matches!(
+                event,
+                BackendEvent::MailSaveFinished {
+                    result: Err(_),
+                    provider_attempted: true,
+                    ..
+                }
+            )),
+            "whole-batch request failure is unknown for every row: {events:?}"
+        );
+        assert!(
+            transport.calls().is_empty(),
+            "invalid batch must not reach the provider"
+        );
     }
 
     #[test]
@@ -8906,6 +9009,7 @@ mod tests {
                     mail_id,
                     account_id,
                     result: Ok(()),
+                    ..
                 } if *mail_id == mail.id && *account_id == mail.account_id
             )),
             "provider completion emits the exact mail mutation acknowledgement"

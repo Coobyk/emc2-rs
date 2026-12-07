@@ -11,7 +11,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::icons;
 use crate::state::{
-    AppState, BackendCommand, MailSort, MailView, NavRoute, ReadFilter, RelevanceFilter,
+    AppState, BackendCommand, BulkMailItemStatus, BulkMailOutcome, MailSort, MailView, NavRoute,
+    ReadFilter, RelevanceFilter,
 };
 use crate::theme::{CATEGORY_RAIL_HEIGHT, Emc2Theme, MailRowLayout, RADIUS_CONTROL, RADIUS_PANE};
 
@@ -336,6 +337,12 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
     if typo_fallback {
         root = root.child(typo_banner(theme));
     }
+    if state.bulk_mail_batch_pending() {
+        root = root.child(bulk_progress(theme));
+    }
+    if let Some(outcome) = &state.bulk_mail_outcome {
+        root = root.child(bulk_outcome_panel(state, theme, kit, outcome));
+    }
     root = root.child(mail_scroll(state, theme, kit, side_by_side, view, visible));
     let trash_confirmation = interaction_read(|interaction| interaction.trash_confirmation.clone());
     let snooze_confirmation =
@@ -351,6 +358,180 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
         ));
     }
     root
+}
+
+fn bulk_progress(theme: &Emc2Theme) -> El {
+    row()
+        .key("bulk-progress")
+        .role("status")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .child(
+            text("Applying message actions… You can keep using the app.")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_muted),
+        )
+}
+
+fn bulk_outcome_panel(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    outcome: &BulkMailOutcome,
+) -> El {
+    let count = |status| {
+        outcome
+            .results
+            .iter()
+            .filter(|result| result.status == status)
+            .count()
+    };
+    let done = count(BulkMailItemStatus::Done);
+    let failed = count(BulkMailItemStatus::Failed);
+    let unknown = count(BulkMailItemStatus::Unknown);
+    let mut panel = col()
+        .key("bulk-result")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.line)
+        .border_layout()
+        .child(
+            row()
+                .key("bulk-result-summary")
+                .role("button")
+                .label(if state.bulk_outcome_open {
+                    "Hide action results"
+                } else {
+                    "Review action results"
+                })
+                .focusable(true)
+                .center_y()
+                .gap(6.0)
+                .on_press(|state: &mut AppState| {
+                    state.bulk_outcome_open = !state.bulk_outcome_open;
+                })
+                .child(
+                    icon(
+                        if state.bulk_outcome_open {
+                            &crate::icons::CHEVRON_UP
+                        } else {
+                            &crate::icons::CHEVRON_DOWN
+                        },
+                        12.0,
+                    )
+                    .color(theme.text_muted),
+                )
+                .child(
+                    text("Review action results")
+                        .font(TextStyle::new(12.5, 550.0))
+                        .color(theme.text),
+                ),
+        );
+    if state.bulk_outcome_open {
+        panel = panel.child(
+            text(format!("{done} done, {failed} failed, {unknown} unknown."))
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_muted),
+        );
+        if failed + unknown > 0 {
+            panel = panel.child(
+                text("Failed items were not applied. Check your provider and sync before acting on unknown items. No actions were retried.")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(theme.text_muted),
+            );
+            panel = panel.child(
+                row()
+                    .key("bulk-result-rows-summary")
+                    .role("button")
+                    .label(if state.bulk_outcome_rows_open {
+                        "Hide failed and unknown messages"
+                    } else {
+                        "See failed and unknown messages"
+                    })
+                    .focusable(true)
+                    .center_y()
+                    .gap(6.0)
+                    .on_press(|state: &mut AppState| {
+                        state.bulk_outcome_rows_open = !state.bulk_outcome_rows_open;
+                    })
+                    .child(
+                        icon(
+                            if state.bulk_outcome_rows_open {
+                                &crate::icons::CHEVRON_UP
+                            } else {
+                                &crate::icons::CHEVRON_DOWN
+                            },
+                            12.0,
+                        )
+                        .color(theme.text_muted),
+                    )
+                    .child(
+                        text("See failed and unknown messages")
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(theme.text),
+                    ),
+            );
+            if state.bulk_outcome_rows_open {
+                let mut rows = col().key("bulk-result-rows").w_full().gap(3.0);
+                for (index, result) in outcome.results.iter().enumerate() {
+                    if result.status == BulkMailItemStatus::Done {
+                        continue;
+                    }
+                    let status = match result.status {
+                        BulkMailItemStatus::Done => "done",
+                        BulkMailItemStatus::Failed => "failed",
+                        BulkMailItemStatus::Unknown => "unknown",
+                    };
+                    let account = state
+                        .accounts
+                        .iter()
+                        .enumerate()
+                        .find(|(_, account)| account.id == result.account_id)
+                        .map(|(account_index, account)| {
+                            crate::shell::account_label(state, account_index, account)
+                        })
+                        .unwrap_or_else(|| "Unavailable account".into());
+                    let subject = outcome
+                        .items
+                        .iter()
+                        .find(|mail| {
+                            mail.id == result.mail_id && mail.account_id == result.account_id
+                        })
+                        .map(|mail| {
+                            state.display_text(
+                                if mail.subject.trim().is_empty() {
+                                    "(no subject)"
+                                } else {
+                                    &mail.subject
+                                },
+                                Some(mail),
+                            )
+                        })
+                        .unwrap_or_default();
+                    rows = rows.child(
+                        text(format!(
+                            "Message {}, {account}: {status} · {subject}",
+                            index + 1
+                        ))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(theme.text_muted),
+                    );
+                }
+                panel = panel.child(rows);
+            }
+        }
+        panel = panel.child(
+            Button::new("Dismiss results")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut AppState| state.dismiss_bulk_mail_outcome())
+                .build(kit)
+                .key("bulk-result-dismiss"),
+        );
+    }
+    panel
 }
 
 fn trash_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit) -> El {
@@ -592,16 +773,16 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         NavRoute::Mail(view) => view,
         _ => MailView::Inbox,
     };
-    let any_sent = view == MailView::Sent || selected.iter().any(|mail| mail_is_sent(mail));
+    let sent_only = !selected.is_empty() && selected.iter().all(|mail| mail_is_sent(mail));
     let any_unarchived = selected.iter().any(|mail| !mail.archived);
-    let any_archived_or_handled = selected
-        .iter()
-        .any(|mail| mail.archived || mail.handled.is_some() || mail.snoozed_until.is_some());
-    let any_unhandled = selected.iter().any(|mail| mail.handled.is_none());
+    let any_archived = selected.iter().any(|mail| mail.archived);
     let any_unread = selected.iter().any(|mail| mail.unread);
     let any_read = selected.iter().any(|mail| !mail.unread);
-    let all_pinned =
-        !selected.is_empty() && selected.iter().all(|mail| mail.pinned.unwrap_or(false));
+    let any_unpinned = selected.iter().any(|mail| !mail.pinned.unwrap_or(false));
+    let any_pinned = selected.iter().any(|mail| mail.pinned.unwrap_or(false));
+    let actions_blocked = state.syncing
+        || state.bulk_mail_batch_pending()
+        || keys.iter().any(|key| state.mail_mutation_busy(key));
 
     let mut bar = row()
         .key("bulk-actions")
@@ -623,7 +804,8 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         bar = bar.child(bulk_button(
             kit,
             "bulk-mark-read",
-            "Mark read",
+            "Mark as read",
+            actions_blocked,
             move |state| {
                 state.selected_mail_ids = keys.iter().cloned().collect();
                 state.bulk_mark_read(false);
@@ -635,14 +817,15 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         bar = bar.child(bulk_button(
             kit,
             "bulk-mark-unread",
-            "Mark unread",
+            "Mark as unread",
+            actions_blocked,
             move |state| {
                 state.selected_mail_ids = keys.iter().cloned().collect();
                 state.bulk_mark_read(true);
             },
         ));
     }
-    if !any_sent && any_unarchived {
+    if !sent_only && any_unarchived {
         let keys = keys.clone();
         bar = bar.child(bulk_button(
             kit,
@@ -652,59 +835,82 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             } else {
                 "Archive"
             },
+            actions_blocked,
             move |state| {
                 state.selected_mail_ids = keys.iter().cloned().collect();
                 state.bulk_archive();
             },
         ));
     }
-    if !any_sent && any_unhandled {
-        let keys = keys.clone();
-        bar = bar.child(bulk_button(kit, "bulk-handled", "Handled", move |state| {
-            state.selected_mail_ids = keys.iter().cloned().collect();
-            state.bulk_mark_handled();
-        }));
-    }
-    if !any_sent && any_archived_or_handled {
+    if !sent_only && any_archived {
         let keys = keys.clone();
         bar = bar.child(bulk_button(
             kit,
             "bulk-move-inbox",
             "Move to Inbox",
+            actions_blocked,
             move |state| {
                 state.selected_mail_ids = keys.iter().cloned().collect();
                 state.bulk_restore_inbox();
             },
         ));
     }
-    if !any_sent {
+    if !sent_only {
         let keys = keys.clone();
-        bar = bar.child(bulk_button(kit, "bulk-snooze", "Snooze", move |_state| {
-            interaction_update(|interaction| {
-                interaction.snooze_confirmation = keys.clone();
-                interaction.trash_confirmation.clear();
-            });
-        }));
+        bar = bar.child(bulk_button(
+            kit,
+            "bulk-snooze",
+            "Snooze",
+            actions_blocked,
+            move |_state| {
+                interaction_update(|interaction| {
+                    interaction.snooze_confirmation = keys.clone();
+                    interaction.trash_confirmation.clear();
+                });
+            },
+        ));
     }
 
-    let pin_keys = keys.clone();
-    bar = bar.child(bulk_button(
-        kit,
-        "bulk-pin",
-        if all_pinned { "Unpin" } else { "Pin" },
-        move |state| {
-            state.selected_mail_ids = pin_keys.iter().cloned().collect();
-            state.bulk_toggle_pin();
-        },
-    ));
+    if any_unpinned {
+        let pin_keys = keys.clone();
+        bar = bar.child(bulk_button(
+            kit,
+            "bulk-pin",
+            "Pin",
+            actions_blocked,
+            move |state| {
+                state.selected_mail_ids = pin_keys.iter().cloned().collect();
+                state.bulk_set_pin(true);
+            },
+        ));
+    }
+    if any_pinned {
+        let pin_keys = keys.clone();
+        bar = bar.child(bulk_button(
+            kit,
+            "bulk-unpin",
+            "Unpin",
+            actions_blocked,
+            move |state| {
+                state.selected_mail_ids = pin_keys.iter().cloned().collect();
+                state.bulk_set_pin(false);
+            },
+        ));
+    }
 
     let trash_keys = keys.clone();
-    bar = bar.child(bulk_button(kit, "bulk-trash", "Trash", move |_state| {
-        interaction_update(|interaction| {
-            interaction.trash_confirmation = trash_keys.clone();
-            interaction.snooze_confirmation.clear();
-        });
-    }));
+    bar = bar.child(bulk_button(
+        kit,
+        "bulk-trash",
+        "Move to Trash",
+        actions_blocked,
+        move |_state| {
+            interaction_update(|interaction| {
+                interaction.trash_confirmation = trash_keys.clone();
+                interaction.snooze_confirmation.clear();
+            });
+        },
+    ));
     bar.child(
         Button::new("Clear selection")
             .variant(ButtonVariant::GhostMuted)
@@ -719,11 +925,13 @@ fn bulk_button(
     kit: &Kit,
     key: &'static str,
     label: &'static str,
+    disabled: bool,
     action: impl Fn(&mut AppState) + Clone + 'static,
 ) -> El {
     Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
+        .disabled(disabled)
         .on_press(move |state: &mut AppState| action(state))
         .build(kit)
         .key(key)
@@ -2138,6 +2346,7 @@ fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState, kit: &Kit) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{BulkMailAction, BulkMailItemResult};
     use rune::{Cx, Env, Mods, Runtime};
 
     fn list_view(state: &AppState, _: &mut Cx<AppState>) -> El {
@@ -2179,6 +2388,48 @@ mod tests {
             })
             .and_then(|element| element.key)
             .expect("mail row")
+    }
+
+    #[test]
+    fn bulk_outcome_review_disclosure_lists_and_dismisses_failures() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state.bulk_mail_outcome = Some(BulkMailOutcome {
+            action: BulkMailAction::Archive,
+            results: vec![BulkMailItemResult {
+                mail_id: mail.id.clone(),
+                account_id: mail.account_id.clone(),
+                status: BulkMailItemStatus::Failed,
+            }],
+            items: vec![mail],
+        });
+        let mut runtime = app_runtime(state, 1000.0);
+        assert!(runtime.find("bulk-result").is_some());
+        assert!(runtime.find("bulk-result-rows-summary").is_none());
+
+        let (x, y) = runtime.find("bulk-result-summary").expect("outer summary");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("bulk-result-rows-summary").is_some());
+        assert!(runtime.find("bulk-result-rows").is_none());
+
+        let (x, y) = runtime
+            .find("bulk-result-rows-summary")
+            .expect("rows summary");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("bulk-result-rows").is_some());
+
+        let (x, y) = runtime.find("bulk-result-dismiss").expect("dismiss");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.bulk_mail_outcome.is_none());
+        assert!(runtime.find("bulk-result").is_none());
     }
 
     #[test]
