@@ -1206,6 +1206,26 @@ fn select_mailbox(
     session.select(mailbox).map_err(MailError::transport)
 }
 
+fn seen_store_preflight(mailbox: &imap::types::Mailbox, unread: bool) -> bool {
+    // Removing a flag is always permitted. Adding \Seen follows imapflow's
+    // permanentFlags preflight; an absent list is unrestricted in IMAP, while
+    // \* permits new permanent keywords.
+    unread
+        || mailbox.permanent_flags.is_empty()
+        || mailbox
+            .permanent_flags
+            .iter()
+            .any(|flag| matches!(flag, imap::types::Flag::Seen | imap::types::Flag::MayCreate))
+}
+
+fn could_not_mark_read_error(unread: bool, plural: bool) -> MailError {
+    MailError::Conflict(format!(
+        "Could not mark {} as {}. Sync and try again.",
+        if plural { "these emails" } else { "this email" },
+        if unread { "unread" } else { "read" }
+    ))
+}
+
 fn envelope_address(value: &str, field: &str) -> MailResult<Address> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > 320 {
@@ -2526,16 +2546,19 @@ impl MailTransport for ImapSmtpTransport {
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
                 let uid = validate_operation_uid(&mut session, &selected, &mail)?;
+                if !seen_store_preflight(&selected, unread) {
+                    return Err(could_not_mark_read_error(unread, false));
+                }
                 session
                     .uid_store(
                         uid.to_string(),
                         if unread {
-                            "-FLAGS.SILENT (\\Seen)"
+                            "-FLAGS (\\Seen)"
                         } else {
-                            "+FLAGS.SILENT (\\Seen)"
+                            "+FLAGS (\\Seen)"
                         },
                     )
-                    .map_err(MailError::transport)?;
+                    .map_err(|_| could_not_mark_read_error(unread, false))?;
                 let _ = session.logout();
                 Ok(())
             })
@@ -2611,6 +2634,16 @@ impl MailTransport for ImapSmtpTransport {
                             untouched_mail_ids: untouched,
                         });
                     }
+                    if !seen_store_preflight(&selected, unread) {
+                        return Err(UnreadBatchFailure {
+                            error: could_not_mark_read_error(unread, true),
+                            untouched_mail_ids: untouched,
+                            unknown_mail_ids: candidates
+                                .iter()
+                                .map(|(index, _)| mails[*index].id.clone())
+                                .collect(),
+                        });
+                    }
                     let set = candidates
                         .iter()
                         .map(|(_, uid)| uid.to_string())
@@ -2619,16 +2652,16 @@ impl MailTransport for ImapSmtpTransport {
                     match session.uid_store(
                         set,
                         if unread {
-                            "-FLAGS.SILENT (\\Seen)"
+                            "-FLAGS (\\Seen)"
                         } else {
-                            "+FLAGS.SILENT (\\Seen)"
+                            "+FLAGS (\\Seen)"
                         },
                     ) {
                         Ok(_) => Ok(UnreadBatchOutcome {
                             untouched_mail_ids: untouched,
                         }),
-                        Err(error) => Err(UnreadBatchFailure {
-                            error: MailError::transport(error),
+                        Err(_) => Err(UnreadBatchFailure {
+                            error: could_not_mark_read_error(unread, true),
                             untouched_mail_ids: untouched,
                             unknown_mail_ids: candidates
                                 .iter()
@@ -6853,6 +6886,31 @@ mod tests {
             requests[2].starts_with("GET /gmail/v1/users/me/messages/sent-remote?format=raw "),
             "{}",
             requests[2]
+        );
+    }
+
+    #[test]
+    fn imap_seen_store_preflight_matches_imapflow_permanent_flag_rules() {
+        let mut mailbox = imap::types::Mailbox::default();
+        assert!(seen_store_preflight(&mailbox, false));
+        assert!(seen_store_preflight(&mailbox, true));
+        mailbox.permanent_flags = vec![imap::types::Flag::Deleted];
+        assert!(!seen_store_preflight(&mailbox, false));
+        assert!(
+            seen_store_preflight(&mailbox, true),
+            "removal is always allowed"
+        );
+        mailbox.permanent_flags = vec![imap::types::Flag::MayCreate];
+        assert!(seen_store_preflight(&mailbox, false));
+        mailbox.permanent_flags = vec![imap::types::Flag::Seen];
+        assert!(seen_store_preflight(&mailbox, false));
+        assert_eq!(
+            could_not_mark_read_error(false, false).to_string(),
+            "Could not mark this email as read. Sync and try again."
+        );
+        assert_eq!(
+            could_not_mark_read_error(true, true).to_string(),
+            "Could not mark these emails as unread. Sync and try again."
         );
     }
 
