@@ -199,6 +199,45 @@ fn text_button_maybe_disabled(
         .key(key)
 }
 
+fn browser_form_button_metrics(button: El) -> El {
+    button.h(38.0).px(14.0).radius(RADIUS_CONTROL)
+}
+
+fn form_text_button(
+    label: impl Into<String>,
+    key: impl Into<String>,
+    kit: &Kit,
+    variant: ButtonVariant,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    browser_form_button_metrics(text_button(label, key, kit, variant, action))
+}
+
+fn form_text_button_maybe_disabled(
+    label: impl Into<String>,
+    key: impl Into<String>,
+    kit: &Kit,
+    variant: ButtonVariant,
+    disabled: bool,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    browser_form_button_metrics(text_button_maybe_disabled(
+        label, key, kit, variant, disabled, action,
+    ))
+}
+
+fn form_actions_row(key: &'static str, theme: &Emc2Theme) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(16.0)
+        .mt(6.0)
+        .pt(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
+}
+
 fn close_button_with_close(key: &'static str, kit: &Kit, close: fn(&mut AppState)) -> El {
     IconButton::new(&icons::CLOSE)
         .variant(IconButtonVariant::GhostMuted)
@@ -320,6 +359,7 @@ fn input_field(
     select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
 ) -> El {
     TextInput::new(edit)
+        .height(40.0)
         .width(None)
         .label(label)
         .placeholder(placeholder)
@@ -338,6 +378,7 @@ fn secure_input_field(
 ) -> El {
     TextInput::new(edit)
         .secure()
+        .height(40.0)
         .width(None)
         .label(label)
         .placeholder(placeholder)
@@ -1707,7 +1748,7 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let mut body = col()
         .key("teach-body")
         .w_full()
-        .gap(12.0)
+        .gap(16.0)
         .child(
             col()
                 .key("teach-preview")
@@ -1832,29 +1873,24 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         ))
         .child(teach_review_section(state, theme, kit))
         .child(
-            row()
-                .key("teach-actions")
-                .w_full()
-                .justify_end()
-                .center_y()
-                .gap(6.0)
-                .child(text_button(
+            form_actions_row("teach-actions", theme)
+                .child(form_text_button(
                     "Cancel",
                     "teach-cancel",
                     kit,
-                    ButtonVariant::GhostMuted,
+                    ButtonVariant::Neutral,
                     close_dialog,
                 ))
-                .child(text_button(
+                .child(form_text_button(
                     "Save rule",
                     "teach-save-rule",
                     kit,
-                    ButtonVariant::Submit,
+                    ButtonVariant::Neutral,
                     |s: &mut AppState| commit_reviewed_teach_rule(s),
                 )),
         );
     body = body.key("teach-body");
-    dialog_frame("teach-dialog", "Teach sorting", 500.0, theme, kit, body)
+    dialog_frame("teach-dialog", "Teach sorting", 540.0, theme, kit, body)
 }
 
 fn connect_provider_label(provider: Provider) -> &'static str {
@@ -2044,7 +2080,7 @@ fn calendar_event_dialog(
     let mut body = col()
         .key("event-editor-body")
         .w_full()
-        .gap(10.0)
+        .gap(16.0)
         .child(event_input_field(
             &form.title,
             "Title",
@@ -2295,20 +2331,15 @@ fn calendar_event_dialog(
         }
     }
     footer = footer.child(
-        row()
-            .key("event-editor-actions")
-            .w_full()
-            .justify_end()
-            .gap(8.0)
-            .center_y()
-            .child(text_button(
+        form_actions_row("event-editor-actions", theme)
+            .child(form_text_button(
                 "Cancel",
                 "cancel-event-editor",
                 kit,
-                ButtonVariant::GhostMuted,
+                ButtonVariant::Neutral,
                 close_dialog,
             ))
-            .child(text_button(
+            .child(form_text_button(
                 if editing {
                     "Save changes"
                 } else {
@@ -2316,7 +2347,7 @@ fn calendar_event_dialog(
                 },
                 "save-event-editor",
                 kit,
-                ButtonVariant::Submit,
+                ButtonVariant::Neutral,
                 |s: &mut AppState| s.save_calendar_event_form(),
             )),
     );
@@ -2327,7 +2358,7 @@ fn calendar_event_dialog(
             stick_bottom: false,
         }))
         .child(footer);
-    dialog_frame("event-dialog", title, 560.0, theme, kit, body)
+    dialog_frame("event-dialog", title, 540.0, theme, kit, body)
 }
 
 fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
@@ -2397,7 +2428,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
         return dialog_frame(
             "connect-dialog",
             "Connect account",
-            480.0,
+            540.0,
             theme,
             kit,
             chooser,
@@ -2416,7 +2447,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
     let mut body = col()
         .key("connect-body")
         .w_full()
-        .gap(10.0)
+        .gap(16.0)
         .child(input_field(
             &form.email,
             if form.provider == Provider::Gmail {
@@ -2626,11 +2657,11 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
     }
 
     let cancel_button = if form.pending && form.provider == Provider::Gmail {
-        text_button(
+        form_text_button(
             "Stop sign-in",
             "connect-cancel",
             kit,
-            ButtonVariant::GhostMuted,
+            ButtonVariant::Neutral,
             |s: &mut AppState| {
                 s.pending_commands.push(BackendCommand::CancelGmailOAuth);
                 s.connect_form.error = None;
@@ -2638,21 +2669,15 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
             },
         )
     } else {
-        text_button(
+        form_text_button(
             "Cancel",
             "connect-cancel",
             kit,
-            ButtonVariant::GhostMuted,
+            ButtonVariant::Neutral,
             close_dialog,
         )
     };
-    let actions = row()
-        .key("connect-actions")
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .px(14.0)
-        .pb(14.0)
+    let actions = form_actions_row("connect-actions", theme)
         .child(
             text(if state.linux_local_key_fallback {
                 "Stored on this computer with a local key (file permissions only, weaker than system encryption)."
@@ -2666,11 +2691,11 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
             .grow(1.0),
         )
         .child(spacer())
-        .child(text_button_maybe_disabled(
+        .child(form_text_button_maybe_disabled(
             "Back",
             "connect-back",
             kit,
-            ButtonVariant::GhostMuted,
+            ButtonVariant::Neutral,
             form.pending,
             |s: &mut AppState| {
                 s.connect_form.error = None;
@@ -2692,7 +2717,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
             },
             "connect-submit",
             kit,
-            ButtonVariant::Submit,
+            ButtonVariant::Neutral,
             form.pending,
             connect_account,
         ));
@@ -2706,7 +2731,7 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
     dialog_frame(
         "connect-dialog",
         provider_name(form.provider),
-        520.0,
+        540.0,
         theme,
         kit,
         body,
@@ -2929,7 +2954,7 @@ fn shortcuts_dialog(theme: &Emc2Theme, kit: &Kit) -> El {
     dialog_frame(
         "shortcuts-dialog",
         "Keyboard shortcuts",
-        620.0,
+        540.0,
         theme,
         kit,
         body,
@@ -3007,7 +3032,7 @@ fn unsubscribe_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &
         Some(Unsubscribe::Link { .. }) => "Confirm destination",
         _ => "Confirm",
     })
-    .variant(ButtonVariant::Submit)
+    .variant(ButtonVariant::Neutral)
     .control_size(ControlSize::Regular);
     if !can_confirm {
         confirm = confirm.state(State::Disabled);
@@ -3015,7 +3040,10 @@ fn unsubscribe_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &
     let confirm = confirm
         .on_press(move |s: &mut AppState| confirm_unsubscribe(s, &mail_id_owned))
         .build(kit)
-        .key("unsubscribe-confirm");
+        .key("unsubscribe-confirm")
+        .h(38.0)
+        .px(14.0)
+        .radius(RADIUS_CONTROL);
     let reveal_control = if state.privacy_mode
         && !revealed
         && valid_destination
@@ -3075,13 +3103,8 @@ fn unsubscribe_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &
                 .w_full(),
         )
         .child(
-            row()
-                .key("unsubscribe-actions")
-                .w_full()
-                .justify_end()
-                .center_y()
-                .gap(6.0)
-                .child(text_button("Cancel", "unsubscribe-cancel", kit, ButtonVariant::GhostMuted, close_dialog))
+            form_actions_row("unsubscribe-actions", theme)
+                .child(form_text_button("Cancel", "unsubscribe-cancel", kit, ButtonVariant::Neutral, close_dialog))
                 .child(confirm),
         );
     dialog_frame(
@@ -3444,7 +3467,10 @@ fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme,
             close_dialog(s);
         })
         .build(kit)
-        .key("trash-confirm");
+        .key("trash-confirm")
+        .h(38.0)
+        .px(14.0)
+        .radius(RADIUS_CONTROL);
     let mut body = col()
         .key("trash-confirmation-body")
         .w_full()
@@ -3452,8 +3478,12 @@ fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme,
         .child(
             text("Move this email to your provider’s Trash? It will be removed from this inbox. This does not permanently delete it.")
                 .key("trash-confirmation-copy")
-                .font(kit.ty.ui)
-                .color(theme.text)
+                .font(TextStyle {
+                    size: theme.scaled(12.0),
+                    line_height: theme.scaled(20.4),
+                    ..kit.ty.text_xsmall
+                })
+                .color(theme.text_secondary)
                 .wrap()
                 .w_full(),
         );
@@ -3468,17 +3498,12 @@ fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme,
         );
     }
     body = body.child(
-        row()
-            .key("trash-actions")
-            .w_full()
-            .justify_end()
-            .center_y()
-            .gap(6.0)
-            .child(text_button(
+        form_actions_row("trash-actions", theme)
+            .child(form_text_button(
                 "Cancel",
                 "trash-cancel",
                 kit,
-                ButtonVariant::GhostMuted,
+                ButtonVariant::Neutral,
                 close_dialog,
             ))
             .child(confirm),
@@ -3486,7 +3511,7 @@ fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme,
     dialog_frame(
         "trash-confirmation-dialog",
         "Move to Trash",
-        420.0,
+        540.0,
         theme,
         kit,
         body,
@@ -3854,23 +3879,19 @@ fn disconnect_dialog(account_id: &str, state: &AppState, theme: &Emc2Theme, kit:
                 .wrap(),
         )
         .child(
-            row()
-                .key("disconnect-dialog-actions")
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .child(text_button(
+            form_actions_row("disconnect-dialog-actions", theme)
+                .child(form_text_button(
                     "Cancel",
                     "cancel-disconnect-account",
                     kit,
-                    ButtonVariant::GhostMuted,
+                    ButtonVariant::Neutral,
                     close_dialog,
                 ))
-                .child(text_button(
+                .child(form_text_button(
                     "OK",
                     "confirm-disconnect-account",
                     kit,
-                    ButtonVariant::Submit,
+                    ButtonVariant::Neutral,
                     move |s: &mut AppState| {
                         s.pending_commands
                             .push(BackendCommand::RemoveAccount(remove_id.clone()));
@@ -3893,7 +3914,7 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
         return dialog_frame(
             "gmail-labels-dialog",
             "Gmail labels",
-            480.0,
+            540.0,
             theme,
             kit,
             col().child(
@@ -3975,11 +3996,11 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
             .w_full()
             .center_y()
             .child(rune::spacer())
-            .child(text_button(
+            .child(form_text_button(
                 "Save labels",
                 "save-gmail-labels",
                 kit,
-                ButtonVariant::Submit,
+                ButtonVariant::Neutral,
                 move |s: &mut AppState| {
                     let selected = GMAIL_LABEL_SELECTIONS
                         .with(|selections| selections.borrow().get(&save_mail_id).cloned())
@@ -3997,7 +4018,7 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
     dialog_frame(
         "gmail-labels-dialog",
         "Gmail labels",
-        480.0,
+        540.0,
         theme,
         kit,
         body,
@@ -4066,11 +4087,15 @@ fn saved_view_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     if state.privacy_mode {
         input = input.secure().revealed(false);
     }
-    let mut body = col().key("saved-view-editor-body").w_full().gap(12.0);
+    let mut body = col().key("saved-view-editor-body").w_full().gap(16.0);
     if deleting {
         body = body.child(
             text("Delete this saved view? Cached mail and drafts stay on this device.")
-                .font(kit.ty.ui)
+                .font(TextStyle {
+                    size: theme.scaled(12.0),
+                    line_height: theme.scaled(20.4),
+                    ..kit.ty.text_xsmall
+                })
                 .color(theme.text_secondary)
                 .wrap(),
         );
@@ -4078,34 +4103,36 @@ fn saved_view_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         body = body.child(input.build(kit).key("saved-view-name-input"));
     }
     body = body.child(
-        row()
-            .key("saved-view-actions")
-            .w_full()
-            .justify_end()
-            .gap(8.0)
+        form_actions_row("saved-view-actions", theme)
             .child(
                 Button::new("Cancel")
-                    .variant(ButtonVariant::Outline)
+                    .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Regular)
                     .on_press(close_dialog)
                     .build(kit)
-                    .key("saved-view-cancel"),
+                    .key("saved-view-cancel")
+                    .h(38.0)
+                    .px(14.0)
+                    .radius(RADIUS_CONTROL),
             )
             .child(
                 Button::new(submit_label)
                     .variant(if deleting {
                         ButtonVariant::Danger
                     } else {
-                        ButtonVariant::Submit
+                        ButtonVariant::Neutral
                     })
                     .control_size(ControlSize::Regular)
                     .disabled(!valid)
                     .on_press(submit_saved_view_edit)
                     .build(kit)
-                    .key("saved-view-submit"),
+                    .key("saved-view-submit")
+                    .h(38.0)
+                    .px(14.0)
+                    .radius(RADIUS_CONTROL),
             ),
     );
-    dialog_frame("saved-view-dialog", title, 430.0, theme, kit, body)
+    dialog_frame("saved-view-dialog", title, 540.0, theme, kit, body)
 }
 
 fn delete_contact_dialog(contact_id: &str, theme: &Emc2Theme, kit: &Kit) -> El {
