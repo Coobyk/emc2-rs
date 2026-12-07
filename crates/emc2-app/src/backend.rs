@@ -1149,6 +1149,9 @@ impl BackendBridge {
                         provider_search_cancel: None,
                         imap_watch: ImapWatchManager::new(),
                         gmail_watch: GmailWatchManager::new(),
+                        maintenance_next_attempt: std::time::Instant::now(),
+                        maintenance_failures: 0,
+                        last_mail_work_completed: std::time::Instant::now(),
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -1166,11 +1169,15 @@ impl BackendBridge {
                         worker.sync_accounts(unsynced_accounts).await;
                     }
                     worker.reconcile_imap_watches();
+                    let mut maintenance_probe = tokio::time::interval(Duration::from_secs(5 * 60));
+                    maintenance_probe
+                        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         tokio::select! {
                             command = command_rx.recv() => {
                                 let Some(command) = command else { break };
                                 worker.handle_command(command).await;
+                                worker.last_mail_work_completed = std::time::Instant::now();
                             }
                             heartbeat = outbox_heartbeats.changed() => {
                                 if heartbeat.is_err() {
@@ -1178,6 +1185,9 @@ impl BackendBridge {
                                 }
                                 let heartbeat = *outbox_heartbeats.borrow();
                                 worker.process_outbox_tick(heartbeat).await;
+                            }
+                            _ = maintenance_probe.tick() => {
+                                worker.probe_storage_maintenance(command_rx.len());
                             }
                         }
                     }
@@ -1923,6 +1933,41 @@ struct BackendWorker {
     provider_search_cancel: Option<(u64, Arc<AtomicBool>)>,
     imap_watch: ImapWatchManager,
     gmail_watch: GmailWatchManager,
+    maintenance_next_attempt: std::time::Instant,
+    maintenance_failures: u32,
+    last_mail_work_completed: std::time::Instant,
+}
+
+fn storage_needs_vacuum(stats: &emc2_store::StorageStats) -> bool {
+    stats.free_bytes() >= 16 * 1024 * 1024 && stats.free_pages * 5 >= stats.page_count
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::storage_needs_vacuum;
+    use emc2_store::StorageStats;
+
+    fn stats(page_count: u64, free_pages: u64, page_size: u64) -> StorageStats {
+        StorageStats {
+            page_count,
+            free_pages,
+            page_size,
+        }
+    }
+
+    #[test]
+    fn vacuum_threshold_matches_electron_freelist_rule() {
+        // Needs both 16 MiB free and a 20% freelist share.
+        assert!(storage_needs_vacuum(&stats(5 * 4096, 4096, 4096)));
+        assert!(
+            !storage_needs_vacuum(&stats(100 * 4096, 4096, 4096)),
+            "below the 20 percent share"
+        );
+        assert!(
+            !storage_needs_vacuum(&stats(5 * 4096, 1024, 4096)),
+            "below the 16 MiB free threshold"
+        );
+    }
 }
 
 impl BackendWorker {
@@ -5699,6 +5744,62 @@ impl BackendWorker {
                     Ok(())
                 });
                 finish(Err(format!("Google Calendar sync failed. {error}")));
+            }
+        }
+    }
+
+    /// Automatic storage maintenance probe, mirroring the Electron
+    /// `StorageMaintenance` scheduling: every five minutes, only while the
+    /// backend has been idle for a minute, inventory cleanup is due every 24
+    /// hours and VACUUM only when the freelist justifies it. Success cools
+    /// down for six hours; failures back off from thirty minutes, doubling
+    /// capped at the cooldown.
+    fn probe_storage_maintenance(&mut self, queued_commands: usize) {
+        let now = std::time::Instant::now();
+        if now < self.maintenance_next_attempt {
+            return;
+        }
+        if queued_commands > 0
+            || !self.attachment_downloads.is_empty()
+            || !self.conversation_expansions.is_empty()
+            || self.provider_search_cancel.is_some()
+        {
+            return;
+        }
+        if now.duration_since(self.last_mail_work_completed) < Duration::from_secs(60) {
+            return;
+        }
+        let stats = match self.store.storage_stats() {
+            Ok(stats) => stats,
+            Err(_) => return,
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let last_inventory_at = self
+            .store
+            .get_record::<emc2_store::MaintenanceState>("maintenance", "state")
+            .ok()
+            .flatten()
+            .map(|state| state.last_inventory_at);
+        let cleanup_orphans = match last_inventory_at {
+            None => true,
+            Some(at) => now_ms < at || now_ms - at >= 24 * 60 * 60 * 1000,
+        };
+        let needs_vacuum = storage_needs_vacuum(&stats);
+        if !cleanup_orphans && !needs_vacuum {
+            return;
+        }
+        match self.store.compact_store(needs_vacuum) {
+            Ok(_) => {
+                self.maintenance_failures = 0;
+                self.maintenance_next_attempt = now + Duration::from_secs(6 * 60 * 60);
+            }
+            Err(error) => {
+                let backoff =
+                    Duration::from_secs(30 * 60 * 2u64.pow(self.maintenance_failures.min(4)))
+                        .min(Duration::from_secs(6 * 60 * 60));
+                self.maintenance_next_attempt = now + backoff;
+                self.maintenance_failures = self.maintenance_failures.saturating_add(1).min(4);
+                eprintln!("automatic storage maintenance failed: {error}");
             }
         }
     }
