@@ -36,6 +36,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, watch};
 use tokio::task::AbortHandle;
 
+use crate::imap_watch::{GmailWatchManager, ImapWatchManager};
 use crate::state::{
     AgentGrantSummary, AiSortStatus, AppState, BackendCommand, BackupPreviewState, BulkMailAction,
     OAuthClientInput, ToastKind,
@@ -1146,6 +1147,8 @@ impl BackendBridge {
                         attachment_downloads: BTreeMap::new(),
                         conversation_expansions: BTreeSet::new(),
                         provider_search_cancel: None,
+                        imap_watch: ImapWatchManager::new(),
+                        gmail_watch: GmailWatchManager::new(),
                     };
                     worker.recover_outbox_on_restart();
                     worker.restore_mcp().await;
@@ -1162,6 +1165,7 @@ impl BackendBridge {
                     if !unsynced_accounts.is_empty() {
                         worker.sync_accounts(unsynced_accounts).await;
                     }
+                    worker.reconcile_imap_watches();
                     loop {
                         tokio::select! {
                             command = command_rx.recv() => {
@@ -1917,6 +1921,8 @@ struct BackendWorker {
     attachment_downloads: BTreeMap<String, watch::Sender<bool>>,
     conversation_expansions: BTreeSet<String>,
     provider_search_cancel: Option<(u64, Arc<AtomicBool>)>,
+    imap_watch: ImapWatchManager,
+    gmail_watch: GmailWatchManager,
 }
 
 impl BackendWorker {
@@ -2552,6 +2558,7 @@ impl BackendWorker {
                     smtp_port, oauth,
                 )
                 .await;
+                self.reconcile_imap_watches();
                 return;
             }
             BackendCommand::ConnectGoogleCalendar(account_id) => {
@@ -2623,7 +2630,11 @@ impl BackendWorker {
                 self.cancel_gmail_oauth();
                 Ok(())
             }
-            BackendCommand::RemoveAccount(id) => self.remove_account(&id),
+            BackendCommand::RemoveAccount(id) => {
+                let result = self.remove_account(&id);
+                self.reconcile_imap_watches();
+                result
+            }
             BackendCommand::SyncAccount(id) => {
                 self.sync_accounts(vec![id]).await;
                 return;
@@ -5690,6 +5701,13 @@ impl BackendWorker {
                 finish(Err(format!("Google Calendar sync failed. {error}")));
             }
         }
+    }
+
+    fn reconcile_imap_watches(&mut self) {
+        let accounts = self.store.list_accounts().unwrap_or_default();
+        self.imap_watch.reconcile(&accounts, &self.commands);
+        self.gmail_watch
+            .reconcile(&accounts, &self.commands, &self.store);
     }
 
     fn remove_account(&mut self, id: &str) -> Result<(), BackendError> {

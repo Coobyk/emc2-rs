@@ -6,6 +6,7 @@ pub mod datetime_picker;
 pub mod dialogs;
 pub mod downloads;
 pub mod icons;
+pub mod imap_watch;
 pub mod mail_list;
 mod notifications;
 mod provider_marks;

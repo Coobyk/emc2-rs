@@ -14,6 +14,10 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- IMAP inboxes now sync event-driven: each eligible account holds an IDLE watch connection that only examines INBOX, debounces change wakeups for 100ms and retries broken connections with the Electron backoff schedule (1s doubling, capped at 30s, five retries with bounded recovery through reconcile).
+- Gmail mailboxes now poll the cheap `historyId` profile revision every 15s (doubling backoff capped at 5 minutes) and only run a full sync when the revision changes; the marker never advances on a failed or partial sync, so no change can be silently missed.
+- IMAP IDLE watch is harness-verified end to end over the wire protocol: EXAMINE INBOX, `+ idling`, untagged EXISTS wakeup, DONE termination.
+
 - Provider-backed older-mail search is harness-verified over the wire: exact UID SEARCH query shapes reach every declared archive/Sent role and envelope identity reads deduplicate hits.
 
 - Mail-row quick-action labels now match the original exactly: "Mark as read"/"Mark as unread", "Move to Trash", "Pin email"/"Unpin email" and the lowercase "Return to inbox".

@@ -1072,6 +1072,22 @@ impl std::io::Write for ImapStream {
     }
 }
 
+impl imap::extensions::idle::SetReadTimeout for ImapStream {
+    fn set_read_timeout(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> imap::error::Result<()> {
+        match self {
+            Self::Tls(stream, _) => {
+                std::net::TcpStream::set_read_timeout(stream.get_ref(), timeout)
+                    .map_err(imap::error::Error::Io)
+            }
+            Self::Plain(stream, _) => std::net::TcpStream::set_read_timeout(stream, timeout)
+                .map_err(imap::error::Error::Io),
+        }
+    }
+}
+
 // Loopback plaintext exists only for the in-process protocol harness. It is
 // armed either by the explicit environment opt-in or, in tests, through the
 // crate-private static; it can never apply to a remote host.
@@ -1260,6 +1276,76 @@ fn mailbox_for_operation(mail: &Mail, fallback: &str) -> String {
         .as_ref()
         .map(|mailbox| mailbox.path.clone())
         .unwrap_or_else(|| fallback.into())
+}
+
+/// Connect, examine INBOX and wait for one IMAP IDLE wakeup.
+///
+/// Mirrors the Electron `ImapWatch` connection: the watch connection never
+/// fetches, it only reports that something in INBOX changed so the ordinary
+/// sync path can run. Returns `Ok(())` when the server reported activity or
+/// closed the idle cleanly; any transport error means the watch connection is
+/// dead and must be re-established by the caller.
+#[cfg(test)]
+pub(crate) fn imap_inbox_idle_once(account: &StoredAccount) -> MailResult<()> {
+    match imap_inbox_idle_watch(account, None)? {
+        ImapIdleOutcome::Changed | ImapIdleOutcome::Stopped => Ok(()),
+    }
+}
+
+/// The result of one interruptible INBOX watch connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImapIdleOutcome {
+    /// The server reported activity in INBOX.
+    Changed,
+    /// The caller's stop flag was set between idle slices.
+    Stopped,
+}
+
+/// Connect, examine INBOX and wait for IMAP IDLE activity, re-entering IDLE
+/// in bounded slices so a stop flag stays observable.
+///
+/// Mirrors the Electron `ImapWatch` connection: the watch connection never
+/// fetches, it only reports that something in INBOX changed so the ordinary
+/// sync path can run. Returns `Err` when the watch connection is dead and must
+/// be re-established by the caller.
+pub fn imap_inbox_idle_watch(
+    account: &StoredAccount,
+    stop: Option<&AtomicBool>,
+) -> MailResult<ImapIdleOutcome> {
+    let stopped = |stop: Option<&AtomicBool>| stop.is_some_and(|flag| flag.load(Ordering::SeqCst));
+    if stopped(stop) {
+        return Ok(ImapIdleOutcome::Stopped);
+    }
+    let (mut session, _) = imap_session(account)?;
+    session.examine("INBOX").map_err(MailError::transport)?;
+    let result = (|| {
+        loop {
+            if stopped(stop) {
+                return Ok(ImapIdleOutcome::Stopped);
+            }
+            let outcome = session
+                .idle()
+                .and_then(|idle| idle.wait_with_timeout(std::time::Duration::from_secs(60)));
+            match outcome {
+                Ok(imap::extensions::idle::WaitOutcome::MailboxChanged) => {
+                    return Ok(ImapIdleOutcome::Changed);
+                }
+                Ok(imap::extensions::idle::WaitOutcome::TimedOut) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+    let logout_result = session.logout();
+    match result {
+        Ok(outcome) => {
+            logout_result.map_err(MailError::transport)?;
+            Ok(outcome)
+        }
+        Err(error) => Err(match error {
+            imap::error::Error::Io(io) => MailError::transport(io),
+            other => MailError::transport(other),
+        }),
+    }
 }
 
 fn validate_uid(mailbox: &imap::types::Mailbox, mail: &Mail) -> MailResult<u32> {
@@ -4451,6 +4537,40 @@ impl GmailTransport {
     }
 }
 impl GmailTransport {
+    /// Read the cheap Gmail mailbox revision marker used by the installed-app
+    /// watcher. Full sync only runs when this value changes.
+    pub async fn gmail_history_id(&self, account: &StoredAccount) -> MailResult<String> {
+        #[derive(Deserialize)]
+        struct GmailProfileRevision {
+            #[serde(rename = "historyId")]
+            history_id: Option<String>,
+        }
+        let token = self.access_token(account).await?;
+        let response = self
+            .client
+            .get(
+                self.endpoints
+                    .gmail_url("gmail/v1/users/me/profile?fields=historyId"),
+            )
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(MailError::transport)?;
+        if !response.status().is_success() {
+            return Err(Self::api_error(response.status(), "revision read"));
+        }
+        let profile: GmailProfileRevision = response.json().await.map_err(MailError::transport)?;
+        let id = profile.history_id.ok_or_else(|| {
+            MailError::Unavailable("Gmail did not return a mailbox revision.".into())
+        })?;
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(MailError::Unavailable(
+                "Gmail did not return a mailbox revision.".into(),
+            ));
+        }
+        Ok(id)
+    }
+
     async fn fetch_thread_with_token(
         &self,
         token: &str,
@@ -6021,6 +6141,25 @@ pub(crate) mod test_imap {
                     };
                     write_line(&mut writer, &format!("{tag} OK [{mode}] {verb} completed"));
                 }
+                "IDLE" => {
+                    write_line(&mut writer, "+ idling");
+                    let mut exists_writer = writer.try_clone().expect("clone");
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        let _ = std::io::Write::write_all(&mut exists_writer, b"* 2 EXISTS\r\n");
+                        let _ = std::io::Write::flush(&mut exists_writer);
+                    });
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim_end().eq_ignore_ascii_case("DONE") {
+                            break;
+                        }
+                    }
+                    write_line(&mut writer, &format!("{tag} OK IDLE completed"));
+                }
                 "LIST" | "LSUB" => {
                     for (attribute, name) in mailboxes {
                         write_line(
@@ -7486,11 +7625,42 @@ mod tests {
         );
         let fetched = commands
             .iter()
-            .filter(|line| line.to_ascii_uppercase().contains("UID FETCH")
-                && line.contains("ENVELOPE"))
+            .filter(|line| {
+                line.to_ascii_uppercase().contains("UID FETCH") && line.contains("ENVELOPE")
+            })
             .count();
         assert!(fetched >= 1, "search hits are read back: {commands:?}");
         let _ = outcome;
+    }
+
+    #[tokio::test]
+    async fn imap_idle_watch_wakes_on_exists_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[("\\HasNoChildren", "INBOX")]);
+        let account = imap_loopback_account(harness.port);
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || imap_inbox_idle_once(&account))
+            .await
+            .expect("join");
+        assert!(result.is_ok(), "idle wakeup succeeds: {result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the EXISTS wakeup ends the idle promptly"
+        );
+        let commands = harness.commands();
+        assert!(
+            commands
+                .iter()
+                .any(|line| line.to_ascii_uppercase().ends_with(" IDLE")),
+            "the watch connection enters IDLE: {commands:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|line| line.to_ascii_uppercase().contains("EXAMINE")),
+            "the watch connection only examines INBOX: {commands:?}"
+        );
     }
 
     #[tokio::test]
