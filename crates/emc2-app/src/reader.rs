@@ -984,6 +984,10 @@ fn select_for_actions(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
     let id = mail.id.clone();
     text("Select for actions")
         .key(format!("conversation-select-{id}"))
+        // Electron reserves the link footprint with asymmetric padding (20px
+        // fade inset left, 6px right) so the collapsed time never collides.
+        .pl(20.0)
+        .pr(6.0)
         .role("button")
         .label(format!(
             "Select message from {} for actions",
