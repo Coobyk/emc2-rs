@@ -384,7 +384,7 @@ pub fn view_toolbar(
     let placeholder = if state.privacy_mode {
         "Search (hidden while privacy is on)"
     } else {
-        "Search cached mail and saved drafts"
+        "Search all mail"
     };
     let input = text_input(&state.search_edit, input_style)
         .key("toolbar-search")

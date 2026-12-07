@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Search placeholder copy matches the original exactly ("Search all mail"). Backend-interlock documentation now records that the strictly sequential worker supersedes the Electron `runMailWork` ordering and snapshot-revision guards architecturally.
+
 - Mail-list empty states now use the exact original copy and structure: per-view titles ("No cached Sent mail", "No snoozed mail", "No emails handled yet", "No archived mail", "Nothing in {tab}"), the designed "{tab} is clear" inbox moment, the exact handled explanation, "No accounts connected", "No matching mail" with "Reset filters and sort", and a "Syncing" disabled state on the sync action.
 
 - Comfortable-density card rows in the split mail list now match the original 100px three-line structure with separate subject and preview lines instead of a compressed combined row; compact density keeps the single-line 48px form.
