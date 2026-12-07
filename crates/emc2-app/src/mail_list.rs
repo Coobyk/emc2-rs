@@ -2151,69 +2151,70 @@ fn load_error_state(theme: &Emc2Theme, kit: &Kit, error: &str) -> El {
 
 fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState, kit: &Kit) -> El {
     let searching = !state.search_edit.text.trim().is_empty();
-    let (glyph, heading, explanation) = match view {
-        MailView::Handled => (
-            &icons::CHECK,
-            "Nothing handled yet",
-            "Handled mail appears here as a local, reversible record. Use it when a message needs no more work; archiving still keeps Done mail out of the inbox without deleting it.",
-        ),
-        MailView::Inbox if searching => (
-            &icons::INBOX,
-            "No matching mail",
-            "Try fewer words, check the spelling, or reset filters to search across every cached message.",
-        ),
-        MailView::Inbox => (
-            &icons::INBOX,
-            "This tab is clear",
-            "New incoming mail for this category will appear here. Other inbox categories stay available above.",
-        ),
-        MailView::Sent => (
-            &icons::SENT,
-            "No sent mail",
-            "Messages you send from Emc² will appear here after delivery.",
-        ),
-        MailView::Snoozed => (
-            &icons::SNOOZED,
-            "Nothing snoozed",
-            "Snoozed messages wait here locally and return to the inbox when their time comes.",
-        ),
-        MailView::Archive => (
-            &icons::ARCHIVE,
-            "Archive is empty",
-            "Archived mail is out of the inbox but still searchable here. Emc² archives mail and never uses Done to delete it.",
-        ),
-        MailView::Trash => (
-            &icons::TRASH,
-            "Trash is empty",
-            "Deleted conversations from connected mailboxes will appear here.",
-        ),
-        MailView::AllCached => (
-            &icons::ALL_MAIL,
-            "No cached mail",
-            "Connect an account or broaden the current filters to see cached mail.",
-        ),
-        MailView::Drafts => (
-            &icons::DRAFTS,
-            "No drafts",
-            "Saved drafts will appear here until you send or delete them.",
-        ),
-        MailView::Scheduled => (
-            &icons::SCHEDULED,
-            "Nothing scheduled",
-            "Messages scheduled for later delivery will wait here.",
-        ),
-    };
-
     let filters_active = state.account_filter.is_some()
         || state.label_filter.is_some()
         || state.read_filter != ReadFilter::All
         || state.relevance_filter != RelevanceFilter::All
         || state.mail_sort != MailSort::Newest;
+    let filtered = searching || filters_active;
+    let has_accounts = !state.accounts.is_empty();
+    let search_pending = searching && state.search_pending;
+
+    let tab_label = match state.inbox_tab {
+        InboxTab::Primary => "Primary",
+        InboxTab::Social => "Social",
+        InboxTab::Promotions => "Promotions",
+        InboxTab::Newsletters => "Newsletters",
+        InboxTab::Transactions => "Transactions",
+        InboxTab::Updates => "Updates",
+    };
+    let clear_inbox = view == MailView::Inbox && !filtered && !search_pending && has_accounts;
+    let title = if !has_accounts {
+        "No accounts connected".to_string()
+    } else if search_pending {
+        "Searching cached mail".to_string()
+    } else if filtered {
+        "No matching mail".to_string()
+    } else if clear_inbox {
+        format!("{tab_label} is clear")
+    } else {
+        match view {
+            MailView::Sent => "No cached Sent mail".to_string(),
+            MailView::AllCached => "No cached mail".to_string(),
+            MailView::Snoozed => "No snoozed mail".to_string(),
+            MailView::Handled => "No emails handled yet".to_string(),
+            MailView::Archive => "No archived mail".to_string(),
+            MailView::Inbox => format!("Nothing in {tab_label}"),
+            MailView::Trash => "Trash is empty".to_string(),
+            MailView::Drafts => "No drafts".to_string(),
+            MailView::Scheduled => "Nothing scheduled".to_string(),
+        }
+    };
+    let body = if has_accounts && !search_pending && !filtered && view == MailView::Handled {
+        Some(
+            "Mark an email handled when it no longer needs you. It leaves the Inbox only in Emc² and can return anytime.",
+        )
+    } else {
+        None
+    };
+
+    let glyph = match view {
+        MailView::Handled => &icons::CHECK,
+        MailView::Sent => &icons::SENT,
+        MailView::Snoozed => &icons::SNOOZED,
+        MailView::Archive => &icons::ARCHIVE,
+        MailView::Trash => &icons::TRASH,
+        MailView::AllCached => &icons::ALL_MAIL,
+        MailView::Drafts => &icons::DRAFTS,
+        MailView::Scheduled => &icons::SCHEDULED,
+        MailView::Inbox => &icons::INBOX,
+    };
+
     let mut actions = row().gap(8.0).center_y();
     let mut has_action = false;
-    if state.accounts.is_empty() {
+    if !has_accounts {
         actions = actions.child(
-            Button::new("Connect account")
+            Button::new("Connect an account")
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .on_press(|state: &mut AppState| {
@@ -2223,22 +2224,13 @@ fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState, kit: &Kit) -
         );
         has_action = true;
     }
-    if searching {
+    if has_accounts && !search_pending && filtered {
         actions = actions.child(
-            Button::new("Clear search")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|state: &mut AppState| state.clear_search())
-                .build(kit),
-        );
-        has_action = true;
-    }
-    if filters_active {
-        actions = actions.child(
-            Button::new("Reset filters")
+            Button::new("Reset filters and sort")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|state: &mut AppState| {
+                    state.clear_search();
                     state.account_filter = None;
                     state.label_filter = None;
                     state.read_filter = ReadFilter::All;
@@ -2249,16 +2241,13 @@ fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState, kit: &Kit) -
         );
         has_action = true;
     }
-    if !state.accounts.is_empty()
-        && matches!(
-            view,
-            MailView::AllCached | MailView::Archive | MailView::Inbox
-        )
-    {
+    if has_accounts && !search_pending && !filtered {
+        let syncing = state.syncing;
         actions = actions.child(
-            Button::new("Sync now")
+            Button::new(if syncing { "Syncing" } else { "Sync now" })
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
+                .disabled(syncing)
                 .on_press(|state: &mut AppState| {
                     state.pending_commands.push(BackendCommand::SyncAll);
                 })
@@ -2280,22 +2269,24 @@ fn empty_state(theme: &Emc2Theme, view: MailView, state: &AppState, kit: &Kit) -
                 .fill(theme.raised)
                 .center()
                 .child(icon(glyph, 28.0).color(theme.text_muted).a11y_hidden())
-                .label(heading),
+                .label(title.clone()),
         )
         .child(
-            text(heading)
+            text(title)
                 .font(TextStyle::new(17.0, 600.0))
                 .color(theme.text)
                 .align(rune::Align::Center),
         )
-        .child(
-            text(explanation)
+        .child(if let Some(body) = body {
+            text(body)
                 .font(TextStyle::new(13.5, 400.0).lh(20.0))
                 .color(theme.text_secondary)
                 .align(rune::Align::Center)
                 .max_w(440.0)
-                .wrap(),
-        )
+                .wrap()
+        } else {
+            el().h(0.0)
+        })
         .child(if has_action { actions } else { el().h(0.0) })
 }
 
