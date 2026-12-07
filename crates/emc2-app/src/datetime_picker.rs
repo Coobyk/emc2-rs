@@ -6,6 +6,36 @@ use crate::icons;
 use crate::state::{AppState, DateTimePickerKind, DateTimePickerState, DateTimePickerTarget};
 use crate::theme::Emc2Theme;
 
+/// Browser-native time controls follow the operating-system locale, which uses
+/// a 12-hour clock in a small set of locales (en-US, en-PH, en-CA informal,
+/// ar-SA and a few others). There is no portable Rust locale-time-format query,
+/// so detection inspects the standard POSIX locale variables for the known
+/// 12-hour territories; everywhere else keeps the 24-hour column.
+pub(crate) fn uses_12h_clock() -> bool {
+    let locale = ["LC_ALL", "LC_TIME", "LANG"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    const TWELVE_HOUR: [&str; 8] = [
+        "en_us", "en_ph", "en_ca", "ar_sa", "es_mx", "es_us", "en_in", "en_au",
+    ];
+    TWELVE_HOUR.iter().any(|tag| locale.starts_with(tag))
+}
+
+fn hour_label(hour: u32, twelve_hour: bool) -> String {
+    if !twelve_hour {
+        return format!("{hour:02}");
+    }
+    let meridiem = if hour < 12 { "AM" } else { "PM" };
+    let display = match hour % 12 {
+        0 => 12,
+        rest => rest,
+    };
+    format!("{display} {meridiem}")
+}
+
 pub fn button(target: DateTimePickerTarget, anchor_key: impl Into<String>, kit: &Kit) -> El {
     button_enabled(target, anchor_key, kit, true)
 }
@@ -253,10 +283,11 @@ fn time_panel(state: &AppState, theme: &Emc2Theme, kit: &Kit, picker: &DateTimeP
     });
     let slug = format!("{:?}", picker.target);
     let mut hours = col().key(format!("picker-hours-{slug}")).w(58.0).gap(1.0);
+    let twelve_hour = uses_12h_clock();
     for hour in 0..24 {
         let time = NaiveTime::from_hms_opt(hour, current.minute(), 0).expect("valid time");
         hours = hours.child(time_button(
-            format!("{hour:02}"),
+            hour_label(hour, twelve_hour),
             format!("picker-hour-{slug}-{hour}"),
             time,
             selected_time.is_some_and(|selected| selected.hour() == hour),
@@ -403,6 +434,24 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         rt.frame(0.016);
+    }
+
+    #[test]
+    fn hour_labels_cover_every_hour_once_in_both_clock_modes() {
+        for twelve_hour in [false, true] {
+            let labels: Vec<String> = (0..24).map(|hour| hour_label(hour, twelve_hour)).collect();
+            assert_eq!(labels.len(), 24);
+            let mut unique = labels.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), 24, "every hour needs a distinct label");
+        }
+        assert_eq!(hour_label(0, false), "00");
+        assert_eq!(hour_label(13, false), "13");
+        assert_eq!(hour_label(0, true), "12 AM");
+        assert_eq!(hour_label(12, true), "12 PM");
+        assert_eq!(hour_label(13, true), "1 PM");
+        assert_eq!(hour_label(11, true), "11 AM");
     }
 
     #[test]
