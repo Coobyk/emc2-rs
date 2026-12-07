@@ -5788,6 +5788,96 @@ impl AppState {
         }
     }
 
+    fn compose_scoped_action_allowed(action: InteractionAction) -> bool {
+        matches!(
+            action,
+            InteractionAction::Search
+                | InteractionAction::Privacy
+                | InteractionAction::Back
+                | InteractionAction::Forward
+                | InteractionAction::Settings
+                | InteractionAction::Help
+                | InteractionAction::Compose
+                | InteractionAction::Sidebar
+        )
+    }
+
+    fn run_compose_scoped_action(&mut self, action: InteractionAction) -> bool {
+        if !Self::compose_scoped_action_allowed(action) {
+            return true;
+        }
+        if matches!(
+            action,
+            InteractionAction::Back
+                | InteractionAction::Forward
+                | InteractionAction::Help
+                | InteractionAction::Compose
+        ) {
+            if self.compose_send_frozen() {
+                self.status_note =
+                    Some("The current send is being queued; its composer stays open.".into());
+                return true;
+            }
+            self.save_current_draft();
+            self.compose = None;
+            crate::compose::clear_composer_draft_delete_interaction();
+        }
+        self.run_interaction_action(action)
+    }
+
+    fn handle_compose_scoped_key(&mut self, key: Key, mods: Mods, now: i64) -> bool {
+        let text_character = match &key {
+            Key::Text(text) if text.chars().count() == 1 => text
+                .chars()
+                .next()
+                .map(|character| character.to_ascii_lowercase()),
+            _ => None,
+        };
+
+        if let Some(prefix) = self.pending_sequence_prefix.clone() {
+            self.pending_sequence_prefix = None;
+            self.sequence_started_ms = None;
+            for action in InteractionAction::ALL {
+                if Self::compose_scoped_action_allowed(action)
+                    && self
+                        .interaction
+                        .binding(action)
+                        .matches(&key, mods, Some(&prefix))
+                {
+                    return self.run_compose_scoped_action(action);
+                }
+            }
+            return text_character.is_some_and(|character| character.is_ascii_alphabetic());
+        }
+
+        if !mods.ctrl
+            && !mods.cmd
+            && !mods.alt
+            && !mods.logo
+            && !mods.shift
+            && let Some(character) = text_character
+        {
+            let prefix = character.to_string();
+            if InteractionAction::ALL.into_iter().any(|action| {
+                Self::compose_scoped_action_allowed(action)
+                    && self.interaction.binding(action).prefix.as_deref() == Some(prefix.as_str())
+            }) {
+                self.pending_sequence_prefix = Some(prefix);
+                self.sequence_started_ms = Some(now);
+                return true;
+            }
+        }
+
+        for action in InteractionAction::ALL {
+            if self.interaction.binding(action).prefix.is_none()
+                && self.interaction.binding(action).matches(&key, mods, None)
+            {
+                return self.run_compose_scoped_action(action);
+            }
+        }
+        false
+    }
+
     pub fn handle_key_shortcut(&mut self, key: Key, mods: Mods) -> bool {
         if !self.keyboard_shortcuts_enabled {
             return false;
@@ -5892,6 +5982,10 @@ impl AppState {
 
         if self.dialog.is_some() || self.any_text_input_focused() {
             return false;
+        }
+
+        if self.compose.is_some() {
+            return self.handle_compose_scoped_key(key, mods, now);
         }
 
         if command_character == Some('z')
@@ -7108,6 +7202,89 @@ mod tests {
         assert!(state.handle_key_shortcut(key_text("g"), Mods::default()));
         assert!(state.handle_key_shortcut(key_text("i"), Mods::default()));
         assert_eq!(state.route, NavRoute::Mail(MailView::Inbox));
+    }
+
+    #[test]
+    fn compose_keyboard_scope_matches_electron_allowed_actions() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.select_next_mail();
+        let id = state.cursor_mail_id.clone().expect("cursor");
+        let pinned = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .and_then(|mail| mail.pinned)
+            .unwrap_or(false);
+        state.open_new_compose();
+        state
+            .compose
+            .as_mut()
+            .expect("composer")
+            .body
+            .replace_text("first draft body");
+
+        assert!(state.handle_key_shortcut(key_text("s"), Mods::default()));
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == id)
+                .and_then(|mail| mail.pinned)
+                .unwrap_or(false),
+            pinned,
+            "mail mutation shortcuts stay blocked while composing"
+        );
+        assert!(state.compose.is_some());
+
+        let privacy = state.privacy_mode;
+        assert!(state.handle_key_shortcut(key_text("p"), Mods::default()));
+        assert_eq!(state.privacy_mode, !privacy);
+        assert!(
+            state.compose.is_some(),
+            "privacy does not close the composer"
+        );
+
+        assert!(state.handle_key_shortcut(key_text("c"), Mods::default()));
+        assert!(state.compose.is_some(), "compose opens a fresh composer");
+        assert_eq!(
+            state.compose.as_ref().expect("fresh composer").body.text,
+            ""
+        );
+        assert!(
+            state
+                .drafts
+                .iter()
+                .any(|draft| draft.body == "first draft body"),
+            "leaving the first composer saves its draft"
+        );
+
+        assert!(state.handle_key_shortcut(key_text("?"), Mods::default()));
+        assert!(matches!(state.dialog, Some(DialogKind::Shortcuts)));
+        assert!(
+            state.compose.is_none(),
+            "help saves and closes the composer"
+        );
+    }
+
+    #[test]
+    fn compose_keyboard_scope_keeps_editor_keys_and_custom_sequences() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        let privacy = state.privacy_mode;
+        state.compose.as_mut().expect("composer").subject.focused = true;
+        assert!(!state.handle_key_shortcut(key_text("p"), Mods::default()));
+        assert_eq!(state.privacy_mode, privacy);
+
+        state.compose.as_mut().expect("composer").subject.focused = false;
+        state.interaction.shortcuts.insert(
+            InteractionAction::Compose,
+            ShortcutBinding::sequence("x", "c"),
+        );
+        assert!(state.handle_key_shortcut(key_text("x"), Mods::default()));
+        assert_eq!(state.pending_sequence_prefix.as_deref(), Some("x"));
+        assert!(state.handle_key_shortcut(key_text("c"), Mods::default()));
+        assert!(state.compose.is_some());
     }
 
     #[test]

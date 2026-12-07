@@ -113,6 +113,10 @@ fn compose_interaction<T>(f: impl FnOnce(&ComposeInteraction) -> T) -> T {
     COMPOSE_INTERACTION.with(|state| f(&state.borrow()))
 }
 
+pub(crate) fn clear_composer_draft_delete_interaction() {
+    compose_interaction_update(|interaction| interaction.draft_delete = None);
+}
+
 fn compose_interaction_update(f: impl FnOnce(&mut ComposeInteraction)) {
     COMPOSE_INTERACTION.with(|state| f(&mut state.borrow_mut()));
 }

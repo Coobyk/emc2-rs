@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Composer keyboard shortcuts now follow Electron scoping: mail mutations stay blocked while composing, search/privacy/settings/sidebar remain available, and compose/help/history shortcuts save and close before continuing.
+
 - Composer footers now use the original Keep draft semantics, hide that control in the desktop floating window, and preserve viewport-clamped resize state across further drags.
 
 - The pop-out composer now has Electron-style edge and corner resizing with directional bounds, viewport clamping and immediate drag response.
