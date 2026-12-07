@@ -1322,6 +1322,20 @@ pub enum ToastKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum PendingUndoCompletion {
+    Pin { previous: Option<bool> },
+    Snooze { previous: Option<i64> },
+    Handled { previous: Option<MailHandled> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailErrorStyle {
+    Raw,
+    TrashProvider,
+    UndoUnconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum UndoAction {
     Pin {
         mail_id: String,
@@ -2165,6 +2179,8 @@ pub struct AppState {
     pub pending_reads: BTreeSet<(String, String)>,
     pub pending_mail_success_notices: BTreeMap<(String, String), String>,
     pub pending_mail_action_commands: BTreeMap<(String, String), BackendCommand>,
+    pub pending_mail_undo_specs: BTreeMap<(String, String), PendingUndoCompletion>,
+    pub pending_mail_error_styles: BTreeMap<(String, String), MailErrorStyle>,
     pub active_action_scopes: BTreeSet<ActionScope>,
     pub forward_preparation: Option<PendingForwardPreparation>,
     pub compose_generation: u64,
@@ -2412,6 +2428,8 @@ impl AppState {
             pending_reads: BTreeSet::new(),
             pending_mail_success_notices: BTreeMap::new(),
             pending_mail_action_commands: BTreeMap::new(),
+            pending_mail_undo_specs: BTreeMap::new(),
+            pending_mail_error_styles: BTreeMap::new(),
             active_action_scopes: BTreeSet::new(),
             forward_preparation: None,
             compose_generation: 0,
@@ -3776,9 +3794,10 @@ impl AppState {
     }
 
     fn reject_changed_mail_undo(&mut self) {
-        self.status_note = Some(
-            "Undo was not confirmed and was not retried. Refresh mail before acting again. Undo unavailable: email changed."
-                .into(),
+        self.push_toast(
+            "Undo was not confirmed and was not retried. Refresh mail before acting again. Undo unavailable: the email changed or this action is no longer current.",
+            ToastKind::Error,
+            None,
         );
     }
 
@@ -3866,6 +3885,33 @@ impl AppState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn submit_desired_mail_action(
+        &mut self,
+        desired: Mail,
+        success_notice: Option<&str>,
+        undo_spec: Option<PendingUndoCompletion>,
+        error_style: MailErrorStyle,
+    ) {
+        let key = (desired.id.clone(), desired.account_id.clone());
+        self.mail_mutations.insert(key.clone());
+        if let Some(success_notice) = success_notice {
+            self.pending_mail_success_notices
+                .insert(key.clone(), success_notice.to_string());
+        }
+        if let Some(undo_spec) = undo_spec {
+            self.pending_mail_undo_specs.insert(key.clone(), undo_spec);
+        }
+        if error_style != MailErrorStyle::Raw {
+            self.pending_mail_error_styles
+                .insert(key.clone(), error_style);
+        }
+        let command = BackendCommand::SaveMail(desired);
+        self.pending_mail_action_commands
+            .insert(key, command.clone());
+        self.pending_commands.push(command);
+    }
+
     fn submit_explicit_mail_action(
         &mut self,
         index: usize,
@@ -3902,43 +3948,28 @@ impl AppState {
         if self.mail_mutation_busy(id) {
             return;
         }
-        let now = self.now_ms();
-        let mut previous = None;
-        let mut changed = false;
-        let mut account_id = String::new();
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && mail.handled.is_none()
-            && !mail.archived
-            && !is_sent(mail)
-        {
-            account_id = mail.account_id.clone();
-            previous = mail.handled.clone();
-            mail.handled = Some(MailHandled {
-                at: now,
-                by: MailHandledBy::You,
-                agent_id: None,
-                agent_name: None,
-                reason: None,
-            });
-            changed = true;
-        }
-        if !changed {
+        let Some(index) = selection_key_index(&self.messages, id) else {
+            return;
+        };
+        let mail = &self.messages[index];
+        if mail.handled.is_some() || mail.archived || is_sent(mail) {
             return;
         }
-        let fingerprint = self
-            .mail_undo_fingerprint(id, &account_id)
-            .expect("changed mail remains present");
+        let now = self.now_ms();
+        let mut desired = self.messages[index].clone();
+        desired.handled = Some(MailHandled {
+            at: now,
+            by: MailHandledBy::You,
+            agent_id: None,
+            agent_name: None,
+            reason: None,
+        });
         self.selected_mail_ids.remove(id);
-        self.save_mail_command(id);
-        self.push_toast(
-            "Marked handled. It stays in your provider's Inbox.",
-            ToastKind::Success,
-            Some(UndoAction::Handled {
-                mail_id: id.to_string(),
-                account_id,
-                previous,
-                fingerprint,
-            }),
+        self.submit_desired_mail_action(
+            desired,
+            Some("Marked handled. It stays in your provider's Inbox."),
+            Some(PendingUndoCompletion::Handled { previous: None }),
+            MailErrorStyle::Raw,
         );
     }
 
@@ -3946,86 +3977,56 @@ impl AppState {
         if self.mail_mutation_busy(id) {
             return;
         }
-        let mut previous = None;
-        let mut changed = false;
-        let mut account_id = String::new();
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && mail.handled.is_some()
-        {
-            account_id = mail.account_id.clone();
-            previous = mail.handled.take();
-            changed = true;
-        }
-        if !changed {
+        let Some(index) = selection_key_index(&self.messages, id) else {
             return;
-        }
-        let fingerprint = self
-            .mail_undo_fingerprint(id, &account_id)
-            .expect("changed mail remains present");
-        self.save_mail_command(id);
-        self.push_toast(
-            "Email returned to inbox.",
-            ToastKind::Success,
-            Some(UndoAction::Handled {
-                mail_id: id.to_string(),
-                account_id,
-                previous,
-                fingerprint,
+        };
+        let Some(previous) = self.messages[index].handled.clone() else {
+            return;
+        };
+        let mut desired = self.messages[index].clone();
+        desired.handled = None;
+        self.submit_desired_mail_action(
+            desired,
+            Some("Email returned to inbox."),
+            Some(PendingUndoCompletion::Handled {
+                previous: Some(previous),
             }),
+            MailErrorStyle::Raw,
         );
     }
 
     pub fn toggle_unread(&mut self, id: &str) {
-        if self.mail_mutation_busy(id) {
+        let Some(unread) = self
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .map(|mail| mail.unread)
+        else {
             return;
-        }
-        let mut changed = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && !is_sent(mail)
-        {
-            mail.unread = !mail.unread;
-            changed = true;
-        }
-        if changed {
-            self.save_mail_command(id);
-        }
+        };
+        self.set_mail_unread(id, !unread);
     }
 
     pub fn toggle_pin(&mut self, id: &str) {
         if self.mail_mutation_busy(id) {
             return;
         }
-        let mut previous = None;
-        let mut pinned = false;
-        let mut changed = false;
-        let mut account_id = String::new();
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
-            account_id = mail.account_id.clone();
-            previous = mail.pinned;
-            pinned = !mail.pinned.unwrap_or(false);
-            mail.pinned = pinned.then_some(true);
-            changed = true;
-        }
-        if !changed {
+        let Some(index) = selection_key_index(&self.messages, id) else {
             return;
-        }
-        let fingerprint = self
-            .mail_undo_fingerprint(id, &account_id)
-            .expect("changed mail remains present");
-        self.save_mail_command(id);
-        self.push_toast(
-            if pinned {
+        };
+        let previous = self.messages[index].pinned;
+        let pinned = !previous.unwrap_or(false);
+        let mut desired = self.messages[index].clone();
+        desired.pinned = pinned.then_some(true);
+        self.submit_desired_mail_action(
+            desired,
+            Some(if pinned {
                 "Email pinned."
             } else {
                 "Email unpinned."
-            },
-            ToastKind::Success,
-            Some(UndoAction::Pin {
-                mail_id: id.to_string(),
-                account_id,
-                previous,
-                fingerprint,
             }),
+            Some(PendingUndoCompletion::Pin { previous }),
+            MailErrorStyle::Raw,
         );
     }
 
@@ -4033,39 +4034,25 @@ impl AppState {
         if self.mail_mutation_busy(id) {
             return;
         }
-        let mut previous = None;
-        let mut changed = false;
-        let mut account_id = String::new();
         let now = self.now_ms();
         if until_ms < now || until_ms > now + 366 * 86_400_000 {
             return;
         }
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && !mail.archived
-            && !is_sent(mail)
-        {
-            account_id = mail.account_id.clone();
-            previous = mail.snoozed_until;
-            mail.snoozed_until = Some(until_ms);
-            changed = true;
-        }
-        if !changed {
+        let Some(index) = selection_key_index(&self.messages, id) else {
+            return;
+        };
+        if self.messages[index].archived || is_sent(&self.messages[index]) {
             return;
         }
-        let fingerprint = self
-            .mail_undo_fingerprint(id, &account_id)
-            .expect("changed mail remains present");
+        let previous = self.messages[index].snoozed_until;
+        let mut desired = self.messages[index].clone();
+        desired.snoozed_until = Some(until_ms);
         self.selected_mail_ids.remove(id);
-        self.save_mail_command(id);
-        self.push_toast(
-            "Email snoozed.",
-            ToastKind::Success,
-            Some(UndoAction::Snooze {
-                mail_id: id.to_string(),
-                account_id,
-                previous,
-                fingerprint,
-            }),
+        self.submit_desired_mail_action(
+            desired,
+            Some("Email snoozed."),
+            Some(PendingUndoCompletion::Snooze { previous }),
+            MailErrorStyle::Raw,
         );
     }
 
@@ -4546,9 +4533,10 @@ impl AppState {
                 mail_id,
                 account_id,
                 ..
-            } => self
-                .mail_mutations
-                .contains(&(mail_id.clone(), account_id.clone())),
+            } => {
+                let _ = account_id;
+                self.mail_mutation_busy(mail_id)
+            }
             UndoAction::UndoSend { .. } => false,
         }
     }
@@ -4576,13 +4564,20 @@ impl AppState {
                     self.reject_changed_mail_undo();
                     return;
                 }
-                if let Some(mail) = self
+                if let Some(desired) = self
                     .messages
-                    .iter_mut()
+                    .iter()
                     .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+                    .cloned()
                 {
-                    mail.pinned = previous;
-                    self.save_mail_command(&mail_id);
+                    let mut desired = desired;
+                    desired.pinned = previous;
+                    self.submit_desired_mail_action(
+                        desired,
+                        Some("Local action undone."),
+                        None,
+                        MailErrorStyle::UndoUnconfirmed,
+                    );
                 }
             }
             UndoAction::Handled {
@@ -4595,13 +4590,20 @@ impl AppState {
                     self.reject_changed_mail_undo();
                     return;
                 }
-                if let Some(mail) = self
+                if let Some(desired) = self
                     .messages
-                    .iter_mut()
+                    .iter()
                     .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+                    .cloned()
                 {
-                    mail.handled = previous;
-                    self.save_mail_command(&mail_id);
+                    let mut desired = desired;
+                    desired.handled = previous;
+                    self.submit_desired_mail_action(
+                        desired,
+                        Some("Local action undone."),
+                        None,
+                        MailErrorStyle::UndoUnconfirmed,
+                    );
                 }
             }
             UndoAction::Snooze {
@@ -4614,13 +4616,20 @@ impl AppState {
                     self.reject_changed_mail_undo();
                     return;
                 }
-                if let Some(mail) = self
+                if let Some(desired) = self
                     .messages
-                    .iter_mut()
+                    .iter()
                     .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+                    .cloned()
                 {
-                    mail.snoozed_until = previous;
-                    self.save_mail_command(&mail_id);
+                    let mut desired = desired;
+                    desired.snoozed_until = previous;
+                    self.submit_desired_mail_action(
+                        desired,
+                        Some("Local action undone."),
+                        None,
+                        MailErrorStyle::UndoUnconfirmed,
+                    );
                 }
             }
             UndoAction::UndoSend { outbox_id, .. } => {
@@ -6612,32 +6621,21 @@ impl AppState {
         if self.mail_mutation_busy(mail_id) {
             return;
         }
-        let mut previous = None;
-        let mut changed = false;
-        let mut account_id = String::new();
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
-            && mail.snoozed_until.is_some()
-        {
-            account_id = mail.account_id.clone();
-            previous = mail.snoozed_until.take();
-            changed = true;
-        }
-        if !changed {
+        let Some(index) = selection_key_index(&self.messages, mail_id) else {
             return;
-        }
-        let fingerprint = self
-            .mail_undo_fingerprint(mail_id, &account_id)
-            .expect("changed mail remains present");
-        self.save_mail_command(mail_id);
-        self.push_toast(
-            "Email returned to inbox.",
-            ToastKind::Success,
-            Some(UndoAction::Snooze {
-                mail_id: mail_id.to_string(),
-                account_id,
-                previous,
-                fingerprint,
+        };
+        let Some(previous) = self.messages[index].snoozed_until else {
+            return;
+        };
+        let mut desired = self.messages[index].clone();
+        desired.snoozed_until = None;
+        self.submit_desired_mail_action(
+            desired,
+            Some("Email returned to inbox."),
+            Some(PendingUndoCompletion::Snooze {
+                previous: Some(previous),
             }),
+            MailErrorStyle::Raw,
         );
     }
 
@@ -7312,16 +7310,6 @@ impl AppState {
         }
     }
 
-    fn save_mail_command(&mut self, id: &str) {
-        if let Some(mail) =
-            selection_key_index(&self.messages, id).map(|index| self.messages[index].clone())
-        {
-            self.mail_mutations
-                .insert((mail.id.clone(), mail.account_id.clone()));
-            self.pending_commands.push(BackendCommand::SaveMail(mail));
-        }
-    }
-
     pub fn finish_opened_mail_read(
         &mut self,
         mail_id: &str,
@@ -7519,16 +7507,49 @@ impl AppState {
                 _ => {}
             }
         }
-        let success_notices = self
+        let completions = self
             .mail_mutations
             .iter()
-            .filter_map(|key| self.pending_mail_success_notices.remove(key))
+            .filter_map(|key| {
+                self.pending_mail_success_notices.remove(key).map(|notice| {
+                    (
+                        key.clone(),
+                        notice,
+                        self.pending_mail_undo_specs.remove(key),
+                    )
+                })
+            })
             .collect::<Vec<_>>();
-        for notice in success_notices {
-            self.push_toast(notice, ToastKind::Success, None);
+        for ((mail_id, account_id), notice, undo_spec) in completions {
+            let undo_action = undo_spec.and_then(|spec| {
+                let fingerprint = self.mail_undo_fingerprint(&mail_id, &account_id)?;
+                Some(match spec {
+                    PendingUndoCompletion::Pin { previous } => UndoAction::Pin {
+                        mail_id: mail_id.clone(),
+                        account_id: account_id.clone(),
+                        previous,
+                        fingerprint,
+                    },
+                    PendingUndoCompletion::Snooze { previous } => UndoAction::Snooze {
+                        mail_id: mail_id.clone(),
+                        account_id: account_id.clone(),
+                        previous,
+                        fingerprint,
+                    },
+                    PendingUndoCompletion::Handled { previous } => UndoAction::Handled {
+                        mail_id: mail_id.clone(),
+                        account_id: account_id.clone(),
+                        previous,
+                        fingerprint,
+                    },
+                })
+            });
+            self.push_toast(notice, ToastKind::Success, undo_action);
         }
         for key in self.mail_mutations.iter().cloned().collect::<Vec<_>>() {
             self.pending_mail_action_commands.remove(&key);
+            self.pending_mail_undo_specs.remove(&key);
+            self.pending_mail_error_styles.remove(&key);
         }
         self.mail_mutations.clear();
         self.pending_commands.retain(|command| {
@@ -8123,31 +8144,24 @@ mod tests {
         state.route = NavRoute::Mail(MailView::Inbox);
         state.inbox_tab = InboxTab::Primary;
         let id = first_visible_id(&state);
-        let account_id = state
-            .messages
-            .iter()
-            .find(|mail| mail.id == id)
-            .expect("visible mail")
-            .account_id
-            .clone();
         state.toggle_pin(&id);
+        state.finish_demo_mail_mutations();
         let toast = state
             .toasts
             .last()
-            .expect("pin produces an undo toast")
+            .expect("pin produces an undo toast after confirmation")
             .clone();
         assert!(matches!(toast.undo_action, Some(UndoAction::Pin { .. })));
 
+        let snooze_until = state.now_ms() + 3_600_000;
+        state.snooze_mail(&id, snooze_until);
         state.undo_toast(toast.id);
         assert!(
             state.toasts.iter().any(|current| current.id == toast.id),
             "a busy undo remains available instead of consuming its receipt"
         );
 
-        state.finish_demo_mail_mutation(&id, &account_id);
-        let snooze_until = state.now_ms() + 3_600_000;
-        state.snooze_mail(&id, snooze_until);
-        state.finish_demo_mail_mutation(&id, &account_id);
+        state.finish_demo_mail_mutations();
         state.undo_toast(toast.id);
 
         let mail = state
@@ -8158,10 +8172,16 @@ mod tests {
         assert_eq!(mail.pinned, Some(true));
         assert_eq!(mail.snoozed_until, Some(snooze_until));
         assert!(
-            state
-                .status_note
-                .as_deref()
-                .is_some_and(|note| note.contains("Undo unavailable: email changed."))
+            state.toasts.iter().any(|current| {
+                current.kind == ToastKind::Error
+                    && current.message.contains(
+                        "Undo was not confirmed and was not retried. Refresh mail before acting again."
+                    )
+                    && current.message.contains(
+                        "Undo unavailable: the email changed or this action is no longer current."
+                    )
+            }),
+            "conflict uses the exact Electron undo copy"
         );
         assert!(
             !state.toasts.iter().any(|current| current.id == toast.id),
@@ -8528,43 +8548,63 @@ mod tests {
     fn local_mail_actions_use_exact_success_copy_and_undo_receipts() {
         let mut state = AppState::demo();
         let id = state.messages[0].id.clone();
-        let account_id = state.messages[0].account_id.clone();
-        let finish = |state: &mut AppState| state.finish_demo_mail_mutation(&id, &account_id);
 
         state.toggle_pin(&id);
+        assert!(
+            state.toasts.is_empty(),
+            "pin is not optimistic and surfaces no toast before confirmation"
+        );
+        state.finish_demo_mail_mutations();
         let toast = state.toasts.last().expect("pin toast").clone();
         assert_eq!(toast.message, "Email pinned.");
         assert!(matches!(toast.undo_action, Some(UndoAction::Pin { .. })));
-        finish(&mut state);
+        assert_eq!(state.messages[0].pinned, Some(true));
         state.undo_toast(toast.id);
+        assert_eq!(
+            state.messages[0].pinned,
+            Some(true),
+            "undo is not optimistic"
+        );
+        state.finish_demo_mail_mutations();
         assert_eq!(state.messages[0].pinned, None);
-        finish(&mut state);
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|toast| toast.message == "Local action undone.")
+        );
 
         let snoozed_until = state.now_ms() + 60_000;
         state.snooze_mail(&id, snoozed_until);
-        let toast = state.toasts.last().expect("snooze toast").clone();
-        assert_eq!(toast.message, "Email snoozed.");
+        state.finish_demo_mail_mutations();
+        let toast = state
+            .toasts
+            .iter()
+            .rev()
+            .find(|toast| toast.message == "Email snoozed.")
+            .expect("snooze toast")
+            .clone();
         assert!(matches!(toast.undo_action, Some(UndoAction::Snooze { .. })));
-        finish(&mut state);
         state.undo_toast(toast.id);
+        state.finish_demo_mail_mutations();
         assert_eq!(state.messages[0].snoozed_until, None);
-        finish(&mut state);
 
         state.snooze_mail(&id, snoozed_until);
+        state.finish_demo_mail_mutations();
         state.toasts.clear();
-        finish(&mut state);
         state.unsnooze_mail(&id);
+        state.finish_demo_mail_mutations();
         let toast = state.toasts.last().expect("unsnooze toast").clone();
         assert_eq!(toast.message, "Email returned to inbox.");
-        finish(&mut state);
         state.undo_toast(toast.id);
+        state.finish_demo_mail_mutations();
         assert_eq!(state.messages[0].snoozed_until, Some(snoozed_until));
-        finish(&mut state);
         state.unsnooze_mail(&id);
+        state.finish_demo_mail_mutations();
         state.toasts.clear();
-        finish(&mut state);
 
         state.mark_handled(&id);
+        state.finish_demo_mail_mutations();
         let toast = state.toasts.last().expect("handled toast").clone();
         assert_eq!(
             toast.message,
@@ -8577,19 +8617,20 @@ mod tests {
                 .and_then(|h| h.reason.as_deref()),
             None
         );
-        finish(&mut state);
         state.undo_toast(toast.id);
+        state.finish_demo_mail_mutations();
         assert!(state.messages[0].handled.is_none());
-        finish(&mut state);
 
         state.mark_handled(&id);
+        state.finish_demo_mail_mutations();
         state.toasts.clear();
-        finish(&mut state);
         state.unhandle_mail(&id);
+        state.finish_demo_mail_mutations();
         let toast = state.toasts.last().expect("unhandled toast").clone();
         assert_eq!(toast.message, "Email returned to inbox.");
-        finish(&mut state);
+        assert!(state.messages[0].handled.is_none());
         state.undo_toast(toast.id);
+        state.finish_demo_mail_mutations();
         assert!(state.messages[0].handled.is_some());
     }
 
@@ -8628,6 +8669,17 @@ mod tests {
         assert_eq!(mail.snoozed_until, Some(snoozed_until));
         assert!(mail.handled.is_some());
         state.unsnooze_mail(&id);
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("message remains cached");
+        assert_eq!(
+            mail.snoozed_until,
+            Some(snoozed_until),
+            "unsnooze is not optimistic"
+        );
+        state.finish_demo_mail_mutations();
         let mail = state
             .messages
             .iter()
@@ -8677,6 +8729,11 @@ mod tests {
         state.messages[0].archived = false;
         let until = state.now_ms() + 60_000;
         state.snooze_mail(&id, until);
+        assert_eq!(
+            state.messages[0].snoozed_until, None,
+            "snooze is not optimistic"
+        );
+        state.finish_demo_mail_mutations();
         assert_eq!(state.messages[0].snoozed_until, Some(until));
     }
 
@@ -8686,6 +8743,13 @@ mod tests {
         state.route = NavRoute::Mail(MailView::Inbox);
         let id = first_visible_id(&state);
         state.mark_handled(&id);
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("message remains cached");
+        assert!(mail.handled.is_none(), "mark handled is not optimistic");
+        state.finish_demo_mail_mutations();
         let mail = state
             .messages
             .iter()
@@ -9342,6 +9406,7 @@ mod tests {
         let id = state.cursor_mail_id.clone().expect("cursor");
 
         assert!(state.handle_key_shortcut(key_text("s"), Mods::default()));
+        state.finish_demo_mail_mutations();
         assert!(
             state
                 .messages

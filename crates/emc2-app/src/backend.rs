@@ -317,6 +317,7 @@ pub enum BackendEvent {
         account_id: String,
         result: Result<(), String>,
         provider_attempted: bool,
+        fingerprint: Option<String>,
     },
     OpenedMailReadFinished {
         mail_id: String,
@@ -1937,6 +1938,19 @@ impl BackendWorker {
         result: &Result<(), BackendError>,
         provider_attempted: bool,
     ) {
+        // The post-write row hash is the server-issued undo receipt fingerprint:
+        // any later write to the row invalidates undo exactly like the Electron
+        // random record version.
+        let fingerprint = if result.is_ok() {
+            self.store
+                .get_mail(&mail_id)
+                .ok()
+                .flatten()
+                .and_then(|mail| serde_json::to_vec(&mail).ok())
+                .map(|bytes| emc2_core::sha256_hex(&bytes))
+        } else {
+            None
+        };
         self.sink.emit(BackendEvent::MailSaveFinished {
             mail_id,
             account_id,
@@ -1945,6 +1959,7 @@ impl BackendWorker {
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
             provider_attempted,
+            fingerprint,
         });
     }
 

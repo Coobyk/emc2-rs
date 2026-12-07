@@ -6044,6 +6044,7 @@ mod tests {
         let mut rt = runtime(state);
         click(&mut rt, "menu-pin");
         assert!(rt.state.dialog.is_none());
+        rt.state.finish_demo_mail_mutations();
         assert_eq!(
             rt.state
                 .messages
@@ -6306,6 +6307,11 @@ mod tests {
         let future = format_local_datetime_input(state.now_ms() + 2 * 60 * 60 * 1000);
         state.command_palette_edit.replace_text(future);
         save_custom_snooze(&mut state, &mail_id);
+        assert!(
+            state.messages[0].snoozed_until.is_none(),
+            "snooze is not optimistic"
+        );
+        state.finish_demo_mail_mutations();
         assert!(state.messages[0].snoozed_until.is_some());
     }
 

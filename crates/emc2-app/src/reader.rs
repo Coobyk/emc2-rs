@@ -5694,14 +5694,6 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        let mail = runtime
-            .state
-            .messages
-            .iter()
-            .find(|mail| mail.id == "work-001")
-            .expect("fixture mail");
-        assert!(mail.handled.is_none());
-        assert!(mail.snoozed_until.is_some());
         assert!(
             runtime
                 .state
@@ -5713,6 +5705,24 @@ mod tests {
                         if saved.id == "work-001" && saved.handled.is_none()
                 ))
         );
+        assert!(
+            runtime
+                .state
+                .messages
+                .iter()
+                .find(|mail| mail.id == "work-001")
+                .is_some_and(|mail| mail.handled.is_some()),
+            "unhandle is not optimistic"
+        );
+        runtime.state.finish_demo_mail_mutations();
+        let mail = runtime
+            .state
+            .messages
+            .iter()
+            .find(|mail| mail.id == "work-001")
+            .expect("fixture mail");
+        assert!(mail.handled.is_none());
+        assert!(mail.snoozed_until.is_some());
     }
 
     #[test]

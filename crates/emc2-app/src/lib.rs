@@ -886,10 +886,13 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             account_id,
             result,
             provider_attempted,
+            fingerprint,
         } => {
             let key = (mail_id.clone(), account_id.clone());
             let action_command = state.pending_mail_action_commands.remove(&key);
             let success_notice = state.pending_mail_success_notices.remove(&key);
+            let undo_spec = state.pending_mail_undo_specs.remove(&key);
+            let error_style = state.pending_mail_error_styles.remove(&key);
             let was_bulk =
                 state.record_bulk_mail_result(&mail_id, &account_id, &result, provider_attempted);
             state.mail_mutations.remove(&key);
@@ -903,7 +906,41 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             match result {
                 Ok(()) => {
                     if let Some(success_notice) = success_notice {
-                        push_backend_toast(state, ToastKind::Success, success_notice);
+                        let undo_action = undo_spec.and_then(|spec| {
+                            let fingerprint = fingerprint?;
+                            Some(match spec {
+                                crate::state::PendingUndoCompletion::Pin { previous } => {
+                                    crate::state::UndoAction::Pin {
+                                        mail_id: mail_id.clone(),
+                                        account_id: account_id.clone(),
+                                        previous,
+                                        fingerprint,
+                                    }
+                                }
+                                crate::state::PendingUndoCompletion::Snooze { previous } => {
+                                    crate::state::UndoAction::Snooze {
+                                        mail_id: mail_id.clone(),
+                                        account_id: account_id.clone(),
+                                        previous,
+                                        fingerprint,
+                                    }
+                                }
+                                crate::state::PendingUndoCompletion::Handled { previous } => {
+                                    crate::state::UndoAction::Handled {
+                                        mail_id: mail_id.clone(),
+                                        account_id: account_id.clone(),
+                                        previous,
+                                        fingerprint,
+                                    }
+                                }
+                            })
+                        });
+                        push_backend_toast_with_undo(
+                            state,
+                            ToastKind::Success,
+                            success_notice,
+                            undo_action,
+                        );
                     }
                     if individual_trash
                         && !was_bulk
@@ -914,10 +951,19 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 }
                 Err(error) => {
                     if !was_bulk {
-                        let copy = if individual_trash {
-                            format!("{error} Check your provider before trying again.")
-                        } else {
-                            error
+                        let copy = match error_style {
+                            Some(crate::state::MailErrorStyle::TrashProvider) => {
+                                format!("{error} Check your provider before trying again.")
+                            }
+                            Some(crate::state::MailErrorStyle::UndoUnconfirmed) => {
+                                format!(
+                                    "Undo was not confirmed and was not retried. Refresh mail before acting again. {error}"
+                                )
+                            }
+                            _ if individual_trash => {
+                                format!("{error} Check your provider before trying again.")
+                            }
+                            _ => error,
                         };
                         push_backend_toast(state, ToastKind::Error, copy);
                     }
@@ -1370,17 +1416,29 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.request_logo_images();
 }
 
-fn push_backend_toast(state: &mut AppState, kind: ToastKind, message: String) {
+fn push_backend_toast_with_undo(
+    state: &mut AppState,
+    kind: ToastKind,
+    message: String,
+    undo_action: Option<crate::state::UndoAction>,
+) {
+    if kind == ToastKind::Success && !state.notifications.confirmations {
+        return;
+    }
     let id = NEXT_NOTICE_ID.fetch_add(1, Ordering::Relaxed);
     state.toasts.push(AppToast {
         id,
         message,
         kind,
-        undo_action: None,
+        undo_action,
         mail_id: None,
         created_ms: state.now_ms(),
         duration_ms: state.notifications.duration_ms,
     });
+}
+
+fn push_backend_toast(state: &mut AppState, kind: ToastKind, message: String) {
+    push_backend_toast_with_undo(state, kind, message, None);
 }
 
 fn prepare_scene(state: &mut AppState, appearance: AppearanceMode) {
@@ -1902,6 +1960,70 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_pin_builds_server_fingerprint_undo_receipt() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state.toggle_pin(&mail.id);
+        assert!(
+            state.toasts.is_empty(),
+            "pin is not optimistic and stays quiet before confirmation"
+        );
+        apply_backend_event(
+            &mut state,
+            BackendEvent::MailSaveFinished {
+                mail_id: mail.id.clone(),
+                account_id: mail.account_id.clone(),
+                result: Ok(()),
+                provider_attempted: false,
+                fingerprint: Some("server-fingerprint".into()),
+            },
+        );
+        let toast = state.toasts.last().expect("pin toast");
+        assert_eq!(toast.message, "Email pinned.");
+        match &toast.undo_action {
+            Some(crate::state::UndoAction::Pin {
+                fingerprint,
+                previous,
+                ..
+            }) => {
+                assert_eq!(fingerprint, "server-fingerprint");
+                assert_eq!(*previous, None);
+            }
+            other => panic!("expected pin undo receipt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn undo_failure_uses_exact_unconfirmed_copy() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        let key = (mail.id.clone(), mail.account_id.clone());
+        state.mail_mutations.insert(key.clone());
+        state
+            .pending_mail_success_notices
+            .insert(key.clone(), "Local action undone.".into());
+        state
+            .pending_mail_error_styles
+            .insert(key, crate::state::MailErrorStyle::UndoUnconfirmed);
+        apply_backend_event(
+            &mut state,
+            BackendEvent::MailSaveFinished {
+                mail_id: mail.id.clone(),
+                account_id: mail.account_id.clone(),
+                result: Err("write conflict".into()),
+                provider_attempted: false,
+                fingerprint: None,
+            },
+        );
+        let toast = state.toasts.last().expect("undo failure toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(
+            toast.message,
+            "Undo was not confirmed and was not retried. Refresh mail before acting again. write conflict"
+        );
+    }
+
+    #[test]
     fn confirmed_archive_toasts_exact_copy_after_backend_completion() {
         let mut state = AppState::demo();
         let mail = state.messages[0].clone();
@@ -1919,6 +2041,7 @@ mod tests {
                 account_id: mail.account_id.clone(),
                 result: Ok(()),
                 provider_attempted: true,
+                fingerprint: None,
             },
         );
         assert!(
@@ -1945,6 +2068,7 @@ mod tests {
                 account_id: mail.account_id.clone(),
                 result: Err("server loss".into()),
                 provider_attempted: true,
+                fingerprint: None,
             },
         );
         assert!(
@@ -1972,6 +2096,7 @@ mod tests {
                 account_id: mail.account_id.clone(),
                 result: Ok(()),
                 provider_attempted: true,
+                fingerprint: None,
             },
         );
         assert!(
@@ -2017,6 +2142,7 @@ mod tests {
                 account_id,
                 result: Err("provider loss".into()),
                 provider_attempted: true,
+                fingerprint: None,
             },
         );
         let _ = before;
