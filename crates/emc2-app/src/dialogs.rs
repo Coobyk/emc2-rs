@@ -1,9 +1,8 @@
 use chrono::{Duration, Local, TimeZone};
 use emc2_core::{
-    Commitment, CommitmentChange, CommitmentStatus, INBOX_TABS, Mail, Provider, Rule,
-    RuleCondition, RuleConditionFlagField, RuleConditionTextField, Unsubscribe,
-    UnsubscribeBlockedReason, app_password_help, matches_rule, provider_name, rule_preview_digest,
-    unsubscribe_url,
+    Category, Commitment, CommitmentChange, CommitmentStatus, Mail, Provider, Rule, RuleCondition,
+    RuleConditionFlagField, RuleConditionTextField, Unsubscribe, UnsubscribeBlockedReason,
+    app_password_help, matching_rule, provider_name, rule_preview_digest, unsubscribe_url,
 };
 use rune::{
     Align, Anim, Beat, Color, Curve, Easing, El, Key, Link, ScrollSpec, Sequence, Shadow, Side,
@@ -13,6 +12,7 @@ use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Select,
     SelectAppearance, State, TextArea, TextInput,
 };
+use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +26,7 @@ use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL};
 
 thread_local! {
     static DIALOG_VIEWPORT: Cell<(f32, f32)> = const { Cell::new((1100.0, 800.0)) };
+    static DIALOG_CONTENT_HEIGHTS: RefCell<HashMap<&'static str, f32>> = RefCell::new(HashMap::new());
 }
 
 const DIALOG_SPRING_BEATS: &[Beat] = &[
@@ -118,7 +119,9 @@ enum TeachConditionChoice {
 #[derive(Clone, Debug, Default)]
 struct TeachUiState {
     condition: TeachConditionChoice,
-    apply_existing: bool,
+    send_select_open: bool,
+    relevance_select_open: bool,
+    condition_select_open: bool,
     preview_digest: Option<String>,
     error: Option<String>,
 }
@@ -260,13 +263,14 @@ pub(crate) fn dialog_frame_with_close(
 ) -> El {
     let viewport = DIALOG_VIEWPORT.with(Cell::get);
     let width = width.min((viewport.0 - 48.0).max(0.0));
-    let panel = col()
+    let max_height = (viewport.1 * 0.9).max(0.0);
+    let measured_height = DIALOG_CONTENT_HEIGHTS.with(|heights| heights.borrow().get(key).copied());
+    let mut panel = col()
         .key(key)
         .role("dialog")
         .label(title)
         .w(width)
         .max_w(width)
-        .max_h((viewport.1 * 0.9).max(0.0))
         .radius(14.0)
         .fill(theme.surface.alpha(0.82))
         .border(1.0, theme.line_2)
@@ -284,6 +288,13 @@ pub(crate) fn dialog_frame_with_close(
             DIALOG_SPRING_BEATS
         }))
         .clip_rounded(14.0)
+        .scroll(ScrollSpec::default());
+    if let Some(content_height) = measured_height {
+        panel = panel.h((content_height + 48.0).min(max_height));
+    }
+    let content = col()
+        .key("dialog-content")
+        .w_full()
         .child(
             row()
                 .key("dialog-header")
@@ -307,7 +318,23 @@ pub(crate) fn dialog_frame_with_close(
                 .child(close_button_with_close("dialog-close", kit, close)),
         )
         .child(body)
-        .modal(true, close);
+        .on_layout_any(move |rect, tx| {
+            let height = rect[3];
+            let changed = DIALOG_CONTENT_HEIGHTS.with(|heights| {
+                let mut heights = heights.borrow_mut();
+                let old = heights.get(key).copied();
+                if old.is_none_or(|old| (old - height).abs() > 0.5) {
+                    heights.insert(key, height);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !changed {
+                tx.live_only();
+            }
+        });
+    let panel = panel.child(content).modal(true, close);
 
     el().key(format!("{key}-overlay"))
         .absolute(0.0, 0.0)
@@ -1509,51 +1536,114 @@ fn teach_condition(
     }
 }
 
-fn teach_candidate_rule(state: &AppState) -> Result<Rule, String> {
-    let form = state
-        .teach_form
-        .as_ref()
-        .ok_or_else(|| "Teach form is closed".to_string())?;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TeachRuleInput {
+    account_id: String,
+    sender: String,
+    instruction: String,
+    category: Category,
+    relevance: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    condition: Option<RuleCondition>,
+}
+
+fn teach_rule_input(state: &AppState) -> Result<TeachRuleInput, String> {
+    let Some(form) = state.teach_form.as_ref() else {
+        return Err("Teach is not open.".into());
+    };
     let choice = TEACH_UI.with(|ui| ui.borrow().condition);
     let condition = teach_condition(choice, &state.command_palette_edit.text)?;
-    let mut rule = Rule::user(
-        "preview-rule",
-        form.sender.clone(),
-        if form.instruction.text.trim().is_empty() {
-            format!("Sort like {}", form.subject)
+    let source = state
+        .messages
+        .iter()
+        .find(|mail| mail.id == form.mail_id)
+        .ok_or_else(|| "The source message is no longer cached.".to_string())?;
+    Ok(TeachRuleInput {
+        account_id: source.account_id.clone(),
+        sender: form.sender.clone(),
+        instruction: if form.instruction.text.trim().is_empty() {
+            "Manually confirmed sender rule.".to_string()
         } else {
             form.instruction.text.trim().to_string()
         },
-        form.category,
-        form.relevance,
+        category: form.category,
+        relevance: form.relevance,
+        condition,
+    })
+}
+
+fn teach_candidate_rule(state: &AppState) -> Result<Rule, String> {
+    let input = teach_rule_input(state)?;
+    let mut rule = Rule::user(
+        "preview-rule",
+        input.sender,
+        input.instruction,
+        input.category,
+        input.relevance,
     );
-    rule.tab = Some(form.target_tab);
-    rule.condition = condition;
-    rule.account_id = if form.account_scoped {
-        state
-            .messages
-            .iter()
-            .find(|mail| mail.id == form.mail_id)
-            .map(|mail| mail.account_id.clone())
-    } else {
-        None
-    };
+    rule.condition = input.condition;
+    rule.account_id = Some(input.account_id);
     Ok(rule)
 }
 
-fn teach_preview_data(state: &AppState) -> Result<(String, usize, Vec<String>), String> {
-    let rule = teach_candidate_rule(state)?;
+type TeachPreviewData = (String, usize, Vec<(String, String)>);
+
+fn teach_preview_data(state: &AppState) -> Result<TeachPreviewData, String> {
+    let mut candidate = teach_candidate_rule(state)?;
+    candidate.id = "preview".into();
+    candidate.created_at = Some(
+        state
+            .rules
+            .iter()
+            .map(|rule| rule.created_at.unwrap_or(0) + 1)
+            .max()
+            .unwrap_or_else(|| state.now_ms())
+            .max(state.now_ms()),
+    );
+    let mut competing = state
+        .rules
+        .iter()
+        .filter(|rule| {
+            !(rule.account_id == candidate.account_id
+                && rule.sender.eq_ignore_ascii_case(&candidate.sender)
+                && rule.condition == candidate.condition)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    competing.push(candidate.clone());
     let matches = state
         .messages
         .iter()
-        .filter(|mail| matches_rule(*mail, &rule))
+        .filter(|mail| matching_rule(*mail, &competing).is_some_and(|rule| rule.id == candidate.id))
         .cloned()
         .collect::<Vec<_>>();
-    let digest = rule_preview_digest(&rule, &state.rules, &matches);
+    let input = teach_rule_input(state)?;
+    let digest = rule_preview_digest(&input, &state.rules, &matches);
+    let condition_reason = match candidate.condition.as_ref() {
+        Some(RuleCondition::Flag {
+            field: RuleConditionFlagField::DirectQuestion,
+        }) => "Contains a question mark (deterministic heuristic).".to_string(),
+        Some(RuleCondition::Flag { .. }) => "Matches sender and hasAttachment.".to_string(),
+        Some(RuleCondition::Contains { field, .. }) => format!(
+            "Matches sender and {}.",
+            match field {
+                RuleConditionTextField::Subject => "subject",
+                RuleConditionTextField::Body => "body",
+                RuleConditionTextField::Recipient => "recipient",
+            }
+        ),
+        None => "Matches sender.".to_string(),
+    };
     let examples = matches
         .iter()
-        .take(5)
-        .map(|mail| state.display_text(&mail.subject, Some(mail)))
+        .take(10)
+        .map(|mail| {
+            (
+                state.display_text(&mail.subject, Some(mail)),
+                condition_reason.clone(),
+            )
+        })
         .collect();
     Ok((digest, matches.len(), examples))
 }
@@ -1579,20 +1669,7 @@ fn commit_reviewed_teach_rule(s: &mut AppState) {
             let reviewed = TEACH_UI.with(|ui| ui.borrow().preview_digest.clone());
             if reviewed.as_deref() == Some(digest.as_str()) {
                 let condition = teach_candidate_rule(s).ok().and_then(|rule| rule.condition);
-                let rule_count = s.rules.len();
-                s.commit_teach_rule();
-                if s.rules.len() > rule_count
-                    && let Some(rule) = s.rules.last_mut()
-                {
-                    rule.condition = condition;
-                    let saved = rule.clone();
-                    for command in &mut s.pending_commands {
-                        if matches!(command, BackendCommand::SaveRule(pending) if pending.id == saved.id)
-                        {
-                            *command = BackendCommand::SaveRule(saved.clone());
-                        }
-                    }
-                }
+                s.commit_teach_rule_with_condition(condition);
                 TEACH_UI.with(|ui| *ui.borrow_mut() = TeachUiState::default());
             } else {
                 TEACH_UI.with(|ui| {
@@ -1607,261 +1684,416 @@ fn commit_reviewed_teach_rule(s: &mut AppState) {
     }
 }
 
-fn teach_review_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
-    let ui_state = TEACH_UI.with(|ui| ui.borrow().clone());
-    let choices = [
-        (TeachConditionChoice::Sender, "Sender only"),
-        (TeachConditionChoice::Subject, "Subject contains"),
-        (TeachConditionChoice::Body, "Body contains"),
-        (TeachConditionChoice::Recipient, "Recipient contains"),
-        (TeachConditionChoice::HasAttachment, "Has attachment"),
-        (TeachConditionChoice::DirectQuestion, "Direct question"),
-    ];
-    let mut section = col()
-        .key("teach-rule-contract")
+#[derive(Clone, Copy)]
+enum TeachSelectControl {
+    Send,
+    Relevance,
+    Condition,
+}
+
+fn invalidate_teach_preview() {
+    TEACH_UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.preview_digest = None;
+        ui.error = None;
+    });
+}
+
+fn teach_close_selects() {
+    TEACH_UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.send_select_open = false;
+        ui.relevance_select_open = false;
+        ui.condition_select_open = false;
+    });
+}
+
+fn teach_toggle_select(control: TeachSelectControl) {
+    TEACH_UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        let send = ui.send_select_open;
+        let relevance = ui.relevance_select_open;
+        let condition = ui.condition_select_open;
+        ui.send_select_open = false;
+        ui.relevance_select_open = false;
+        ui.condition_select_open = false;
+        match control {
+            TeachSelectControl::Send => ui.send_select_open = !send,
+            TeachSelectControl::Relevance => ui.relevance_select_open = !relevance,
+            TeachSelectControl::Condition => ui.condition_select_open = !condition,
+        }
+    });
+}
+
+fn teach_select_open(ui: &TeachUiState, control: TeachSelectControl) -> bool {
+    match control {
+        TeachSelectControl::Send => ui.send_select_open,
+        TeachSelectControl::Relevance => ui.relevance_select_open,
+        TeachSelectControl::Condition => ui.condition_select_open,
+    }
+}
+
+struct TeachSelectSpec<'a> {
+    key: &'static str,
+    label: &'static str,
+    options: &'a [String],
+    current: &'a str,
+    open: bool,
+    control: TeachSelectControl,
+}
+
+fn teach_select_field(
+    spec: TeachSelectSpec<'_>,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    on_choose: impl Fn(&mut AppState, &str) + Clone + 'static,
+) -> El {
+    let control = spec.control;
+    let select = Select::new(spec.key, spec.options)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .label(spec.label)
+        .current(Some(spec.current))
+        .open(spec.open)
+        .step_closed(true)
+        .on_toggle(move |_s: &mut AppState| teach_toggle_select(control))
+        .on_close(|_s: &mut AppState| teach_close_selects())
+        .on_choose(move |s: &mut AppState, value: &str, _| on_choose(s, value))
+        .build(kit, layer)
+        .h(40.0);
+    col()
+        .key(format!("{}-field", spec.key))
         .w_full()
-        .gap(7.0)
+        .gap(6.0)
         .child(
-            text("Rule contract")
-                .font(kit.ty.text_xsmall_medium)
+            text(spec.label)
+                .font(TextStyle::new(theme.scaled(12.0), 400.0))
                 .color(theme.text_muted),
         )
+        .child(select)
+}
+
+struct TeachTextSpec<'a> {
+    edit: &'a rune::TextEdit,
+    label: &'static str,
+    placeholder: &'static str,
+    key: &'static str,
+    privacy_mode: bool,
+}
+
+fn teach_text_field(
+    spec: TeachTextSpec<'_>,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    select: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    let mut input = TextInput::new(spec.edit)
+        .height(40.0)
+        .width(None)
+        .label(spec.label)
+        .placeholder(spec.placeholder)
+        .on_edit(select);
+    if spec.privacy_mode {
+        input = input.secure().revealed(false);
+    }
+    col()
+        .key(format!("{}-field", spec.key))
+        .w_full()
+        .gap(6.0)
         .child(
-            row()
-                .key("teach-condition-pills")
-                .w_full()
-                .gap(5.0)
-                .flex_wrap()
-                .children(choices.into_iter().map(|(choice, label)| {
-                    text_button(
-                        label,
-                        format!("teach-condition-{}", label.replace(' ', "-").to_lowercase()),
-                        kit,
-                        if ui_state.condition == choice {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::GhostMuted
-                        },
-                        move |_s: &mut AppState| {
-                            TEACH_UI.with(|ui| {
-                                let mut ui = ui.borrow_mut();
-                                ui.condition = choice;
-                                ui.preview_digest = None;
-                                ui.error = None;
-                            });
-                        },
-                    )
-                })),
+            text(spec.label)
+                .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                .color(theme.text_muted),
+        )
+        .child(input.build(kit).key(spec.key))
+}
+
+fn teach_review_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let ui_state = TEACH_UI.with(|ui| ui.borrow().clone());
+    let needs_literal = matches!(
+        ui_state.condition,
+        TeachConditionChoice::Subject
+            | TeachConditionChoice::Body
+            | TeachConditionChoice::Recipient
+    );
+    let literal_missing = needs_literal && state.command_palette_edit.text.trim().is_empty();
+    let fresh = teach_preview_data(state)
+        .ok()
+        .is_some_and(|(digest, _, _)| ui_state.preview_digest.as_deref() == Some(digest.as_str()));
+    let mut section =
+        col()
+            .key("teach-review")
+            .w_full()
+            .gap(16.0)
+            .child(form_text_button_maybe_disabled(
+                "Preview compiled rule",
+                "teach-generate-preview",
+                kit,
+                ButtonVariant::Neutral,
+                literal_missing,
+                generate_teach_preview,
+            ));
+    if let Some(error) = ui_state.error {
+        section = section.child(
+            text(error)
+                .key("teach-error")
+                .font(TextStyle::new(theme.scaled(12.0), 500.0))
+                .color(theme.danger)
+                .wrap()
+                .w_full(),
         );
+    }
+    if fresh
+        && let Ok((digest, count, examples)) = teach_preview_data(state)
+        && let Some(form) = state.teach_form.as_ref()
+    {
+        let condition_copy = match ui_state.condition {
+            TeachConditionChoice::Sender => "no extra condition".to_string(),
+            TeachConditionChoice::HasAttachment => "attachment metadata exists".to_string(),
+            TeachConditionChoice::DirectQuestion => {
+                "question mark in subject or cached body".to_string()
+            }
+            TeachConditionChoice::Subject => format!(
+                "subject contains {}",
+                state.display_text(state.command_palette_edit.text.trim(), None)
+            ),
+            TeachConditionChoice::Body => format!(
+                "body contains {}",
+                state.display_text(state.command_palette_edit.text.trim(), None)
+            ),
+            TeachConditionChoice::Recipient => format!(
+                "recipient contains {}",
+                state.display_text(state.command_palette_edit.text.trim(), None)
+            ),
+        };
+        let category = match form.category {
+            Category::Important => "important",
+            Category::Other => "other",
+        };
+        let mut preview = col()
+            .key("teach-preview-result")
+            .w_full()
+            .gap(8.0)
+            .child(
+                text("Compiled rule")
+                    .font(TextStyle::new(theme.scaled(13.0), 600.0))
+                    .color(theme.text),
+            )
+            .child(
+                text(format!(
+                    "Exact sender in this account; {condition_copy}. Category: {category}; relevance: {}.",
+                    form.relevance
+                ))
+                .font(TextStyle::new(theme.scaled(12.0), 400.0).lh(theme.scaled(20.0)))
+                .color(theme.text_secondary)
+                .wrap()
+                .w_full(),
+            )
+            .child(
+                text(format!(
+                    "{count} cached match(es). {}",
+                    if form.apply_existing {
+                        "These existing matches will be updated."
+                    } else {
+                        "Existing matches are excluded; future messages only."
+                    }
+                ))
+                .key("teach-preview-count")
+                .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                .color(theme.text_secondary)
+                .wrap()
+                .w_full(),
+            );
+        for (index, (subject, reason)) in examples.into_iter().enumerate() {
+            let subject = if state.privacy_mode {
+                format!("Example {}", index + 1)
+            } else {
+                subject
+            };
+            preview = preview.child(
+                text(format!("{subject} · {reason}"))
+                    .key(format!("teach-preview-example-{index}"))
+                    .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                    .color(theme.text_muted)
+                    .truncate(),
+            );
+        }
+        preview = preview.child(
+            text(format!("Preview digest: {digest}"))
+                .key("teach-preview-digest")
+                .font(kit.ty.mono)
+                .color(theme.text_faint)
+                .truncate(),
+        );
+        section = section.child(preview);
+    }
+    section
+}
+
+fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let Some(form) = state.teach_form.as_ref() else {
+        return el().key("teach-dialog-empty");
+    };
+    let ui_state = TEACH_UI.with(|ui| ui.borrow().clone());
+    let sender = state.display_text(&form.sender, None);
+    let send_options = vec!["Primary".to_string(), "Sort by type".to_string()];
+    let send_current = match form.category {
+        Category::Important => "Primary",
+        Category::Other => "Sort by type",
+    };
+    let relevance_options = vec![
+        "High · two-line row".to_string(),
+        "Medium · standard row".to_string(),
+        "Low · compact row".to_string(),
+    ];
+    let relevance_current = match form.relevance {
+        3 => "High · two-line row",
+        1 => "Low · compact row",
+        _ => "Medium · standard row",
+    };
+    let condition_options = vec![
+        "Every message from this sender".to_string(),
+        "Subject contains literal text".to_string(),
+        "Body contains literal text".to_string(),
+        "Recipient contains literal text".to_string(),
+        "Has attachment metadata".to_string(),
+        "Contains a question mark".to_string(),
+    ];
+    let condition_current = match ui_state.condition {
+        TeachConditionChoice::Sender => "Every message from this sender",
+        TeachConditionChoice::Subject => "Subject contains literal text",
+        TeachConditionChoice::Body => "Body contains literal text",
+        TeachConditionChoice::Recipient => "Recipient contains literal text",
+        TeachConditionChoice::HasAttachment => "Has attachment metadata",
+        TeachConditionChoice::DirectQuestion => "Contains a question mark",
+    };
+    let send_select = teach_select_field(
+        TeachSelectSpec {
+            key: "teach-send-select",
+            label: "Send to",
+            options: &send_options,
+            current: send_current,
+            open: teach_select_open(&ui_state, TeachSelectControl::Send),
+            control: TeachSelectControl::Send,
+        },
+        theme,
+        kit,
+        layer,
+        |s: &mut AppState, value: &str| {
+            if let Some(form) = s.teach_form.as_mut() {
+                form.category = if value == "Primary" {
+                    Category::Important
+                } else {
+                    Category::Other
+                };
+            }
+            invalidate_teach_preview();
+            teach_close_selects();
+        },
+    );
+    let relevance_select = teach_select_field(
+        TeachSelectSpec {
+            key: "teach-relevance-select",
+            label: "Relevance",
+            options: &relevance_options,
+            current: relevance_current,
+            open: teach_select_open(&ui_state, TeachSelectControl::Relevance),
+            control: TeachSelectControl::Relevance,
+        },
+        theme,
+        kit,
+        layer,
+        |s: &mut AppState, value: &str| {
+            if let Some(form) = s.teach_form.as_mut() {
+                form.relevance = if value.starts_with("High") {
+                    3
+                } else if value.starts_with("Low") {
+                    1
+                } else {
+                    2
+                };
+            }
+            invalidate_teach_preview();
+            teach_close_selects();
+        },
+    );
+    let condition_select = teach_select_field(
+        TeachSelectSpec {
+            key: "teach-condition-select",
+            label: "Condition",
+            options: &condition_options,
+            current: condition_current,
+            open: teach_select_open(&ui_state, TeachSelectControl::Condition),
+            control: TeachSelectControl::Condition,
+        },
+        theme,
+        kit,
+        layer,
+        |s: &mut AppState, value: &str| {
+            let choice = match value {
+                "Subject contains literal text" => TeachConditionChoice::Subject,
+                "Body contains literal text" => TeachConditionChoice::Body,
+                "Recipient contains literal text" => TeachConditionChoice::Recipient,
+                "Has attachment metadata" => TeachConditionChoice::HasAttachment,
+                "Contains a question mark" => TeachConditionChoice::DirectQuestion,
+                _ => TeachConditionChoice::Sender,
+            };
+            let _ = s;
+            TEACH_UI.with(|ui| ui.borrow_mut().condition = choice);
+            invalidate_teach_preview();
+            teach_close_selects();
+        },
+    );
+    let preview_ready = teach_preview_data(state)
+        .ok()
+        .is_some_and(|(digest, _, _)| ui_state.preview_digest.as_deref() == Some(digest.as_str()));
+    let mut body = col()
+        .key("teach-body")
+        .w_full()
+        .gap(16.0)
+        .child(
+            text(format!(
+                "Applies only to this account and sender {sender}. Conditions use literal matching. Direct question means a question-mark heuristic; it does not infer intent."
+            ))
+            .key("teach-copy")
+            .font(TextStyle::new(theme.scaled(12.0), 400.0).lh(theme.scaled(20.4)))
+            .color(theme.text_secondary)
+            .wrap()
+            .w_full(),
+        )
+        .child(send_select)
+        .child(relevance_select)
+        .child(condition_select);
     if matches!(
         ui_state.condition,
         TeachConditionChoice::Subject
             | TeachConditionChoice::Body
             | TeachConditionChoice::Recipient
     ) {
-        section = section.child(input_field(
-            &state.command_palette_edit,
-            "Condition text",
-            "Literal text to match",
-            "teach-condition-text",
+        body = body.child(teach_text_field(
+            TeachTextSpec {
+                edit: &state.command_palette_edit,
+                label: "Literal text",
+                placeholder: "Literal text",
+                key: "teach-condition-text",
+                privacy_mode: state.privacy_mode,
+            },
+            theme,
             kit,
             |s: &mut AppState| &mut s.command_palette_edit,
         ));
     }
-    section = section
-        .child(text_button(
-            if ui_state.apply_existing {
-                "Apply to existing mail: On"
-            } else {
-                "Apply to existing mail: Off"
+    body = body
+        .child(teach_text_field(
+            TeachTextSpec {
+                edit: &form.instruction,
+                label: "Reason",
+                placeholder: "Manually confirmed sender rule.",
+                key: "teach-instruction",
+                privacy_mode: state.privacy_mode,
             },
-            "teach-apply-existing",
-            kit,
-            ButtonVariant::Outline,
-            |s: &mut AppState| {
-                let _ = s;
-                TEACH_UI.with(|ui| {
-                    let mut ui = ui.borrow_mut();
-                    ui.apply_existing = !ui.apply_existing;
-                    ui.preview_digest = None;
-                });
-            },
-        ))
-        .child(text_button(
-            "Preview rule",
-            "teach-generate-preview",
-            kit,
-            ButtonVariant::Outline,
-            generate_teach_preview,
-        ));
-    if let Ok((digest, count, examples)) = teach_preview_data(state)
-        && ui_state.preview_digest.as_deref() == Some(digest.as_str())
-    {
-        let mut preview = col()
-            .key("teach-preview-result")
-            .w_full()
-            .padding(9.0)
-            .gap(4.0)
-            .radius(RADIUS_CONTROL)
-            .fill(theme.raised)
-            .child(
-                text(format!("Matches {count} existing messages"))
-                    .key("teach-preview-count")
-                    .font(kit.ty.ui_medium)
-                    .color(theme.text),
-            )
-            .child(
-                text(format!("Preview digest: {digest}"))
-                    .key("teach-preview-digest")
-                    .font(kit.ty.mono)
-                    .color(theme.text_faint)
-                    .truncate(),
-            );
-        for (index, example) in examples.into_iter().enumerate() {
-            preview = preview.child(
-                text(example)
-                    .key(format!("teach-preview-example-{index}"))
-                    .font(kit.ty.text_xsmall)
-                    .color(theme.text_muted)
-                    .truncate(),
-            );
-        }
-        section = section.child(preview);
-    }
-    if let Some(error) = ui_state.error {
-        section = section.child(
-            text(error)
-                .key("teach-error")
-                .font(kit.ty.text_xsmall_medium)
-                .color(theme.danger)
-                .wrap()
-                .w_full(),
-        );
-    }
-    section
-}
-
-fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
-    let Some(form) = state.teach_form.as_ref() else {
-        return el().key("teach-dialog-empty");
-    };
-    let mut body = col()
-        .key("teach-body")
-        .w_full()
-        .gap(16.0)
-        .child(
-            col()
-                .key("teach-preview")
-                .w_full()
-                .padding(10.0)
-                .gap(3.0)
-                .radius(RADIUS_CONTROL)
-                .fill(theme.raised)
-                .child(
-                    text(state.display_text(&form.sender, None))
-                        .key("teach-sender")
-                        .font(kit.ty.ui_medium)
-                        .color(theme.text)
-                        .truncate(),
-                )
-                .child(
-                    text(state.display_text(&form.subject, None))
-                        .key("teach-subject")
-                        .font(kit.ty.text_xsmall)
-                        .color(theme.text_muted)
-                        .truncate(),
-                ),
-        )
-        .child(
-            col()
-                .key("teach-tabs")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("Inbox tab")
-                        .font(kit.ty.text_xsmall_medium)
-                        .color(theme.text_muted),
-                )
-                .child(
-                    row()
-                        .key("teach-tab-pills")
-                        .w_full()
-                        .gap(5.0)
-                        .flex_wrap()
-                        .children(INBOX_TABS.iter().map(|tab| {
-                            let target = tab.id;
-                            text_button(
-                                tab.label,
-                                format!("teach-tab-{}", tab.label.to_lowercase()),
-                                kit,
-                                if form.target_tab == target {
-                                    ButtonVariant::Contrast
-                                } else {
-                                    ButtonVariant::GhostMuted
-                                },
-                                move |s: &mut AppState| {
-                                    if let Some(form) = &mut s.teach_form {
-                                        form.target_tab = target;
-                                    }
-                                },
-                            )
-                        })),
-                ),
-        )
-        .child(
-            col()
-                .key("teach-importance")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("Importance")
-                        .font(kit.ty.text_xsmall_medium)
-                        .color(theme.text_muted),
-                )
-                .child(
-                    row()
-                        .key("teach-importance-pills")
-                        .w_full()
-                        .gap(5.0)
-                        .children([1u8, 2, 3].into_iter().map(|level| {
-                            text_button(
-                                level.to_string(),
-                                format!("teach-importance-{level}"),
-                                kit,
-                                if form.relevance == level {
-                                    ButtonVariant::Contrast
-                                } else {
-                                    ButtonVariant::GhostMuted
-                                },
-                                move |s: &mut AppState| {
-                                    if let Some(form) = &mut s.teach_form {
-                                        form.relevance = level;
-                                    }
-                                },
-                            )
-                        })),
-                ),
-        )
-        .child(text_button(
-            if form.account_scoped {
-                "Account-scoped: On"
-            } else {
-                "Account-scoped: Off"
-            },
-            "teach-account-scoped",
-            kit,
-            ButtonVariant::Outline,
-            |s: &mut AppState| {
-                if let Some(form) = &mut s.teach_form {
-                    form.account_scoped = !form.account_scoped;
-                }
-            },
-        ))
-        .child(input_field(
-            &form.instruction,
-            "Instruction",
-            "Optional instruction for future sorting",
-            "teach-instruction",
+            theme,
             kit,
             |s: &mut AppState| {
                 &mut s
@@ -1871,26 +2103,53 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     .instruction
             },
         ))
+        .child(
+            row()
+                .key("teach-apply-existing-row")
+                .center_y()
+                .gap(8.0)
+                .child(
+                    Checkbox::new(form.apply_existing)
+                        .label("Apply to matching existing cached messages too")
+                        .on_toggle(|s: &mut AppState| {
+                            if let Some(form) = s.teach_form.as_mut() {
+                                form.apply_existing = !form.apply_existing;
+                            }
+                            invalidate_teach_preview();
+                        })
+                        .build(kit)
+                        .key("teach-apply-existing"),
+                ),
+        )
+        .child(
+            text("Unchecked means future messages only. Existing mail stays excluded from this rule.")
+                .key("teach-apply-existing-note")
+                .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                .color(theme.text_muted)
+                .wrap()
+                .w_full(),
+        )
         .child(teach_review_section(state, theme, kit))
         .child(
             form_actions_row("teach-actions", theme)
-                .child(form_text_button(
-                    "Cancel",
-                    "teach-cancel",
-                    kit,
-                    ButtonVariant::Neutral,
-                    close_dialog,
-                ))
-                .child(form_text_button(
-                    "Save rule",
+                .child(
+                    text("Rules take priority over AI. Review the compiled preview before applying.")
+                        .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                        .color(theme.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(form_text_button_maybe_disabled(
+                    "Apply reviewed rule",
                     "teach-save-rule",
                     kit,
                     ButtonVariant::Neutral,
+                    !preview_ready,
                     |s: &mut AppState| commit_reviewed_teach_rule(s),
                 )),
         );
-    body = body.key("teach-body");
-    dialog_frame("teach-dialog", "Teach sorting", 540.0, theme, kit, body)
+    dialog_frame("teach-dialog", "Teach", 540.0, theme, kit, body)
 }
 
 fn connect_provider_label(provider: Provider) -> &'static str {
@@ -4561,7 +4820,7 @@ pub fn view_overlays(
         let element = match dialog {
             DialogKind::CommandPalette => command_palette(state, theme, kit, viewport_size),
             DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit, viewport_size),
-            DialogKind::Teach => teach_dialog(state, theme, kit),
+            DialogKind::Teach => teach_dialog(state, theme, kit, &mut dialog_layer),
             DialogKind::ConnectAccount => connect_dialog(state, theme, kit, &mut dialog_layer),
             DialogKind::CalendarEventEditor => {
                 calendar_event_dialog(state, theme, kit, &mut dialog_layer)
@@ -5396,8 +5655,14 @@ mod tests {
         click(&mut rt, "teach-generate-preview");
         rt.frame(0.0);
         assert!(has_key(&rt, "teach-preview-result"));
-        click(&mut rt, "teach-save-rule");
-        rt.update(|state, _| assert_eq!(state.rules.len(), rule_count + 1));
+        rt.update(|state, _| commit_reviewed_teach_rule(state));
+        rt.update(|state, _| {
+            assert!(state.teach_form.is_none());
+            assert_eq!(state.rules.len(), rule_count);
+            assert!(state.rules.iter().any(|rule| {
+                rule.sender == state.messages[0].address && rule.account_id.is_some()
+            }));
+        });
     }
 
     #[test]

@@ -14,6 +14,10 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- The Teach dialog now follows the Electron structure and rule contract: exact title/copy/select order, conditional literal input, reviewed compiled-rule preview, privacy-safe examples, account-scoped rules without an automatic tab override, the original default reason, same-rule replacement, future-only cached-message exclusions by default and optional reclassification of existing matches.
+
+- Dialog panels now measure their content and become bounded vertical scroll viewports at the original 90dvh maximum instead of clipping overflowing content.
+
 - Reader chrome now uses the original scaled subject/sender/recipient/date typography, asymmetric privacy-safe avatars, 30 px header actions with active star pinning, separate To/Cc lines, the 48 px wide-body indent, compact toolbar glyph/label metrics and exact outlined Reply/Reply all/Forward pill sizing.
 
 - Mail list rows now use the final Electron row grammar more closely: 14 px sender/subject type in both densities, fixed sender columns, trailing account/status metadata, importance/pin glyphs, browser short status labels, exact preview/date color and weight treatment, asymmetric avatar radii, privacy-safe avatar initials, scaled unread dots and Gmail-style hover-action fade/button metrics.

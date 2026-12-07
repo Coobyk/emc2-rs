@@ -9,8 +9,8 @@ use emc2_core::{
     ContactImportPreview, Draft, DraftContent, InboxTab, Mail, MailContentNode, MailDirection,
     MailHandled, MailHandledBy, MailMailbox, MailPrivacyInput, McpSettings, OutboxState,
     OutboxStatus, PrivacyAccount, PrivacyWords, Project, ProjectDecision, Provider,
-    RecentRecipient, Rule, SavedContact, SavedView, SavedViewDefinition, SavedViewKind,
-    SavedViewSort, SyntheticDataset, apply_privacy_words, blank_event_fields,
+    RecentRecipient, Rule, RuleCondition, SavedContact, SavedView, SavedViewDefinition,
+    SavedViewKind, SavedViewSort, SyntheticDataset, apply_privacy_words, blank_event_fields,
     collect_mail_private_names, compile_mail_search, compose_markup, embedded_attachment,
     event_fields, event_input, image_source, inbox_tab, learned_owner_names, meeting_fields,
     move_event_start, parse_mail_content, redact_private_text, scoped_message_names,
@@ -1098,11 +1098,10 @@ pub struct TeachForm {
     pub mail_id: String,
     pub sender: String,
     pub subject: String,
-    pub target_tab: InboxTab,
     pub category: Category,
     pub relevance: u8,
     pub instruction: TextEdit,
-    pub account_scoped: bool,
+    pub apply_existing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4478,45 +4477,96 @@ impl AppState {
         else {
             return;
         };
-        let target_tab = inbox_tab(&mail, &self.rules);
         self.teach_form = Some(TeachForm {
             mail_id: mail.id.clone(),
             sender: mail.address.clone(),
             subject: mail.subject.clone(),
-            target_tab,
             category: mail.category,
             relevance: mail.relevance,
             instruction: TextEdit::new(""),
-            account_scoped: false,
+            apply_existing: false,
         });
         self.dialog = Some(DialogKind::Teach);
     }
 
     pub fn commit_teach_rule(&mut self) {
+        self.commit_teach_rule_with_condition(None);
+    }
+
+    pub fn commit_teach_rule_with_condition(&mut self, condition: Option<RuleCondition>) {
         let Some(form) = self.teach_form.clone() else {
             return;
         };
         let now = self.now_ms();
+        let Some(source) = self
+            .messages
+            .iter()
+            .find(|mail| mail.id == form.mail_id)
+            .cloned()
+        else {
+            return;
+        };
+        let instruction = if form.instruction.text.trim().is_empty() {
+            "Manually confirmed sender rule.".to_string()
+        } else {
+            form.instruction.text.trim().to_string()
+        };
+        let same_rule = |rule: &Rule| {
+            rule.account_id.as_deref() == Some(source.account_id.as_str())
+                && rule.sender.eq_ignore_ascii_case(&form.sender)
+                && rule.condition == condition
+        };
+        let existing_id = self
+            .rules
+            .iter()
+            .find(|rule| same_rule(rule))
+            .map(|rule| rule.id.clone());
         let mut rule = Rule::user(
-            self.next_local_id("rule"),
+            existing_id.unwrap_or_else(|| self.next_local_id("rule")),
             form.sender,
-            if form.instruction.text.trim().is_empty() {
-                format!("Sort like {}", form.subject)
-            } else {
-                form.instruction.text.trim().to_string()
-            },
+            instruction.clone(),
             form.category,
             form.relevance,
         );
-        rule.created_at = Some(now);
-        rule.tab = Some(form.target_tab);
-        rule.account_id = form
-            .account_scoped
-            .then(|| self.messages.iter().find(|mail| mail.id == form.mail_id))
-            .flatten()
-            .map(|mail| mail.account_id.clone());
+        rule.created_at = Some(
+            self.rules
+                .iter()
+                .map(|rule| rule.created_at.unwrap_or(0) + 1)
+                .max()
+                .unwrap_or(now)
+                .max(now),
+        );
+        rule.account_id = Some(source.account_id.clone());
+        rule.condition = condition;
+        if !form.apply_existing {
+            rule.excluded_mail_ids = Some(
+                self.messages
+                    .iter()
+                    .filter(|mail| mail.account_id == source.account_id)
+                    .map(|mail| mail.id.clone())
+                    .collect(),
+            );
+        }
+        self.rules.retain(|existing| existing.id != rule.id);
         self.rules.push(rule.clone());
-        self.pending_commands.push(BackendCommand::SaveRule(rule));
+        self.pending_commands
+            .push(BackendCommand::SaveRule(rule.clone()));
+        if form.apply_existing {
+            let mut updated = Vec::new();
+            for mail in &mut self.messages {
+                if emc2_core::matching_rule(mail, &self.rules)
+                    .is_some_and(|matched| matched.id == rule.id)
+                {
+                    mail.category = rule.category;
+                    mail.relevance = rule.relevance;
+                    mail.reason = instruction.clone();
+                    updated.push(mail.clone());
+                }
+            }
+            for mail in updated {
+                self.pending_commands.push(BackendCommand::SaveMail(mail));
+            }
+        }
         self.teach_form = None;
         if self.dialog == Some(DialogKind::Teach) {
             self.dialog = None;
@@ -7059,40 +7109,68 @@ mod tests {
     }
 
     #[test]
-    fn teach_rule_immediately_reclassifies_matching_sender() {
+    fn teach_rules_match_electron_account_scope_and_future_only_defaults() {
         let mut state = AppState::demo();
-        let mail = state
-            .messages
-            .iter()
-            .find(|mail| {
-                inbox_tab(*mail, &state.rules) != InboxTab::Primary
-                    && mail.direction != Some(MailDirection::Sent)
-            })
-            .cloned()
-            .expect("demo has non-primary mail");
+        let mail = state.messages[0].clone();
+        let original_category = mail.category;
         state.open_teach_dialog(&mail.id);
         {
             let form = state.teach_form.as_mut().expect("teach form opened");
-            form.target_tab = InboxTab::Primary;
+            form.category = Category::Important;
+            form.relevance = 3;
+        }
+        state.commit_teach_rule();
+        let rule = state
+            .rules
+            .iter()
+            .find(|rule| rule.sender == mail.address)
+            .expect("teach rule saved");
+        assert_eq!(rule.account_id.as_deref(), Some(mail.account_id.as_str()));
+        assert_eq!(rule.tab, None);
+        assert_eq!(rule.instruction, "Manually confirmed sender rule.");
+        assert_eq!(
+            rule.excluded_mail_ids.as_ref().map(Vec::len),
+            Some(
+                state
+                    .messages
+                    .iter()
+                    .filter(|message| message.account_id == mail.account_id)
+                    .count()
+            )
+        );
+        let current = state
+            .messages
+            .iter()
+            .find(|message| message.id == mail.id)
+            .expect("source mail remains cached");
+        assert_eq!(current.category, original_category);
+    }
+
+    #[test]
+    fn teach_rule_reclassifies_existing_matches_only_when_requested() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state.open_teach_dialog(&mail.id);
+        {
+            let form = state.teach_form.as_mut().expect("teach form opened");
             form.category = Category::Important;
             form.relevance = 3;
             form.instruction
                 .replace_text("Always keep this sender primary");
+            form.apply_existing = true;
         }
         state.commit_teach_rule();
-        assert_eq!(inbox_tab(&mail, &state.rules), InboxTab::Primary);
-        assert!(
-            state
-                .rules
-                .iter()
-                .any(|rule| { rule.sender == mail.address && rule.tab == Some(InboxTab::Primary) })
-        );
-        assert!(
-            state
-                .pending_commands
-                .iter()
-                .any(|command| matches!(command, BackendCommand::SaveRule(_)))
-        );
+        let current = state
+            .messages
+            .iter()
+            .find(|message| message.id == mail.id)
+            .expect("source mail remains cached");
+        assert_eq!(current.category, Category::Important);
+        assert_eq!(current.relevance, 3);
+        assert_eq!(current.reason, "Always keep this sender primary");
+        assert!(state.pending_commands.iter().any(
+            |command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail.id)
+        ));
     }
 
     #[test]
