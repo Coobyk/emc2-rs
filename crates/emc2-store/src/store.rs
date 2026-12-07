@@ -969,19 +969,23 @@ impl MailStore {
         let Some(record) = self.get_record::<StoredAttachment>(KIND_ATTACHMENT, &key)? else {
             return Ok(None);
         };
-        let bytes = BASE64
-            .decode(record.content)
-            .map_err(|_| StoreError::CorruptRecord {
-                kind: KIND_ATTACHMENT.into(),
-                id: key.clone(),
-            })?;
-        if bytes.len() > 524_288 {
-            return Err(StoreError::CorruptRecord {
-                kind: KIND_ATTACHMENT.into(),
-                id: key,
-            });
+        decode_stored_attachment(&key, record).map(Some)
+    }
+
+    pub fn get_attachment_bytes_for_account(
+        &self,
+        mail_id: &str,
+        attachment_id: &str,
+        account_id: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let key = attachment_key(mail_id, attachment_id);
+        let Some(record) = self.get_record::<StoredAttachment>(KIND_ATTACHMENT, &key)? else {
+            return Ok(None);
+        };
+        if record.account_id != account_id {
+            return Ok(None);
         }
-        Ok(Some(bytes))
+        decode_stored_attachment(&key, record).map(Some)
     }
 
     pub fn delete_mail(&self, id: &str) -> Result<bool, StoreError> {
@@ -3320,6 +3324,22 @@ pub(crate) fn put_mail_tx(conn: &Connection, key: &DataKey, mail: &Mail) -> Resu
     put_encrypted(conn, KIND_MAIL, &mail.id, &encrypted)?;
     write_summary_tx(conn, key, &stored_mail, &encrypted)
 }
+fn decode_stored_attachment(key: &str, record: StoredAttachment) -> Result<Vec<u8>, StoreError> {
+    let bytes = BASE64
+        .decode(record.content)
+        .map_err(|_| StoreError::CorruptRecord {
+            kind: KIND_ATTACHMENT.into(),
+            id: key.into(),
+        })?;
+    if bytes.len() > 524_288 {
+        return Err(StoreError::CorruptRecord {
+            kind: KIND_ATTACHMENT.into(),
+            id: key.into(),
+        });
+    }
+    Ok(bytes)
+}
+
 fn attachment_key(mail_id: &str, attachment_id: &str) -> String {
     format!("{mail_id}:{attachment_id}")
 }

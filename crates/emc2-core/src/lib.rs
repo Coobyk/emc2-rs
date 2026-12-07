@@ -4,6 +4,7 @@
 pub mod compose_content;
 pub mod content;
 pub mod fixtures;
+pub mod forward;
 pub mod ical;
 pub mod inbox_autopilot;
 pub mod inbox_tabs;

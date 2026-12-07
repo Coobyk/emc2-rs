@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use emc2_core::forward::{ForwardAttachmentSource, forward_content_with};
 use emc2_core::{
     Account, AccountCredentials, AgentGrant, AgentProposal, AgentProposalReceipt,
     AgentProposalStatus, CalendarEvent, CalendarEventSource, Commitment, ComposePreferences, Draft,
@@ -47,6 +48,33 @@ const KIND_PROJECT: &str = "project";
 const KIND_PROPOSAL: &str = "proposal";
 const KIND_COMPOSE: &str = "compose";
 const DAY_MS: i64 = 86_400_000;
+
+fn valid_forward_metadata(file: &emc2_core::MailAttachment) -> bool {
+    let valid_filename = !file.filename.is_empty()
+        && file.filename.chars().count() <= 255
+        && file.filename != "."
+        && file.filename != ".."
+        && !file
+            .filename
+            .chars()
+            .any(|ch| ch.is_control() || ch == '\u{7f}' || matches!(ch, '/' | '\\' | ':'));
+    let valid_type_part = |value: &str| {
+        !value.is_empty()
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'_' | b'!' | b'#' | b'$' | b'&' | b'^' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    let valid_content_type = file.content_type.len() <= 127
+        && file
+            .content_type
+            .split_once('/')
+            .is_some_and(|(kind, subtype)| valid_type_part(kind) && valid_type_part(subtype));
+    valid_filename && valid_content_type
+}
 
 type OnlineCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -283,6 +311,12 @@ pub enum BackendEvent {
     },
     DraftSaveFinished {
         client_draft_id: String,
+        result: Result<Draft, String>,
+    },
+    ForwardFinished {
+        mail_id: String,
+        account_id: String,
+        request_id: u64,
         result: Result<Draft, String>,
     },
     OutboxEnqueueFinished {
@@ -2068,11 +2102,18 @@ impl BackendWorker {
         let mut groups: Vec<(String, Vec<Mail>)> = Vec::new();
         for mail in requested {
             match self.store.get_mail(&mail.id) {
-                Ok(Some(before))
-                    if before.account_id == mail.account_id
-                        && before.remote_id == mail.remote_id =>
-                {
-                    if before.unread == unread {
+                Ok(Some(before)) if before.account_id == mail.account_id => {
+                    if before.direction == Some(MailDirection::Sent) {
+                        let result = Err(BackendError(
+                            "This action is unavailable for Sent mail.".into(),
+                        ));
+                        self.emit_mail_save_completion(
+                            before.id.clone(),
+                            before.account_id.clone(),
+                            &result,
+                            false,
+                        );
+                    } else if before.unread == unread {
                         self.emit_mail_save_completion(
                             before.id.clone(),
                             before.account_id.clone(),
@@ -2091,9 +2132,7 @@ impl BackendWorker {
                     }
                 }
                 Ok(Some(_)) => {
-                    let result = Err(BackendError(
-                        "Cached message identity changed. Refresh before acting.".into(),
-                    ));
+                    let result = Err(BackendError("Message account changed.".into()));
                     self.emit_mail_save_completion(mail.id, mail.account_id, &result, false);
                 }
                 Ok(None) => {
@@ -2192,6 +2231,14 @@ impl BackendWorker {
             }
             BackendCommand::SaveMailReadBatch(mails) => {
                 self.save_read_batch_with_events(mails).await
+            }
+            BackendCommand::PrepareForward {
+                mail_id,
+                account_id,
+                request_id,
+            } => {
+                self.prepare_forward(&mail_id, &account_id, request_id);
+                Ok(())
             }
             BackendCommand::RetrieveAttachment {
                 mail_id,
@@ -3414,10 +3461,8 @@ impl BackendWorker {
             // Keep it cache-local rather than inventing provider state.
             return self.store.save_mail(&requested).map_err(BackendError::from);
         };
-        if before.account_id != requested.account_id || before.remote_id != requested.remote_id {
-            return Err(BackendError(
-                "Cached message identity changed. Refresh before acting.".into(),
-            ));
+        if before.account_id != requested.account_id {
+            return Err(BackendError("Message account changed.".into()));
         }
         let unread_changed = before.unread != requested.unread;
         let archive_changed = before.archived != requested.archived;
@@ -3730,6 +3775,63 @@ impl BackendWorker {
             let summary = emc2_mail::sync_logos(&profile_dir, &domains).await;
             active.store(false, Ordering::SeqCst);
             sink.emit(BackendEvent::LogoSyncFinished(summary));
+        });
+    }
+
+    fn forward_attachment_source(
+        &self,
+        mail: &Mail,
+        file: &emc2_core::MailAttachment,
+    ) -> Option<ForwardAttachmentSource> {
+        if file.unavailable.unwrap_or(false) || !valid_forward_metadata(file) {
+            return None;
+        }
+        if let Some(upload_id) = &file.upload_id
+            && let Ok(Some(upload)) = self.store.get_upload(upload_id)
+            && upload.complete
+            && upload.account_id == mail.account_id
+            && upload.filename == file.filename
+            && upload.content_type == file.content_type
+            && upload.size == file.size
+        {
+            return Some(ForwardAttachmentSource::Stored {
+                id: upload_id.clone(),
+                filename: file.filename.clone(),
+                content_type: file.content_type.clone(),
+                size: file.size,
+            });
+        }
+        let bytes = self
+            .store
+            .get_attachment_bytes_for_account(&mail.id, &file.id, &mail.account_id)
+            .ok()
+            .flatten()?;
+        Some(ForwardAttachmentSource::Inline {
+            filename: file.filename.clone(),
+            content_type: file.content_type.clone(),
+            content_base64: base64_encode(&bytes),
+            size: bytes.len() as u64,
+        })
+    }
+
+    fn prepare_forward(&mut self, mail_id: &str, account_id: &str, request_id: u64) {
+        let result = (|| -> Result<Draft, BackendError> {
+            let mail = self
+                .store
+                .get_mail(mail_id)?
+                .ok_or_else(|| BackendError("Message not found.".into()))?;
+            let content =
+                forward_content_with(&mail, |file| self.forward_attachment_source(&mail, file))
+                    .map_err(BackendError::new)?;
+            self.store
+                .create_draft(&mail.account_id, content)
+                .map_err(BackendError::from)
+        })();
+        self.sink.emit(BackendEvent::ForwardFinished {
+            mail_id: mail_id.into(),
+            account_id: account_id.into(),
+            request_id,
+            result: result.map_err(|error| error.to_string()),
         });
     }
 
@@ -6599,6 +6701,7 @@ mod tests {
                 BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::ForwardFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
@@ -6739,6 +6842,7 @@ mod tests {
                 | BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::ForwardFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
@@ -7025,6 +7129,7 @@ mod tests {
                 BackendEvent::Notice { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::ForwardFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::OutboxUpdated(_)
@@ -7108,6 +7213,7 @@ mod tests {
                 | BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::ForwardFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
@@ -7532,6 +7638,7 @@ mod tests {
                 | BackendEvent::GmailOAuthStarted { .. }
                 | BackendEvent::MailSaveFinished { .. }
                 | BackendEvent::DraftSaveFinished { .. }
+                | BackendEvent::ForwardFinished { .. }
                 | BackendEvent::OutboxEnqueueFinished { .. }
                 | BackendEvent::OutboxCancelFinished { .. }
                 | BackendEvent::Notice { .. }
@@ -8862,6 +8969,119 @@ mod tests {
         );
     }
 
+    #[test]
+    fn forward_preparation_persists_plain_text_draft_with_cached_attachments() {
+        let (store, dir) = synthetic_store("forward-preparation");
+        let bridge = BackendBridge::with_shared_store(
+            Arc::clone(&store),
+            dir,
+            Arc::new(MockTransport::new()),
+        );
+        let mut mail = store
+            .get_mail("work-001")
+            .expect("read source")
+            .expect("source exists");
+        mail.cc = Some("Copied Person <copy@example.test>".into());
+        mail.html = Some(Some(
+            "<img src=\"https://example.test/private\"><script>alert(1)</script>".into(),
+        ));
+        mail.attachments = Some(vec![
+            emc2_core::MailAttachment {
+                id: "cached".into(),
+                filename: "local.txt".into(),
+                content_type: "text/plain".into(),
+                size: 5,
+                unavailable: None,
+                content_id: None,
+                upload_id: None,
+                source_index: None,
+                remote_part: None,
+                size_is_estimate: None,
+                content: Some(b"hello".to_vec()),
+            },
+            emc2_core::MailAttachment {
+                id: "missing".into(),
+                filename: "missing.txt".into(),
+                content_type: "text/plain".into(),
+                size: 5,
+                unavailable: Some(true),
+                content_id: None,
+                upload_id: None,
+                source_index: None,
+                remote_part: None,
+                size_is_estimate: None,
+                content: None,
+            },
+        ]);
+        store.save_mail(&mail).expect("save source");
+
+        bridge
+            .send(BackendCommand::PrepareForward {
+                mail_id: mail.id.clone(),
+                account_id: mail.account_id.clone(),
+                request_id: 77,
+            })
+            .expect("forward command accepted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let draft = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "forward completion was not reported");
+            let Some(event) = bridge.recv_event(remaining) else {
+                continue;
+            };
+            if let BackendEvent::ForwardFinished {
+                mail_id,
+                account_id,
+                request_id,
+                result,
+            } = event
+            {
+                assert_eq!(mail_id, mail.id);
+                assert_eq!(account_id, mail.account_id);
+                assert_eq!(request_id, 77);
+                break result.expect("forward draft prepared");
+            }
+        };
+        assert_eq!(draft.subject, "Fwd: Atlas launch checklist");
+        assert!(draft.to.is_empty());
+        assert!(draft.in_reply_to.is_none());
+        assert!(draft.thread_id.is_none());
+        assert!(draft.references.is_none());
+        assert!(
+            draft
+                .body
+                .contains("---------- Forwarded message ----------")
+        );
+        assert!(
+            draft
+                .body
+                .contains("From: Maya Chen <maya.chen@example.org>")
+        );
+        assert!(draft.body.contains("Subject: Atlas launch checklist"));
+        assert!(draft.body.contains("Cc: Copied Person <copy@example.test>"));
+        assert!(
+            draft
+                .body
+                .contains("The remaining risk is the email migration window.")
+        );
+        assert!(!draft.body.contains("https://example.test/private"));
+        assert!(
+            draft
+                .body
+                .contains("Attachments not included:\n- missing.txt")
+        );
+        assert!(matches!(
+            draft.attachments.as_deref(),
+            Some([DraftAttachment::Inline { filename, content_type, content }])
+                if filename == "local.txt" && content_type == "text/plain" && content == "aGVsbG8="
+        ));
+        let persisted = store
+            .get_draft(&mail.account_id, &draft.id)
+            .expect("read persisted draft")
+            .expect("forward draft persisted");
+        assert_eq!(persisted, draft);
+    }
+
     fn seed_read_batch_pair(store: &MailStore, prefix: &str) -> Vec<Mail> {
         let template = store
             .list_mails()
@@ -8927,6 +9147,54 @@ mod tests {
                 .iter()
                 .any(|call| matches!(call, emc2_mail::MockCall::Unread { .. })),
             "successful batch rows used the single-message path: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn read_batch_sent_rows_fail_before_any_provider_attempt() {
+        let (store, dir) = synthetic_store("read-batch-sent");
+        let transport = Arc::new(MockTransport::new());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let mut mail = seed_read_batch_pair(store.as_ref(), "batch-sent")
+            .into_iter()
+            .next()
+            .expect("seeded mail");
+        mail.direction = Some(MailDirection::Sent);
+        store.save_mail(&mail).expect("save sent mail");
+        let mut requested = mail.clone();
+        requested.unread = false;
+        bridge
+            .send(BackendCommand::SaveMailReadBatch(vec![requested]))
+            .expect("batch command accepted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "sent row outcome was not reported");
+            let Some(BackendEvent::MailSaveFinished {
+                mail_id,
+                result,
+                provider_attempted,
+                ..
+            }) = bridge.recv_event(remaining)
+            else {
+                continue;
+            };
+            if mail_id != mail.id {
+                continue;
+            }
+            assert_eq!(
+                result.unwrap_err(),
+                "This action is unavailable for Sent mail."
+            );
+            assert!(!provider_attempted);
+            break;
+        }
+        assert!(transport.calls().is_empty());
+        assert!(
+            store
+                .get_mail(&mail.id)
+                .expect("read mail")
+                .is_some_and(|current| current.unread)
         );
     }
 

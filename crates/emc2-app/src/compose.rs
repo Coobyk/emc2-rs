@@ -24,7 +24,6 @@ fn title_for(mode: ComposeMode) -> &'static str {
     match mode {
         ComposeMode::New => "New message",
         ComposeMode::Reply | ComposeMode::ReplyAll => "Reply",
-        ComposeMode::Forward => "Forward",
     }
 }
 
@@ -1721,7 +1720,7 @@ fn resume_draft_guarded(s: &mut AppState, draft_id: String) {
         return;
     }
     if let Some(draft) = s.drafts.iter().find(|draft| draft.id == draft_id).cloned() {
-        s.compose = Some(ComposeState::from_draft(&draft));
+        s.open_composer(ComposeState::from_draft(&draft));
     }
 }
 

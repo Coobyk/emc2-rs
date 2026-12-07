@@ -14,9 +14,11 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Forward now uses backend preparation like Electron: one mutation-tracked request per source message, no duplicate or composer replacement while busy, persisted encrypted drafts built from cached plain text with validated cached/stored attachments and explicit omission names, exact no-send failure/background notices, and generation/navigation/source/account invalidation before the delayed composer opens. The composer title follows the draft contract rather than a separate Forward mode.
+
 - Single-message local action receipts now match Electron semantics and copy: archive publishes “Email archived.” without a local Undo receipt, pin/unpin, snooze/unsnooze and handle/unhandle publish their exact success copy with Undo, manual Handled records do not invent a reason, stale Undo remains conflict-protected, and Gmail-label saving marks the message mutation-busy while the provider write is pending.
 
-- Teach dialogs now enforce the original 300-character literal-condition and 500-character reason limits, disable Teach while that message already has a mutation pending, and show the original small confirmation icon in the reviewed-rule apply action.
+- Teach dialogs now enforce the original 300-character literal-condition and 500-character reason limits, allow Teach to open while that message has a mutation pending while disabling preview/apply inside the dialog, and show the original small confirmation icon in the reviewed-rule apply action.
 
 - Bulk Snooze and Trash now use the original centered dialogs: Snooze selected messages has one browser-style datetime input with future/one-year validation and a count-specific submit button, Trash asks the exact recovery warning before submission, row Trash quick actions open the single-message confirmation dialog, selection submission preserves click insertion order, and archive/inbox/snooze/pin/unpin/trash execution carries the explicit action through the backend instead of inferring it from optimistic field diffs. Trash now uses the provider trash operation and removes the cached row; repeated archive operations still reach the provider, while pin/unpin/snooze remain local-only.
 

@@ -590,12 +590,8 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
         .contains(&(mail.id.clone(), mail.account_id.clone()));
     let pending_reason = || pending.then(|| "An action is pending for this email".into());
     let syncing_reason = || state.syncing.then(|| "Mail is syncing".into());
-    let compose_reason = || {
-        state
-            .compose
-            .is_some()
-            .then(|| "Another action is in progress".into())
-    };
+    let compose_reason =
+        || (!state.pending_sends.is_empty()).then(|| "Another action is in progress".into());
     let mailbox_reason = || {
         if mail.archived {
             Some("Already archived".into())
@@ -652,9 +648,7 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
             .or_else(pending_reason)
             .or_else(syncing_reason),
         MailActionKind::Track | MailActionKind::Meeting => compose_reason(),
-        MailActionKind::Teach => pending_reason()
-            .or_else(compose_reason)
-            .or_else(syncing_reason),
+        MailActionKind::Teach => compose_reason().or_else(syncing_reason),
     }
 }
 
@@ -1988,6 +1982,10 @@ fn teach_text_field(
 }
 
 fn teach_review_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let teach_busy = state
+        .teach_form
+        .as_ref()
+        .is_some_and(|form| state.mail_mutation_busy(&form.mail_id));
     let ui_state = TEACH_UI.with(|ui| ui.borrow().clone());
     let needs_literal = matches!(
         ui_state.condition,
@@ -2009,7 +2007,7 @@ fn teach_review_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 "teach-generate-preview",
                 kit,
                 ButtonVariant::Neutral,
-                literal_missing,
+                literal_missing || teach_busy,
                 generate_teach_preview,
             ));
     if let Some(error) = ui_state.error {
@@ -2226,6 +2224,7 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<
     let preview_ready = teach_preview_data(state)
         .ok()
         .is_some_and(|(digest, _, _)| ui_state.preview_digest.as_deref() == Some(digest.as_str()));
+    let teach_busy = state.mail_mutation_busy(&form.mail_id);
     let mut body = col()
         .key("teach-body")
         .w_full()
@@ -2331,7 +2330,7 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Vec<
                     &icons::CHECK,
                     kit,
                     ButtonVariant::Neutral,
-                    !preview_ready,
+                    !preview_ready || teach_busy,
                     |s: &mut AppState| commit_reviewed_teach_rule(s),
                 )),
         );
@@ -3588,7 +3587,7 @@ fn confirm_unsubscribe(s: &mut AppState, mail_id: &str) {
             compose.subject.replace_text(subject);
             compose.body.replace_text(body);
             compose.save_status = "Unsaved unsubscribe draft".into();
-            s.compose = Some(compose);
+            s.open_composer(compose);
         }
         Some(Unsubscribe::Post { .. }) | Some(Unsubscribe::Link { .. }) => {
             s.status_note = Some(
@@ -5329,15 +5328,15 @@ mod tests {
     }
 
     #[test]
-    fn teach_action_is_unavailable_while_the_message_is_mutating() {
+    fn teach_action_can_open_while_the_message_is_mutating() {
         let mut state = AppState::demo();
         let mail = state.messages[0].clone();
         state
             .mail_mutations
             .insert((mail.id.clone(), mail.account_id.clone()));
         assert_eq!(
-            action_disabled(&state, Some(&mail), MailActionKind::Teach).as_deref(),
-            Some("An action is pending for this email")
+            action_disabled(&state, Some(&mail), MailActionKind::Teach),
+            None
         );
     }
 

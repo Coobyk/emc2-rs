@@ -865,9 +865,17 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                 );
             }
         },
+        BackendEvent::ForwardFinished {
+            mail_id,
+            account_id,
+            request_id,
+            result,
+        } => {
+            state.finish_forward_preparation(&mail_id, &account_id, request_id, result);
+        }
         BackendEvent::EventInvitationFinished(result) => match result {
             Ok(draft) => {
-                state.compose = Some(ComposeState::from_draft(&draft));
+                state.open_composer(ComposeState::from_draft(&draft));
                 state.status_note =
                     Some("Draft prepared. Review it and press Send to notify attendees.".into());
             }
@@ -877,7 +885,7 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
         },
         BackendEvent::InvitationReplyFinished(result) => match result {
             Ok(draft) => {
-                state.compose = Some(ComposeState::from_draft(&draft));
+                state.open_composer(ComposeState::from_draft(&draft));
                 state.status_note = Some(
                     "Response saved locally. Review the reply draft and press Send to notify the organizer.".into(),
                 );
@@ -1179,7 +1187,7 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
                     Ok(crate::backend::OfferTimesOutcome::Draft(draft)),
                 ) => {
                     state.offer_times.error = None;
-                    state.compose = Some(ComposeState::from_draft(&draft));
+                    state.open_composer(ComposeState::from_draft(&draft));
                     state.status_note = Some("Draft prepared. Review it and press Send.".into());
                 }
                 (

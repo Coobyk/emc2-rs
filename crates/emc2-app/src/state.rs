@@ -563,6 +563,16 @@ impl NavigationLocation {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingForwardPreparation {
+    pub request_id: u64,
+    pub mail_id: String,
+    pub account_id: String,
+    pub remote_id: String,
+    pub location: NavigationLocation,
+    pub compose_generation: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavigationHistory {
     pub entries: Vec<NavigationLocation>,
@@ -779,7 +789,6 @@ pub enum ComposeMode {
     New,
     Reply,
     ReplyAll,
-    Forward,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1575,6 +1584,11 @@ pub enum BackendCommand {
         action: BulkMailAction,
     },
     SaveMailReadBatch(Vec<Mail>),
+    PrepareForward {
+        mail_id: String,
+        account_id: String,
+        request_id: u64,
+    },
     DeleteMail(String),
     SaveRule(Rule),
     DeleteRule(String),
@@ -2071,6 +2085,8 @@ pub struct AppState {
     pub linux_local_key_fallback: bool,
     pub pending_commands: Vec<BackendCommand>,
     pub mail_mutations: BTreeSet<(String, String)>,
+    pub forward_preparation: Option<PendingForwardPreparation>,
+    pub compose_generation: u64,
     pub(crate) bulk_mail_batch: Option<ActiveBulkMailBatch>,
     pub bulk_mail_outcome: Option<BulkMailOutcome>,
     pub bulk_outcome_open: bool,
@@ -2303,6 +2319,8 @@ impl AppState {
             linux_local_key_fallback: false,
             pending_commands: Vec::new(),
             mail_mutations: BTreeSet::new(),
+            forward_preparation: None,
+            compose_generation: 0,
             bulk_mail_batch: None,
             bulk_mail_outcome: None,
             bulk_outcome_open: false,
@@ -4354,6 +4372,11 @@ impl AppState {
         false
     }
 
+    pub fn open_composer(&mut self, compose: ComposeState) {
+        self.compose_generation = self.compose_generation.saturating_add(1);
+        self.compose = Some(compose);
+    }
+
     pub fn open_new_compose(&mut self) {
         if self.keep_frozen_composer() {
             self.status_note =
@@ -4369,7 +4392,7 @@ impl AppState {
             .filter(|account| self.accounts.iter().any(|item| item.id == *account))
             .or_else(|| self.accounts.first().map(|account| account.id.clone()))
             .unwrap_or_default();
-        self.compose = Some(ComposeState::new(account_id, ComposeMode::New));
+        self.open_composer(ComposeState::new(account_id, ComposeMode::New));
     }
 
     pub fn open_reply(&mut self, mail_id: &str, reply_all: bool, inline: bool) {
@@ -4410,7 +4433,7 @@ impl AppState {
         compose.subject.replace_text(reply_subject(&mail.subject));
         compose.body.replace_text(quoted_body(&mail));
         compose.inline_under_mail_id = inline.then_some(mail.id.clone());
-        self.compose = Some(compose);
+        self.open_composer(compose);
     }
 
     pub fn open_forward(&mut self, mail_id: &str) {
@@ -4422,18 +4445,78 @@ impl AppState {
         else {
             return;
         };
-        if self.keep_frozen_composer() {
-            self.status_note =
-                Some("The current send is being queued; its composer stays open.".into());
+        if self.forward_preparation.is_some()
+            || self.compose.is_some()
+            || self.mail_mutation_busy(&mail.id)
+        {
             return;
         }
-        if self.compose.is_some() {
-            self.save_current_draft();
+        let request_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.forward_preparation = Some(PendingForwardPreparation {
+            request_id,
+            mail_id: mail.id.clone(),
+            account_id: mail.account_id.clone(),
+            remote_id: mail.remote_id.clone(),
+            location: self.navigation_location(),
+            compose_generation: self.compose_generation,
+        });
+        self.mail_mutations
+            .insert((mail.id.clone(), mail.account_id.clone()));
+        self.pending_commands.push(BackendCommand::PrepareForward {
+            mail_id: mail.id,
+            account_id: mail.account_id,
+            request_id,
+        });
+    }
+
+    pub fn finish_forward_preparation(
+        &mut self,
+        mail_id: &str,
+        account_id: &str,
+        request_id: u64,
+        result: Result<Draft, String>,
+    ) {
+        self.mail_mutations
+            .remove(&(mail_id.to_string(), account_id.to_string()));
+        let Some(request) = self.forward_preparation.clone() else {
+            return;
+        };
+        if request.request_id != request_id
+            || request.mail_id != mail_id
+            || request.account_id != account_id
+        {
+            return;
         }
-        let mut compose = ComposeState::new(mail.account_id.clone(), ComposeMode::Forward);
-        compose.subject.replace_text(forward_subject(&mail.subject));
-        compose.body.replace_text(forwarded_body(&mail));
-        self.compose = Some(compose);
+        self.forward_preparation = None;
+        let input_still_valid = self
+            .accounts
+            .iter()
+            .any(|account| account.id == request.account_id)
+            && self.messages.iter().any(|mail| {
+                mail.id == request.mail_id
+                    && mail.account_id == request.account_id
+                    && mail.remote_id == request.remote_id
+            })
+            && self.navigation_location() == request.location
+            && self.compose_generation == request.compose_generation
+            && self.compose.is_none();
+        match result {
+            Ok(draft) if input_still_valid => {
+                self.upsert_draft_snapshot(draft.clone());
+                self.open_composer(ComposeState::from_draft(&draft));
+            }
+            Ok(draft) => {
+                self.upsert_draft_snapshot(draft);
+                self.status_note = Some(
+                    "Forward finished in the background. Check Drafts for recovery. No mail was sent."
+                        .into(),
+                );
+            }
+            Err(_) => {
+                self.status_note = Some("Forward could not be prepared. No mail was sent.".into());
+            }
+        }
     }
 
     pub fn save_current_draft(&mut self) {
@@ -4757,7 +4840,7 @@ impl AppState {
         } else if self.compose.is_none() {
             let mut compose = ComposeState::from_draft(&snapshot);
             compose.save_status = format!("Not queued: {error}. Exact draft preserved.");
-            self.compose = Some(compose);
+            self.open_composer(compose);
         }
     }
 
@@ -5010,7 +5093,7 @@ impl AppState {
         if opened_composer {
             let mut compose = ComposeState::from_draft(&restored);
             compose.save_status = "Recovered unsent draft".into();
-            self.compose = Some(compose);
+            self.open_composer(compose);
         }
         Ok(OutboxCancelCompletion {
             composer_preserved: open_requested && composer_active,
@@ -6985,6 +7068,51 @@ impl AppState {
             }
         }
         self.finish_bulk_batch_if_ready();
+        let forward_commands = self
+            .pending_commands
+            .iter()
+            .filter_map(|command| match command {
+                BackendCommand::PrepareForward {
+                    mail_id,
+                    account_id,
+                    request_id,
+                } => Some((mail_id.clone(), account_id.clone(), *request_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (mail_id, account_id, request_id) in forward_commands {
+            let result = self
+                .messages
+                .iter()
+                .find(|mail| mail.id == mail_id)
+                .cloned()
+                .ok_or_else(|| "Message not found.".to_string())
+                .and_then(|mail| {
+                    emc2_core::forward::forward_content_with(&mail, |_| None).map(|content| {
+                        let id = format!("forward-draft-{request_id}");
+                        Draft {
+                            calendar_context: None,
+                            id,
+                            account_id: mail.account_id.clone(),
+                            revision: 1,
+                            updated_at: self.now_ms(),
+                            send_unknown: false,
+                            html: content.html,
+                            invitation: content.invitation,
+                            cc: content.cc,
+                            bcc: content.bcc,
+                            attachments: content.attachments,
+                            to: content.to,
+                            subject: content.subject,
+                            body: content.body,
+                            in_reply_to: content.in_reply_to,
+                            thread_id: content.thread_id,
+                            references: content.references,
+                        }
+                    })
+                });
+            self.finish_forward_preparation(&mail_id, &account_id, request_id, result);
+        }
         self.mail_mutations.clear();
         self.pending_commands.retain(|command| {
             !matches!(
@@ -6992,6 +7120,7 @@ impl AppState {
                 BackendCommand::SaveMail(_)
                     | BackendCommand::SaveMailBulkAction { .. }
                     | BackendCommand::SaveMailReadBatch(_)
+                    | BackendCommand::PrepareForward { .. }
             )
         });
         true
@@ -7303,14 +7432,6 @@ fn reply_subject(subject: &str) -> String {
     }
 }
 
-fn forward_subject(subject: &str) -> String {
-    if subject.len() >= 4 && subject[..4].eq_ignore_ascii_case("fwd:") {
-        subject.to_string()
-    } else {
-        format!("Fwd: {subject}")
-    }
-}
-
 fn quoted_body(mail: &Mail) -> String {
     let quoted = mail
         .body
@@ -7321,13 +7442,6 @@ fn quoted_body(mail: &Mail) -> String {
     format!(
         "\n\nOn the original message, {} wrote:\n{quoted}",
         mail.sender
-    )
-}
-
-fn forwarded_body(mail: &Mail) -> String {
-    format!(
-        "\n\n---------- Forwarded message ---------\nFrom: {} <{}>\nSubject: {}\n\n{}",
-        mail.sender, mail.address, mail.subject, mail.body
     )
 }
 
@@ -8757,6 +8871,123 @@ mod tests {
         state.fixed_now_ms = Some(start + 2_500);
         state.poll_shell(0.0);
         assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn forward_prepares_one_backend_draft_and_opens_it() {
+        let mut state = AppState::demo();
+        let draft_count = state.drafts.len();
+        state.open_forward("work-001");
+        assert!(state.compose.is_none(), "preparation is asynchronous");
+        assert!(state.forward_preparation.is_some());
+        assert!(state.mail_mutation_busy("work-001"));
+        assert_eq!(
+            state
+                .pending_commands
+                .iter()
+                .filter(|command| matches!(command, BackendCommand::PrepareForward { .. }))
+                .count(),
+            1
+        );
+        state.open_forward("work-001");
+        assert_eq!(
+            state
+                .pending_commands
+                .iter()
+                .filter(|command| matches!(command, BackendCommand::PrepareForward { .. }))
+                .count(),
+            1,
+            "a busy forward does not submit a duplicate"
+        );
+
+        assert!(state.finish_demo_mail_mutations());
+        let compose = state.compose.as_ref().expect("forward draft opens");
+        assert_eq!(compose.subject.text, "Fwd: Atlas launch checklist");
+        assert!(compose.to.text.is_empty());
+        assert!(
+            compose
+                .body
+                .text
+                .contains("---------- Forwarded message ----------")
+        );
+        assert!(
+            compose
+                .body
+                .text
+                .contains("From: Maya Chen <maya.chen@example.org>")
+        );
+        assert!(
+            compose
+                .body
+                .text
+                .contains("To: Alex Morgan <alex.morgan@example.com>")
+        );
+        assert!(
+            compose
+                .body
+                .text
+                .contains("The remaining risk is the email migration window.")
+        );
+        assert_eq!(state.drafts.len(), draft_count + 1);
+        let draft = state.drafts.last().expect("forward draft saved");
+        assert_eq!(draft.in_reply_to, None);
+        assert_eq!(draft.thread_id, None);
+        assert_eq!(draft.references, None);
+        assert!(state.forward_preparation.is_none());
+        assert!(!state.mail_mutation_busy("work-001"));
+    }
+
+    #[test]
+    fn forward_completion_after_compose_generation_change_stays_in_background() {
+        let mut state = AppState::demo();
+        state.open_forward("work-001");
+        state.open_new_compose();
+        assert!(state.finish_demo_mail_mutations());
+        let compose = state
+            .compose
+            .as_ref()
+            .expect("replacement composer remains");
+        assert!(compose.subject.text.is_empty());
+        assert_eq!(
+            state.status_note.as_deref(),
+            Some(
+                "Forward finished in the background. Check Drafts for recovery. No mail was sent."
+            )
+        );
+    }
+
+    #[test]
+    fn forward_completion_after_navigation_change_stays_in_background() {
+        let mut state = AppState::demo();
+        state.open_forward("work-001");
+        state.account_filter = Some("acct-personal".into());
+        assert!(state.finish_demo_mail_mutations());
+        assert!(state.compose.is_none());
+        assert_eq!(
+            state.status_note.as_deref(),
+            Some(
+                "Forward finished in the background. Check Drafts for recovery. No mail was sent."
+            )
+        );
+    }
+
+    #[test]
+    fn forward_failure_uses_exact_no_send_notice_and_clears_mutation() {
+        let mut state = AppState::demo();
+        state.open_forward("work-001");
+        let request = state.forward_preparation.clone().expect("forward request");
+        state.finish_forward_preparation(
+            "work-001",
+            "acct-work",
+            request.request_id,
+            Err("synthetic failure".into()),
+        );
+        assert!(state.compose.is_none());
+        assert!(!state.mail_mutation_busy("work-001"));
+        assert_eq!(
+            state.status_note.as_deref(),
+            Some("Forward could not be prepared. No mail was sent.")
+        );
     }
 
     #[test]
