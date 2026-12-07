@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- The loopback IMAP harness now covers the core inbox sync path end-to-end: SELECT, metadata scan, BODY.PEEK literal transfer, raw-message parsing, flag mapping and mailbox binding.
+
 - Gmail-over-IMAP archive is harness-verified in both directions: atomic MOVE into a declared All Mail mailbox, and fail-closed behavior without one.
 
 - The loopback IMAP harness now answers `(UID ENVELOPE)` fetches, so inbox restoration is verified end-to-end: envelope Message-ID validation before mutation, atomic MOVE back to INBOX, and COPYUID identity rebinding.

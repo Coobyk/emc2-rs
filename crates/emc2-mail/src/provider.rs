@@ -5898,6 +5898,8 @@ pub(crate) mod test_imap {
     use std::net::TcpStream;
     use std::sync::{Arc, Mutex};
 
+    const HARNESS_RAW_MESSAGE: &[u8] = b"From: Sender <sender@example.org>\r\nTo: owner@example.com\r\nSubject: Harness sync subject\r\nMessage-ID: <harness-sync-1@example.org>\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHarness sync body.\r\n";
+
     /// Minimal scripted IMAP4rev1 server for the loopback protocol harness.
     /// It speaks just enough of the protocol for the provider's mutation
     /// paths and records every client line for exact-shape assertions.
@@ -6049,11 +6051,43 @@ pub(crate) mod test_imap {
                             );
                         }
                         "FETCH" => {
-                            let uid = rest.split_whitespace().nth(1).unwrap_or("0");
-                            let envelope = format!(
-                                "* 1 FETCH (UID {uid} ENVELOPE (\"Mon, 1 Jan 2024 00:00:00 +0000\" \"Subject\" ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Owner\" NIL \"owner\" \"example.com\")) NIL NIL NIL \"<harness-message-id@example.org>\"))"
-                            );
-                            write_line(&mut writer, &envelope);
+                            let requested = rest.split_whitespace().nth(1).unwrap_or("0");
+                            // Range/set queries answer with the single canned message.
+                            let uid = if requested.chars().all(|ch| ch.is_ascii_digit()) {
+                                requested
+                            } else {
+                                "11"
+                            };
+                            if rest.to_ascii_uppercase().contains("RFC822.SIZE") {
+                                write_line(
+                                    &mut writer,
+                                    &format!(
+                                        "* 1 FETCH (UID {uid} FLAGS (\\Seen) RFC822.SIZE {})",
+                                        HARNESS_RAW_MESSAGE.len()
+                                    ),
+                                );
+                            } else if rest.to_ascii_uppercase().contains("BODY.PEEK[]") {
+                                use std::io::Write as _;
+                                let head = format!(
+                                    "* 1 FETCH (UID {uid} FLAGS (\\Seen) BODY[] {{{}}}\r\n",
+                                    HARNESS_RAW_MESSAGE.len()
+                                );
+                                writer
+                                    .write_all(head.as_bytes())
+                                    .expect("write harness literal head");
+                                writer
+                                    .write_all(HARNESS_RAW_MESSAGE)
+                                    .expect("write harness literal body");
+                                writer
+                                    .write_all(b")\r\n")
+                                    .expect("write harness literal tail");
+                                writer.flush().expect("flush harness literal");
+                            } else {
+                                let envelope = format!(
+                                    "* 1 FETCH (UID {uid} ENVELOPE (\"Mon, 1 Jan 2024 00:00:00 +0000\" \"Subject\" ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Owner\" NIL \"owner\" \"example.com\")) NIL NIL NIL \"<harness-message-id@example.org>\"))"
+                                );
+                                write_line(&mut writer, &envelope);
+                            }
                             write_line(&mut writer, &format!("{tag} OK FETCH completed"));
                         }
                         _ => {
@@ -7206,9 +7240,13 @@ mod tests {
         let port = listener.local_addr().expect("address").port();
         std::thread::spawn(move || {
             use std::io::{BufRead, BufReader, Write};
-            let Ok((stream, _)) = listener.accept() else { return };
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
             let mut writer = stream.try_clone().expect("clone");
-            writer.write_all(b"* OK IMAP4rev1 harness ready\r\n").expect("greeting");
+            writer
+                .write_all(b"* OK IMAP4rev1 harness ready\r\n")
+                .expect("greeting");
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             loop {
@@ -7225,7 +7263,9 @@ mod tests {
                 let verb = parts.next().unwrap_or_default().to_ascii_uppercase();
                 let rest = parts.next().unwrap_or_default().to_ascii_uppercase();
                 let respond = |writer: &mut std::net::TcpStream, text: String| {
-                    writer.write_all(format!("{text}\r\n").as_bytes()).expect("write");
+                    writer
+                        .write_all(format!("{text}\r\n").as_bytes())
+                        .expect("write");
                     writer.flush().expect("flush");
                 };
                 match verb.as_str() {
@@ -7244,7 +7284,10 @@ mod tests {
                         ] {
                             respond(&mut writer, line.into());
                         }
-                        respond(&mut writer, format!("{tag} OK [READ-WRITE] SELECT completed"));
+                        respond(
+                            &mut writer,
+                            format!("{tag} OK [READ-WRITE] SELECT completed"),
+                        );
                     }
                     "UID" if rest.starts_with("STORE") => {
                         respond(&mut writer, format!("{tag} NO STORE rejected"));
@@ -7308,7 +7351,11 @@ mod tests {
         );
         let rebound = identity
             .remote_id
-            .or_else(|| identity.mailbox.map(|mailbox| format!("{}:{}", mailbox.uid_validity, mailbox.uid)))
+            .or_else(|| {
+                identity
+                    .mailbox
+                    .map(|mailbox| format!("{}:{}", mailbox.uid_validity, mailbox.uid))
+            })
             .expect("restore rebinds identity");
         assert!(
             rebound.ends_with(":77"),
@@ -7364,6 +7411,35 @@ mod tests {
         assert!(
             mv.contains("All Mail"),
             "Gmail archive targets the declared All Mail mailbox: {mv}"
+        );
+    }
+
+    #[tokio::test]
+    async fn imap_inbox_sync_fetches_and_parses_mail_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[("\\HasNoChildren", "INBOX")]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        let mails = transport
+            .sync_inbox(&account, 50)
+            .await
+            .expect("loopback sync succeeds");
+        assert_eq!(mails.len(), 1, "one canned message: {}", mails.len());
+        let mail = &mails[0];
+        assert_eq!(mail.subject, "Harness sync subject");
+        assert_eq!(mail.remote_id, "4242:11");
+        assert_eq!(mail.address, "sender@example.org");
+        assert!(!mail.unread, "the canned message carries \\Seen");
+        let binding = mail.mailbox.as_ref().expect("inbox binding");
+        assert_eq!(binding.path, "INBOX");
+        assert_eq!(binding.uid, 11);
+        let commands = harness.commands();
+        assert!(
+            commands
+                .iter()
+                .any(|line| line.to_ascii_uppercase().contains("BODY.PEEK[]")),
+            "bodies are peeked without setting flags: {commands:?}"
         );
     }
 
