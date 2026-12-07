@@ -160,7 +160,7 @@ still require current test receipts before being claimed for a change:
 - Privacy redaction covers names, addresses, postal lines and private image
   URLs. Remote-image fetching rejects private or non-HTTPS sources before
   network access and is bounded to 5 MiB.
-- Done/archive semantics preserve local pin, snooze, handled and review state.
+- Done/archive semantics preserve local pin, snooze, handled and review state. Provider archive/restore no longer clears snooze; Move to Inbox, unsnooze and unhandle are independent actions, snooze requires actionable non-sent/non-archived mail plus a future time within one year, and sent mail exposes only pin/trash/compose-style actions like the Electron controls.
   Handled mail is local and reversible; it is not provider deletion.
 - Draft and outbox operations use exact source revisions. Undo restores a
   draft only before provider submission. Unknown send outcomes require manual

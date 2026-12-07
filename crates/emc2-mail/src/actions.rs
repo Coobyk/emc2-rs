@@ -211,7 +211,6 @@ impl MailService {
         let (mut mail, account) = self.require_mail_account(id)?;
         self.transport.archive_remote(&account, &mail).await?;
         mail.archived = true;
-        mail.snoozed_until = None;
         self.store.save_mail(&mail)?;
         Ok(mail)
     }
@@ -314,8 +313,16 @@ impl MailService {
             .ok_or_else(|| MailError::NotFound("Mail not found.".into()))?;
         if until_ms.is_some() && mail.archived {
             return Err(MailError::InvalidInput(
-                "Archived mail cannot be snoozed.".into(),
+                "Archived mail cannot be snoozed. Move it to Inbox first.".into(),
             ));
+        }
+        if let Some(until) = until_ms {
+            let now = now_ms();
+            if until < now || until > now + 366 * 86_400_000 {
+                return Err(MailError::InvalidInput(
+                    "Choose a snooze time within the next year.".into(),
+                ));
+            }
         }
         mail.snoozed_until = until_ms;
         self.store.save_mail(&mail)?;

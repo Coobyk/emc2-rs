@@ -3150,7 +3150,6 @@ impl BackendWorker {
         }
         if archive_changed {
             updated.archived = !restore_inbox;
-            updated.snoozed_until = None;
             if restore_inbox {
                 updated.mailbox = None;
                 let mut labels = updated.label_ids.unwrap_or_default();
@@ -8487,6 +8486,8 @@ mod tests {
             .into_iter()
             .find(|mail| !mail.archived)
             .expect("inbox mail");
+        mail.snoozed_until = Some(now_ms() + 60_000);
+        store.save_mail(&mail).expect("save snooze");
         mail.archived = true;
         bridge
             .send(BackendCommand::SaveMail(mail.clone()))
@@ -8502,6 +8503,15 @@ mod tests {
                     .is_some_and(|mailbox| mailbox.path == "Archive" && mailbox.uid == 99)
             },
             "confirmed archive identity did not commit",
+        );
+        assert_eq!(
+            store
+                .get_mail(&mail.id)
+                .expect("read mail")
+                .expect("mail exists")
+                .snoozed_until,
+            mail.snoozed_until,
+            "provider archive preserves the independent local snooze state"
         );
     }
 

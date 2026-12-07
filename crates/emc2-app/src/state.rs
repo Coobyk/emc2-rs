@@ -2640,6 +2640,14 @@ impl AppState {
     }
 
     pub fn open_snooze_dialog(&mut self, mail_id: &str) {
+        if self
+            .messages
+            .iter()
+            .find(|mail| mail.id == mail_id)
+            .is_some_and(|mail| mail.archived || is_sent(mail))
+        {
+            return;
+        }
         self.dialog = Some(DialogKind::Snooze(mail_id.to_string()));
         self.menu_anchor = None;
         self.menu_focus_key = None;
@@ -3413,7 +3421,7 @@ impl AppState {
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
             was_archived = mail.archived;
-            if !mail.archived {
+            if !mail.archived && !is_sent(mail) {
                 mail.archived = true;
                 changed = true;
             }
@@ -3439,6 +3447,8 @@ impl AppState {
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
             && mail.handled.is_none()
+            && !mail.archived
+            && !is_sent(mail)
         {
             previous = mail.handled.clone();
             mail.handled = Some(MailHandled {
@@ -3467,7 +3477,9 @@ impl AppState {
 
     pub fn toggle_unread(&mut self, id: &str) {
         let mut changed = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
+        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
+            && !is_sent(mail)
+        {
             mail.unread = !mail.unread;
             changed = true;
         }
@@ -3490,7 +3502,14 @@ impl AppState {
     pub fn snooze_mail(&mut self, id: &str, until_ms: i64) {
         let mut previous = None;
         let mut changed = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
+        let now = self.now_ms();
+        if until_ms < now || until_ms > now + 366 * 86_400_000 {
+            return;
+        }
+        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
+            && !mail.archived
+            && !is_sent(mail)
+        {
             previous = mail.snoozed_until;
             mail.snoozed_until = Some(until_ms);
             changed = true;
@@ -3540,6 +3559,7 @@ impl AppState {
             let mut changed = false;
             if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
                 && !mail.archived
+                && !is_sent(mail)
             {
                 mail.archived = true;
                 changed = true;
@@ -3558,6 +3578,8 @@ impl AppState {
             let mut changed = false;
             if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
                 && mail.handled.is_none()
+                && !mail.archived
+                && !is_sent(mail)
             {
                 mail.handled = Some(MailHandled {
                     at: now,
@@ -3580,6 +3602,7 @@ impl AppState {
         for id in &ids {
             let mut changed = false;
             if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+                && !is_sent(mail)
                 && mail.unread != unread
             {
                 mail.unread = unread;
@@ -5626,6 +5649,7 @@ impl AppState {
     pub fn set_mail_unread(&mut self, mail_id: &str, unread: bool) {
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
+            && !is_sent(mail)
             && mail.unread != unread
         {
             mail.unread = unread;
@@ -5636,22 +5660,30 @@ impl AppState {
         }
     }
 
-    pub fn move_mail_to_inbox(&mut self, mail_id: &str) {
+    pub fn restore_mail_to_inbox(&mut self, mail_id: &str) {
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
-            && (mail.archived
-                || mail.handled.is_some()
-                || mail.snoozed_until.is_some()
-                || is_trash(mail))
+            && !is_sent(mail)
+            && (mail.archived || is_trash(mail))
         {
             mail.archived = false;
-            mail.handled = None;
-            mail.snoozed_until = None;
             if let Some(mailbox) = mail.mailbox.as_mut()
                 && mailbox.path.eq_ignore_ascii_case("trash")
             {
                 mailbox.path = "INBOX".into();
             }
+            changed = true;
+        }
+        if changed {
+            self.save_mail_command(mail_id);
+        }
+    }
+
+    pub fn unsnooze_mail(&mut self, mail_id: &str) {
+        let mut changed = false;
+        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
+            && mail.snoozed_until.take().is_some()
+        {
             changed = true;
         }
         if changed {
@@ -5817,7 +5849,7 @@ impl AppState {
             }
             A::Inbox if mail_scope => {
                 if let Some(id) = self.action_mail_id() {
-                    self.move_mail_to_inbox(&id);
+                    self.restore_mail_to_inbox(&id);
                     true
                 } else {
                     false
@@ -6460,6 +6492,10 @@ fn calendar_day(now: i64) -> (String, (i32, u32)) {
     )
 }
 
+fn is_sent(mail: &Mail) -> bool {
+    mail.direction == Some(MailDirection::Sent)
+}
+
 fn is_trash(mail: &Mail) -> bool {
     mail.mailbox
         .as_ref()
@@ -6797,6 +6833,86 @@ mod tests {
                 .find(|mail| mail.id == id)
                 .is_some_and(|mail| !mail.archived)
         );
+    }
+
+    #[test]
+    fn inbox_restore_and_unsnooze_change_independent_flags() {
+        let mut state = AppState::demo();
+        let id = state.messages[0].id.clone();
+        let now = state.now_ms();
+        let snoozed_until = now + 60_000;
+        {
+            let mail = &mut state.messages[0];
+            mail.archived = true;
+            mail.snoozed_until = Some(snoozed_until);
+            mail.handled = Some(MailHandled {
+                at: now,
+                by: MailHandledBy::You,
+                agent_id: None,
+                agent_name: None,
+                reason: None,
+            });
+        }
+        state.restore_mail_to_inbox(&id);
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("message remains cached");
+        assert!(!mail.archived);
+        assert_eq!(mail.snoozed_until, Some(snoozed_until));
+        assert!(mail.handled.is_some());
+        state.unsnooze_mail(&id);
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("message remains cached");
+        assert_eq!(mail.snoozed_until, None);
+        assert!(mail.handled.is_some());
+    }
+
+    #[test]
+    fn sent_mail_exposes_only_pin_trash_and_compose_actions() {
+        let mut state = AppState::demo();
+        let id = state.messages[0].id.clone();
+        state.messages[0].direction = Some(MailDirection::Sent);
+        state.messages[0].archived = false;
+        state.messages[0].unread = false;
+        let command_start = state.pending_commands.len();
+        state.archive_mail(&id);
+        state.mark_handled(&id);
+        state.open_snooze_dialog(&id);
+        state.toggle_unread(&id);
+        state.set_mail_unread(&id, true);
+        state.restore_mail_to_inbox(&id);
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("message remains cached");
+        assert!(!mail.archived);
+        assert!(mail.handled.is_none());
+        assert!(!mail.unread);
+        assert_eq!(state.dialog, None);
+        assert_eq!(state.pending_commands.len(), command_start);
+    }
+
+    #[test]
+    fn snooze_requires_actionable_mail_and_a_future_time_within_one_year() {
+        let mut state = AppState::demo();
+        let id = state.messages[0].id.clone();
+        let command_start = state.pending_commands.len();
+        state.snooze_mail(&id, state.now_ms() - 1);
+        assert_eq!(state.messages[0].snoozed_until, None);
+        assert_eq!(state.pending_commands.len(), command_start);
+        state.messages[0].archived = true;
+        state.snooze_mail(&id, state.now_ms() + 60_000);
+        assert_eq!(state.messages[0].snoozed_until, None);
+        state.messages[0].archived = false;
+        let until = state.now_ms() + 60_000;
+        state.snooze_mail(&id, until);
+        assert_eq!(state.messages[0].snoozed_until, Some(until));
     }
 
     #[test]

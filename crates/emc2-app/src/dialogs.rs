@@ -657,7 +657,8 @@ fn execute_mail_action(s: &mut AppState, kind: MailActionKind, mail_id: &str) {
             }
         }
         MailActionKind::Unread => s.toggle_unread(mail_id),
-        MailActionKind::Inbox | MailActionKind::Unsnooze => s.move_mail_to_inbox(mail_id),
+        MailActionKind::Inbox => s.restore_mail_to_inbox(mail_id),
+        MailActionKind::Unsnooze => s.unsnooze_mail(mail_id),
         MailActionKind::Pin => s.toggle_pin(mail_id),
         MailActionKind::Reply => s.open_reply(mail_id, false, false),
         MailActionKind::ReplyAll => s.open_reply(mail_id, true, false),

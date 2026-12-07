@@ -117,7 +117,9 @@ async fn archive_uses_provider_and_local_only_states_do_not() {
     let store = test_store();
     let account = account("a");
     store.save_account(&account).unwrap();
-    let item = mail("a", "1:2");
+    let mut item = mail("a", "1:2");
+    let original_snooze = chrono::Utc::now().timestamp_millis() + 60_000;
+    item.snoozed_until = Some(original_snooze);
     store.save_mail(&item).unwrap();
     let transport = Arc::new(MockTransport::new());
     let store = Arc::new(store);
@@ -125,6 +127,7 @@ async fn archive_uses_provider_and_local_only_states_do_not() {
 
     let archived = service.archive_mail(&item.id).await.unwrap();
     assert!(archived.archived);
+    assert_eq!(archived.snoozed_until, Some(original_snooze));
     assert!(
         transport
             .calls()
@@ -148,8 +151,12 @@ async fn archive_uses_provider_and_local_only_states_do_not() {
     };
     let handled = service.mark_handled(&unarchived.id).unwrap();
     assert!(handled.handled.is_some());
-    let snoozed = service.snooze_mail(&unarchived.id, Some(999)).unwrap();
-    assert_eq!(snoozed.snoozed_until, Some(999));
+    assert!(service.snooze_mail(&unarchived.id, Some(999)).is_err());
+    let future_snooze = chrono::Utc::now().timestamp_millis() + 60_000;
+    let snoozed = service
+        .snooze_mail(&unarchived.id, Some(future_snooze))
+        .unwrap();
+    assert_eq!(snoozed.snoozed_until, Some(future_snooze));
     assert_eq!(
         transport.calls().len(),
         calls_before,

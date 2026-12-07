@@ -252,7 +252,7 @@ fn reader_action_groups(
             "reader-inbox",
             "Move to Inbox",
             labelled,
-            move |s: &mut AppState| s.move_mail_to_inbox(&action_id),
+            move |s: &mut AppState| s.restore_mail_to_inbox(&action_id),
         ));
     } else {
         let action_id = id.clone();
