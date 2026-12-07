@@ -165,10 +165,12 @@ still require current test receipts before being claimed for a change:
 - Draft and outbox operations use exact source revisions. Undo restores a
   draft only before provider submission. Unknown send outcomes require manual
   delivery review; a Sent-copy warning means delivery succeeded and is never a
-  reason to retry. Local archive/handled/snooze Undo receipts bind account
-  identity and a post-action semantic mail fingerprint, remain blocked while
-  the original mutation/sync/modal work is pending, stay available while busy
-  and are consumed without reverting after an intervening write. Backend
+  reason to retry. Archive publishes its provider-action success notice
+  without a local Undo receipt. Pin/unpin, snooze/unsnooze and handle/unhandle
+  publish the exact local-action success copy with Undo receipts that bind
+  account identity and a post-action semantic mail fingerprint, remain blocked
+  while the original mutation/sync/modal work is pending, stay available while
+  busy and are consumed without reverting after an intervening write. Backend
   completion events now keep per-mail mutation busy state active until
   provider/local persistence finishes. Opening a message is not blocked by a
   pending mutation, but its read update and other archive/snooze/handled/pin/

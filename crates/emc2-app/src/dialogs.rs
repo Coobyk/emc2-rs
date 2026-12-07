@@ -580,22 +580,6 @@ fn trash_unavailable_reason(state: &AppState, mail: &Mail) -> Option<String> {
     })
 }
 
-fn mail_busy_reason(state: &AppState, mail: &Mail) -> Option<String> {
-    if state
-        .pending_commands
-        .iter()
-        .any(|command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail.id))
-    {
-        Some("An action is pending for this email".into())
-    } else if state.compose.is_some() {
-        Some("Another action is in progress".into())
-    } else if state.syncing {
-        Some("Mail is syncing".into())
-    } else {
-        None
-    }
-}
-
 fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) -> Option<String> {
     let Some(mail) = mail else {
         return Some("Select an email first".into());
@@ -1366,11 +1350,7 @@ fn snooze_dialog(
 ) -> El {
     let now = state.now_ms();
     let mail = state.messages.iter().find(|mail| mail.id == mail_id);
-    let busy = mail.is_some_and(|mail| {
-        state.pending_commands.iter().any(
-            |command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail.id),
-        )
-    });
+    let busy = mail.is_some_and(|mail| state.mail_mutation_busy(&mail.id));
     let has_snooze = mail.is_some_and(|mail| mail.snoozed_until.is_some());
     let is_snoozed = mail.is_some_and(|mail| mail.snoozed_until.is_some_and(|until| until > now));
     if is_snoozed {
@@ -1425,12 +1405,7 @@ fn snooze_dialog(
             (theme, kit),
             move |s: &mut AppState| {
                 if !busy {
-                    if let Some(mail) = s.messages.iter_mut().find(|mail| mail.id == id)
-                        && mail.snoozed_until.take().is_some()
-                    {
-                        let saved = mail.clone();
-                        s.pending_commands.push(BackendCommand::SaveMail(saved));
-                    }
+                    s.unsnooze_mail(&id);
                     close_dialog(s);
                 }
             },
@@ -3921,13 +3896,24 @@ fn context_menu_frame(
 
 fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let mail = state.messages.iter().find(|mail| mail.id == mail_id);
-    let reason = mail.and_then(|mail| {
-        trash_unavailable_reason(state, mail).or_else(|| mail_busy_reason(state, mail))
+    let busy = mail.is_some_and(|mail| state.mail_mutation_busy(&mail.id));
+    let unavailable = mail.and_then(|mail| trash_unavailable_reason(state, mail));
+    let reason = unavailable.or_else(|| {
+        if busy {
+            Some("An action is pending for this email".into())
+        } else {
+            None
+        }
     });
-    let mut confirm = Button::new("Move to Trash")
+    let confirm_label = if busy {
+        "Moving to Trash…"
+    } else {
+        "Move to Trash"
+    };
+    let mut confirm = Button::new(confirm_label)
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Regular);
-    if reason.is_some() {
+    if reason.is_some() || state.syncing {
         confirm = confirm.state(State::Disabled);
     }
     let id = mail_id.to_string();
@@ -3969,11 +3955,12 @@ fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme,
     }
     body = body.child(
         form_actions_row("trash-actions", theme)
-            .child(form_text_button(
+            .child(form_text_button_maybe_disabled(
                 "Cancel",
                 "trash-cancel",
                 kit,
                 ButtonVariant::Neutral,
+                busy,
                 close_dialog,
             ))
             .child(confirm),
@@ -5006,6 +4993,8 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
                     {
                         let mut saved = s.messages[index].clone();
                         saved.label_ids = Some(selected);
+                        s.mail_mutations
+                            .insert((saved.id.clone(), saved.account_id.clone()));
                         s.pending_commands.push(BackendCommand::SaveMail(saved));
                     }
                     close_dialog(s);
@@ -5455,6 +5444,7 @@ mod tests {
                 if mail.id == "work-002"
                     && mail.label_ids.as_deref() == Some(&["label-clients".to_string()])
         )));
+        assert!(rt.state.mail_mutation_busy("work-002"));
     }
 
     #[test]
@@ -5894,6 +5884,32 @@ mod tests {
             assert!(state.dialog.is_none());
         });
     }
+    #[test]
+    fn busy_trash_confirmation_uses_progress_label_and_disables_cancel() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state
+            .mail_mutations
+            .insert((mail.id.clone(), mail.account_id.clone()));
+        state.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+            "{}\u{1f}trash-confirm",
+            mail.id
+        )));
+        let rt = runtime(state);
+        let elements = rt.elements();
+        let confirm = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("trash-confirm"))
+            .expect("trash confirm");
+        assert_eq!(confirm.label.as_deref(), Some("Moving to Trash…"));
+        assert!(!confirm.focusable);
+        let cancel = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("trash-cancel"))
+            .expect("trash cancel");
+        assert!(!cancel.focusable);
+    }
+
     #[test]
     fn trash_confirmation_requires_confirm_and_cancel_preserves_mail() {
         let mut state = AppState::demo();

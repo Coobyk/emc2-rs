@@ -1313,10 +1313,10 @@ pub enum ToastKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UndoAction {
-    Archive {
+    Pin {
         mail_id: String,
         account_id: String,
-        was_archived: bool,
+        previous: Option<bool>,
         fingerprint: String,
     },
     Handled {
@@ -3630,35 +3630,20 @@ impl AppState {
         if self.mail_mutation_busy(id) {
             return;
         }
-        let mut was_archived = false;
         let mut changed = false;
-        let mut account_id = String::new();
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
-            was_archived = mail.archived;
-            account_id = mail.account_id.clone();
-            if !mail.archived && !is_sent(mail) {
-                mail.archived = true;
-                changed = true;
-            }
+        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
+            && !mail.archived
+            && !is_sent(mail)
+        {
+            mail.archived = true;
+            changed = true;
         }
         if !changed {
             return;
         }
-        let fingerprint = self
-            .mail_undo_fingerprint(id, &account_id)
-            .expect("changed mail remains present");
         self.selected_mail_ids.remove(id);
         self.save_mail_command(id);
-        self.push_toast(
-            "Message archived",
-            ToastKind::Success,
-            Some(UndoAction::Archive {
-                mail_id: id.to_string(),
-                account_id,
-                was_archived,
-                fingerprint,
-            }),
-        );
+        self.push_toast("Email archived.", ToastKind::Success, None);
     }
 
     pub fn mark_handled(&mut self, id: &str) {
@@ -3681,7 +3666,7 @@ impl AppState {
                 by: MailHandledBy::You,
                 agent_id: None,
                 agent_name: None,
-                reason: Some("Marked handled locally".into()),
+                reason: None,
             });
             changed = true;
         }
@@ -3694,7 +3679,7 @@ impl AppState {
         self.selected_mail_ids.remove(id);
         self.save_mail_command(id);
         self.push_toast(
-            "Message marked handled",
+            "Marked handled. It stays in your provider's Inbox.",
             ToastKind::Success,
             Some(UndoAction::Handled {
                 mail_id: id.to_string(),
@@ -3709,15 +3694,33 @@ impl AppState {
         if self.mail_mutation_busy(id) {
             return;
         }
+        let mut previous = None;
         let mut changed = false;
+        let mut account_id = String::new();
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && mail.handled.take().is_some()
+            && mail.handled.is_some()
         {
+            account_id = mail.account_id.clone();
+            previous = mail.handled.take();
             changed = true;
         }
-        if changed {
-            self.save_mail_command(id);
+        if !changed {
+            return;
         }
+        let fingerprint = self
+            .mail_undo_fingerprint(id, &account_id)
+            .expect("changed mail remains present");
+        self.save_mail_command(id);
+        self.push_toast(
+            "Email returned to inbox.",
+            ToastKind::Success,
+            Some(UndoAction::Handled {
+                mail_id: id.to_string(),
+                account_id,
+                previous,
+                fingerprint,
+            }),
+        );
     }
 
     pub fn toggle_unread(&mut self, id: &str) {
@@ -3740,18 +3743,38 @@ impl AppState {
         if self.mail_mutation_busy(id) {
             return;
         }
+        let mut previous = None;
+        let mut pinned = false;
         let mut changed = false;
+        let mut account_id = String::new();
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
-            mail.pinned = if mail.pinned.unwrap_or(false) {
-                None
-            } else {
-                Some(true)
-            };
+            account_id = mail.account_id.clone();
+            previous = mail.pinned;
+            pinned = !mail.pinned.unwrap_or(false);
+            mail.pinned = pinned.then_some(true);
             changed = true;
         }
-        if changed {
-            self.save_mail_command(id);
+        if !changed {
+            return;
         }
+        let fingerprint = self
+            .mail_undo_fingerprint(id, &account_id)
+            .expect("changed mail remains present");
+        self.save_mail_command(id);
+        self.push_toast(
+            if pinned {
+                "Email pinned."
+            } else {
+                "Email unpinned."
+            },
+            ToastKind::Success,
+            Some(UndoAction::Pin {
+                mail_id: id.to_string(),
+                account_id,
+                previous,
+                fingerprint,
+            }),
+        );
     }
 
     pub fn snooze_mail(&mut self, id: &str, until_ms: i64) {
@@ -3783,7 +3806,7 @@ impl AppState {
         self.selected_mail_ids.remove(id);
         self.save_mail_command(id);
         self.push_toast(
-            "Message snoozed",
+            "Email snoozed.",
             ToastKind::Success,
             Some(UndoAction::Snooze {
                 mail_id: id.to_string(),
@@ -4214,7 +4237,7 @@ impl AppState {
             return true;
         }
         match action {
-            UndoAction::Archive {
+            UndoAction::Pin {
                 mail_id,
                 account_id,
                 ..
@@ -4248,10 +4271,10 @@ impl AppState {
         }
         self.toasts.remove(index);
         match action {
-            UndoAction::Archive {
+            UndoAction::Pin {
                 mail_id,
                 account_id,
-                was_archived,
+                previous,
                 fingerprint,
             } => {
                 if !self.undo_mail_version_matches(&mail_id, &account_id, &fingerprint) {
@@ -4263,7 +4286,7 @@ impl AppState {
                     .iter_mut()
                     .find(|mail| mail.id == mail_id && mail.account_id == account_id)
                 {
-                    mail.archived = was_archived;
+                    mail.pinned = previous;
                     self.save_mail_command(&mail_id);
                 }
             }
@@ -6226,15 +6249,33 @@ impl AppState {
         if self.mail_mutation_busy(mail_id) {
             return;
         }
+        let mut previous = None;
         let mut changed = false;
+        let mut account_id = String::new();
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
-            && mail.snoozed_until.take().is_some()
+            && mail.snoozed_until.is_some()
         {
+            account_id = mail.account_id.clone();
+            previous = mail.snoozed_until.take();
             changed = true;
         }
-        if changed {
-            self.save_mail_command(mail_id);
+        if !changed {
+            return;
         }
+        let fingerprint = self
+            .mail_undo_fingerprint(mail_id, &account_id)
+            .expect("changed mail remains present");
+        self.save_mail_command(mail_id);
+        self.push_toast(
+            "Email returned to inbox.",
+            ToastKind::Success,
+            Some(UndoAction::Snooze {
+                mail_id: mail_id.to_string(),
+                account_id,
+                previous,
+                fingerprint,
+            }),
+        );
     }
 
     pub fn toggle_cursor_selection(&mut self) {
@@ -7500,18 +7541,11 @@ mod tests {
     }
 
     #[test]
-    fn archive_pushes_save_command_and_undo_restores_message() {
+    fn archive_pushes_save_command_without_a_local_undo_receipt() {
         let mut state = AppState::demo();
         state.route = NavRoute::Mail(MailView::Inbox);
         state.inbox_tab = InboxTab::Primary;
         let id = first_visible_id(&state);
-        let account_id = state
-            .messages
-            .iter()
-            .find(|mail| mail.id == id)
-            .expect("visible mail")
-            .account_id
-            .clone();
         let command_start = state.pending_commands.len();
         state.archive_mail(&id);
         assert!(
@@ -7529,21 +7563,10 @@ mod tests {
         let toast = state
             .toasts
             .last()
-            .expect("archive produces an undo toast")
+            .expect("archive produces a success toast")
             .clone();
-        assert!(matches!(
-            toast.undo_action,
-            Some(UndoAction::Archive { .. })
-        ));
-        state.finish_demo_mail_mutation(&id, &account_id);
-        state.undo_toast(toast.id);
-        assert!(
-            state
-                .messages
-                .iter()
-                .find(|mail| mail.id == id)
-                .is_some_and(|mail| !mail.archived)
-        );
+        assert_eq!(toast.message, "Email archived.");
+        assert!(toast.undo_action.is_none());
     }
 
     #[test]
@@ -7559,12 +7582,13 @@ mod tests {
             .expect("visible mail")
             .account_id
             .clone();
-        state.archive_mail(&id);
+        state.toggle_pin(&id);
         let toast = state
             .toasts
             .last()
-            .expect("archive produces an undo toast")
+            .expect("pin produces an undo toast")
             .clone();
+        assert!(matches!(toast.undo_action, Some(UndoAction::Pin { .. })));
 
         state.undo_toast(toast.id);
         assert!(
@@ -7573,7 +7597,8 @@ mod tests {
         );
 
         state.finish_demo_mail_mutation(&id, &account_id);
-        state.toggle_pin(&id);
+        let snooze_until = state.now_ms() + 3_600_000;
+        state.snooze_mail(&id, snooze_until);
         state.finish_demo_mail_mutation(&id, &account_id);
         state.undo_toast(toast.id);
 
@@ -7582,11 +7607,8 @@ mod tests {
             .iter()
             .find(|mail| mail.id == id)
             .expect("message remains present");
-        assert!(
-            mail.archived,
-            "a changed mail is not reverted by a stale undo"
-        );
         assert_eq!(mail.pinned, Some(true));
+        assert_eq!(mail.snoozed_until, Some(snooze_until));
         assert!(
             state
                 .status_note
@@ -7831,6 +7853,75 @@ mod tests {
                 .find(|mail| mail.id == id)
                 .is_some_and(|mail| mail.archived)
         );
+    }
+
+    #[test]
+    fn local_mail_actions_use_exact_success_copy_and_undo_receipts() {
+        let mut state = AppState::demo();
+        let id = state.messages[0].id.clone();
+        let account_id = state.messages[0].account_id.clone();
+        let finish = |state: &mut AppState| state.finish_demo_mail_mutation(&id, &account_id);
+
+        state.toggle_pin(&id);
+        let toast = state.toasts.last().expect("pin toast").clone();
+        assert_eq!(toast.message, "Email pinned.");
+        assert!(matches!(toast.undo_action, Some(UndoAction::Pin { .. })));
+        finish(&mut state);
+        state.undo_toast(toast.id);
+        assert_eq!(state.messages[0].pinned, None);
+        finish(&mut state);
+
+        let snoozed_until = state.now_ms() + 60_000;
+        state.snooze_mail(&id, snoozed_until);
+        let toast = state.toasts.last().expect("snooze toast").clone();
+        assert_eq!(toast.message, "Email snoozed.");
+        assert!(matches!(toast.undo_action, Some(UndoAction::Snooze { .. })));
+        finish(&mut state);
+        state.undo_toast(toast.id);
+        assert_eq!(state.messages[0].snoozed_until, None);
+        finish(&mut state);
+
+        state.snooze_mail(&id, snoozed_until);
+        state.toasts.clear();
+        finish(&mut state);
+        state.unsnooze_mail(&id);
+        let toast = state.toasts.last().expect("unsnooze toast").clone();
+        assert_eq!(toast.message, "Email returned to inbox.");
+        finish(&mut state);
+        state.undo_toast(toast.id);
+        assert_eq!(state.messages[0].snoozed_until, Some(snoozed_until));
+        finish(&mut state);
+        state.unsnooze_mail(&id);
+        state.toasts.clear();
+        finish(&mut state);
+
+        state.mark_handled(&id);
+        let toast = state.toasts.last().expect("handled toast").clone();
+        assert_eq!(
+            toast.message,
+            "Marked handled. It stays in your provider's Inbox."
+        );
+        assert_eq!(
+            state.messages[0]
+                .handled
+                .as_ref()
+                .and_then(|h| h.reason.as_deref()),
+            None
+        );
+        finish(&mut state);
+        state.undo_toast(toast.id);
+        assert!(state.messages[0].handled.is_none());
+        finish(&mut state);
+
+        state.mark_handled(&id);
+        state.toasts.clear();
+        finish(&mut state);
+        state.unhandle_mail(&id);
+        let toast = state.toasts.last().expect("unhandled toast").clone();
+        assert_eq!(toast.message, "Email returned to inbox.");
+        finish(&mut state);
+        state.undo_toast(toast.id);
+        assert!(state.messages[0].handled.is_some());
     }
 
     #[test]
