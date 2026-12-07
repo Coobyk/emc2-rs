@@ -9,14 +9,14 @@ use emc2_core::{
     Account, AgentGrant, AgentProposal, AvailabilitySettings, BusyPeriod, CalendarEvent,
     CalendarEventSource, CalendarOffer, CalendarOperation, CalendarPerson, CalendarResponse,
     Commitment, CommitmentChange, ComposePreferences, ContactImportFormat, ContactImportPreview,
-    Draft, DraftCalendarContext, DraftContent, DraftSummary, GmailLabel, InboxAutopilotSettings,
-    Invitation, InvitationMethod, InvitationResponse, Mail, MailDirection, MailInvitation,
-    MailSearchMatch, MailSearchResult, MailSummary, McpSettings, OfferCheckInput, OfferSourceInfo,
-    OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project, ProjectDecision,
-    RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView, SavedViewDefinition,
-    SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace, available_slots,
-    compile_mail_search, contact_revision, conversation_members, mail_summary, offered_time,
-    parse_contact_import, rules_digest, sha256_hex, valid_saved_view_definition,
+    Draft, DraftAttachment, DraftCalendarContext, DraftContent, DraftSummary, GmailLabel,
+    InboxAutopilotSettings, Invitation, InvitationMethod, InvitationResponse, Mail, MailDirection,
+    MailInvitation, MailSearchMatch, MailSearchResult, MailSummary, McpSettings, OfferCheckInput,
+    OfferSourceInfo, OutboxRecord, OutboxState, OutboxStatus, PrivacyWords, Project,
+    ProjectDecision, RecentRecipient, RecentRecipientKind, Rule, SavedContact, SavedView,
+    SavedViewDefinition, SendPayload, SentCoverage, StoredAccount, SyntheticDataset, Workspace,
+    available_slots, compile_mail_search, contact_revision, conversation_members, mail_summary,
+    offered_time, parse_contact_import, rules_digest, sha256_hex, valid_saved_view_definition,
     valid_saved_view_name, validate_availability_settings, zoned_day_start_ms,
 };
 use rusqlite::{Connection, Transaction, params};
@@ -66,6 +66,10 @@ const MAX_RECENT_RECIPIENTS_PER_ACCOUNT: usize = 200;
 const MAX_SAVED_VIEWS: usize = 100;
 const MAX_DRAFT_RECIPIENTS: usize = 100;
 const MAX_DRAFT_ATTACHMENT_COUNT: usize = 20;
+const ATTACHMENT_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+const INLINE_ATTACHMENT_BYTES: usize = 524_288;
+const INLINE_ATTACHMENT_TOTAL_BYTES: u64 = 1_048_576;
+const INLINE_ATTACHMENT_BASE64_LEN: usize = 699_052;
 const COMPOSE_HTML_LIMIT: usize = 256_000;
 const DAY_MS: i64 = 86_400_000;
 
@@ -3426,6 +3430,125 @@ fn codepoint_len(value: &str) -> usize {
     value.chars().count()
 }
 
+fn valid_attachment_filename(value: &str) -> bool {
+    utf16_len(value) <= 255
+        && !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value
+            .chars()
+            .any(|ch| matches!(ch, '\u{0}'..='\u{1f}' | '\u{7f}' | '/' | '\\' | ':'))
+}
+
+fn valid_attachment_type_part(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'!' | b'#' | b'$' | b'&' | b'^' | b'.' | b'+' | b'-'
+                )
+        })
+}
+
+fn valid_attachment_content_type(value: &str) -> bool {
+    utf16_len(value) <= 127
+        && value.split_once('/').is_some_and(|(kind, subtype)| {
+            valid_attachment_type_part(kind) && valid_attachment_type_part(subtype)
+        })
+}
+
+fn canonical_base64_size(value: &str) -> Option<usize> {
+    if !value.len().is_multiple_of(4)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    let padding = if value.ends_with("==") {
+        2
+    } else if value.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    let end = value.len() - padding;
+    if value[..end].contains('=') || (padding > 0 && end < 2) {
+        return None;
+    }
+    if padding > 0 {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let last = value.as_bytes()[end - 1];
+        let index = ALPHABET.iter().position(|candidate| *candidate == last)?;
+        if index & (if padding == 2 { 15 } else { 3 }) != 0 {
+            return None;
+        }
+    }
+    Some(value.len() / 4 * 3 - padding)
+}
+
+fn valid_attachment_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn valid_draft_attachments(attachments: &[DraftAttachment]) -> bool {
+    if attachments.len() > MAX_DRAFT_ATTACHMENT_COUNT {
+        return false;
+    }
+    let mut total = 0_u64;
+    let mut inline_total = 0_u64;
+    for attachment in attachments {
+        let size = match attachment {
+            DraftAttachment::Inline {
+                filename,
+                content_type,
+                content,
+            } => {
+                if !valid_attachment_filename(filename)
+                    || !valid_attachment_content_type(content_type)
+                    || content.len() > INLINE_ATTACHMENT_BASE64_LEN
+                {
+                    return false;
+                }
+                let Some(size) = canonical_base64_size(content) else {
+                    return false;
+                };
+                if size > INLINE_ATTACHMENT_BYTES {
+                    return false;
+                }
+                inline_total = inline_total.saturating_add(size as u64);
+                size as u64
+            }
+            DraftAttachment::Stored {
+                filename,
+                content_type,
+                id,
+                size,
+            } => {
+                if !valid_attachment_filename(filename)
+                    || !valid_attachment_content_type(content_type)
+                    || !valid_attachment_uuid(id)
+                    || *size > ATTACHMENT_TOTAL_BYTES
+                {
+                    return false;
+                }
+                *size
+            }
+        };
+        total = total.saturating_add(size);
+    }
+    total <= ATTACHMENT_TOTAL_BYTES && inline_total <= INLINE_ATTACHMENT_TOTAL_BYTES
+}
+
 fn validate_draft_content(content: &DraftContent, creating: bool) -> Result<(), StoreError> {
     let invalid = || StoreError::invalid("Invalid draft request.");
     if creating && content.invitation.is_some() {
@@ -3462,10 +3585,13 @@ fn validate_draft_content(content: &DraftContent, creating: bool) -> Result<(), 
             values.len() > MAX_DRAFT_RECIPIENTS
                 || values.iter().any(|value| codepoint_len(value) > 998)
         })
-        || content
-            .attachments
-            .as_ref()
-            .is_some_and(|values| values.len() > MAX_DRAFT_ATTACHMENT_COUNT)
+    {
+        return Err(invalid());
+    }
+    if content
+        .attachments
+        .as_deref()
+        .is_some_and(|attachments| !valid_draft_attachments(attachments))
     {
         return Err(invalid());
     }

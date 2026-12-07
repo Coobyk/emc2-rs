@@ -8985,6 +8985,23 @@ mod tests {
         mail.html = Some(Some(
             "<img src=\"https://example.test/private\"><script>alert(1)</script>".into(),
         ));
+        let stored_upload = store
+            .store_upload_bytes(
+                &mail.account_id,
+                "stored.bin",
+                "application/octet-stream",
+                vec![b"store".to_vec()],
+                1024,
+            )
+            .expect("stored upload");
+        let DraftAttachment::Stored {
+            id: stored_upload_id,
+            size: stored_upload_size,
+            ..
+        } = stored_upload
+        else {
+            panic!("stored upload reference");
+        };
         mail.attachments = Some(vec![
             emc2_core::MailAttachment {
                 id: "cached".into(),
@@ -9007,6 +9024,19 @@ mod tests {
                 unavailable: Some(true),
                 content_id: None,
                 upload_id: None,
+                source_index: None,
+                remote_part: None,
+                size_is_estimate: None,
+                content: None,
+            },
+            emc2_core::MailAttachment {
+                id: "stored".into(),
+                filename: "stored.bin".into(),
+                content_type: "application/octet-stream".into(),
+                size: stored_upload_size,
+                unavailable: Some(false),
+                content_id: None,
+                upload_id: Some(stored_upload_id.clone()),
                 source_index: None,
                 remote_part: None,
                 size_is_estimate: None,
@@ -9070,11 +9100,28 @@ mod tests {
                 .body
                 .contains("Attachments not included:\n- missing.txt")
         );
-        assert!(matches!(
-            draft.attachments.as_deref(),
-            Some([DraftAttachment::Inline { filename, content_type, content }])
-                if filename == "local.txt" && content_type == "text/plain" && content == "aGVsbG8="
-        ));
+        assert!(
+            draft.attachments.as_deref().is_some_and(|attachments| {
+                attachments.iter().any(|attachment| {
+                    matches!(
+                        attachment,
+                        DraftAttachment::Inline { filename, content_type, content }
+                            if filename == "local.txt" && content_type == "text/plain" && content == "aGVsbG8="
+                    )
+                })
+            })
+        );
+        assert!(
+            draft.attachments.as_deref().is_some_and(|attachments| {
+                attachments.iter().any(|attachment| {
+                    matches!(
+                        attachment,
+                        DraftAttachment::Stored { filename, id, size, .. }
+                            if filename == "stored.bin" && id == &stored_upload_id && *size == stored_upload_size
+                    )
+                })
+            })
+        );
         let persisted = store
             .get_draft(&mail.account_id, &draft.id)
             .expect("read persisted draft")

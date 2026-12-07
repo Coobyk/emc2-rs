@@ -290,6 +290,99 @@ fn create_draft_validates_stored_attachment_refs_before_writing() {
 }
 
 #[test]
+fn create_draft_validates_inline_attachment_schema_and_totals() {
+    let profile = TempProfile::new("draft-inline-attachment-validation");
+    let store = open_store(&profile);
+    save_account(&store, "a");
+    let content = |attachments: Vec<DraftAttachment>| emc2_core::DraftContent {
+        html: None,
+        invitation: None,
+        cc: None,
+        bcc: None,
+        attachments: Some(attachments),
+        to: vec!["person@example.com".into()],
+        subject: "Inline attachments".into(),
+        body: "Draft body".into(),
+        in_reply_to: None,
+        thread_id: None,
+        references: None,
+        send_unknown: Some(false),
+    };
+    let inline = |filename: &str, content: String| DraftAttachment::Inline {
+        filename: filename.into(),
+        content_type: "text/plain".into(),
+        content,
+    };
+
+    store
+        .create_draft(
+            "a",
+            content(vec![inline("ok.txt", BASE64.encode(b"hello"))]),
+        )
+        .unwrap();
+    assert!(
+        store
+            .create_draft(
+                "a",
+                content(vec![inline("bad/name.txt", BASE64.encode(b"hello"))])
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .create_draft("a", content(vec![inline("bad.txt", "QR==".into())]))
+            .is_err(),
+        "non-canonical base64 padding bits are rejected"
+    );
+    assert!(
+        store
+            .create_draft("a", content(vec![inline("bad.txt", "abc".into())]))
+            .is_err(),
+        "non-quad base64 is rejected"
+    );
+    assert!(
+        store
+            .create_draft(
+                "a",
+                content(vec![DraftAttachment::Inline {
+                    filename: "bad.txt".into(),
+                    content_type: "not-a-mime-type".into(),
+                    content: BASE64.encode(b"hello"),
+                }])
+            )
+            .is_err()
+    );
+
+    let oversized_part = BASE64.encode(vec![0u8; 400_000]);
+    assert!(
+        store
+            .create_draft(
+                "a",
+                content(vec![
+                    inline("one.bin", oversized_part.clone()),
+                    inline("two.bin", oversized_part.clone()),
+                    inline("three.bin", oversized_part),
+                ])
+            )
+            .is_err(),
+        "legacy inline attachments share the 1 MiB total cap"
+    );
+    assert!(
+        store
+            .create_draft(
+                "a",
+                content(
+                    (0..21)
+                        .map(|index| inline(&format!("empty-{index}.txt"), String::new()))
+                        .collect()
+                )
+            )
+            .is_err(),
+        "the 20-attachment count cap applies even to empty inline content"
+    );
+}
+
+#[test]
 fn backup_restores_stored_attachment_bytes_as_fresh_account_bound_uploads() {
     let profile = TempProfile::new("backup-attachments");
     let store = open_store(&profile);
