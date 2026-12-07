@@ -36,7 +36,7 @@ fn push_workspace_modal_layer(layer: Vec<El>) {
 pub fn view_workspace(state: &AppState, theme: &Emc2Theme, kit: &Kit, view: WorkView) -> El {
     match view {
         WorkView::Today => today_view(state, theme, kit),
-        WorkView::Projects => projects_view(state, theme),
+        WorkView::Projects => projects_view(state, theme, kit),
         WorkView::Calendar => calendar_view(state, theme, kit),
         WorkView::AgentReview => agent_review_view(state, theme, kit),
         WorkView::Contacts => contacts_view(state, theme, kit),
@@ -709,6 +709,127 @@ fn commitment_context(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         )
 }
 
+fn coverage_checked_at(at: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%-m/%-d/%Y, %-I:%M:%S %p")
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown time".into())
+}
+
+fn sent_coverage_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let open = state.workspace_coverage_open;
+    let mut section = col()
+        .key("sent-coverage")
+        .w_full()
+        .gap(5.0)
+        .padding(10.0)
+        .radius(RADIUS_PANE)
+        .fill(theme.raised)
+        .border(1.0, theme.line_subtle)
+        .child(
+            row()
+                .key("coverage-footer")
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text("Cached evidence may be incomplete.")
+                        .font(TextStyle::new(12.0, 400.0).lh(15.0))
+                        .color(theme.text_secondary),
+                )
+                .child(
+                    Button::new("?")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("About sent and thread coverage")
+                        .on_press(|state: &mut AppState| {
+                            state.workspace_coverage_open = !state.workspace_coverage_open;
+                        })
+                        .build(kit)
+                        .key("coverage-help")
+                        .label("About sent and thread coverage"),
+                ),
+        );
+    if open {
+        let mut details = col()
+            .key("coverage-details")
+            .w_full()
+            .gap(7.0)
+            .child(muted(
+                "Cached conversations are evidence, not a complete mailbox. Fetches are explicit and bounded. Coverage timestamps can become stale.",
+                theme,
+            ));
+        for (index, account) in state.accounts.iter().enumerate().filter(|(_, account)| {
+            state.account_filter.is_none()
+                || state.account_filter.as_deref() == Some(account.id.as_str())
+        }) {
+            let coverage = state
+                .sent_coverage
+                .iter()
+                .find(|coverage| coverage.account_id == account.id);
+            let status = if let Some(coverage) = coverage {
+                format!(
+                    "{} Sent messages · checked {} · limit {}{}{}",
+                    coverage.count,
+                    coverage_checked_at(coverage.observed_at),
+                    coverage.bound,
+                    if coverage.truncated {
+                        " · more messages omitted"
+                    } else {
+                        ""
+                    },
+                    if coverage.error.is_some() {
+                        " · last attempt failed"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                "Sent has not been checked".into()
+            };
+            let account_id = account.id.clone();
+            let fetch_account_id = account_id.clone();
+            details = details.child(
+                col()
+                    .key(format!("coverage-account-{account_id}"))
+                    .w_full()
+                    .gap(4.0)
+                    .child(muted(
+                        format!(
+                            "{}: {status}",
+                            crate::shell::account_label(state, index, account)
+                        ),
+                        theme,
+                    ))
+                    .child(
+                        Button::new("Fetch up to 50 Sent messages")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .disabled(state.sent_sync_pending || state.syncing)
+                            .on_press(move |state: &mut AppState| {
+                                if state.sent_sync_pending {
+                                    return;
+                                }
+                                state.sent_sync_pending = true;
+                                state.sent_sync_accounts.insert(fetch_account_id.clone());
+                                state.pending_commands.push(BackendCommand::SyncSent {
+                                    account_ids: vec![fetch_account_id.clone()],
+                                    notice: false,
+                                });
+                            })
+                            .build(kit)
+                            .key(format!("coverage-fetch-{account_id}")),
+                    ),
+            );
+        }
+        section = section.child(details);
+    }
+    section
+}
+
 fn today_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let selected = match state.today_filter {
         TodayFilter::Open => 0,
@@ -803,7 +924,8 @@ fn today_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         ))
         .child(commitment_section(state, theme, kit, "Upcoming", &upcoming))
         .child(commitment_section(state, theme, kit, "Undated", &undated))
-        .child(commitment_section(state, theme, kit, "Waiting", &waiting));
+        .child(commitment_section(state, theme, kit, "Waiting", &waiting))
+        .child(sent_coverage_section(state, theme, kit));
     if overdue.is_empty()
         && due_today.is_empty()
         && upcoming.is_empty()
@@ -1056,7 +1178,7 @@ fn project_decisions(state: &AppState, theme: &Emc2Theme) -> El {
     list
 }
 
-fn projects_view(state: &AppState, theme: &Emc2Theme) -> El {
+fn projects_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let mut list = col().key("projects-list").w_full().gap(8.0);
     for project in &state.projects {
         list = list.child(project_row(state, theme, project));
@@ -1065,7 +1187,8 @@ fn projects_view(state: &AppState, theme: &Emc2Theme) -> El {
         .child(title("Projects", theme))
         .child(mutation_lifecycle_notice(theme))
         .child(project_detail(state, theme))
-        .child(list);
+        .child(list)
+        .child(sent_coverage_section(state, theme, kit));
     let context = col()
         .key("projects-context-pane")
         .w(300.0)
@@ -2178,6 +2301,7 @@ fn calendar_view(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .child(title(format!("Agenda · {selected}"), theme))
                 .child(mutation_lifecycle_notice(theme))
                 .child(google_calendar_section(state, theme, kit))
+                .child(sent_coverage_section(state, theme, kit))
                 .child(
                     row()
                         .key("calendar-actions")
@@ -3483,6 +3607,38 @@ mod tests {
         assert!(rt.find("commitment-deadline-editor").is_some());
         assert!(rt.find("due-today-com-overdue").is_some());
         assert!(rt.find("commitment-project-editor").is_some());
+    }
+
+    #[test]
+    fn workspace_coverage_disclosure_shows_exact_evidence_controls_and_queues_fetch() {
+        let mut rt = runtime_for(WorkView::Today);
+        rt.frame(0.0);
+        assert!(rt.find("sent-coverage").is_some());
+        assert!(rt.find("coverage-details").is_none());
+        let (x, y) = rt.find("coverage-help").expect("coverage help");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("coverage-details").is_some());
+        assert!(rt.find("coverage-account-acct-work").is_some());
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Cached conversations are evidence, not a complete mailbox. Fetches are explicit and bounded. Coverage timestamps can become stale."));
+        assert!(
+            tree.contains("Sent has not been checked") || tree.contains("Sent messages · checked")
+        );
+        let (x, y) = rt
+            .find("coverage-fetch-acct-work")
+            .expect("coverage fetch control");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sent_sync_pending);
+        assert!(!rt.state.sent_sync_notice_pending);
+        assert!(rt.state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SyncSent { account_ids, notice: false }
+                if account_ids.len() == 1 && account_ids[0] == "acct-work"
+        )));
     }
 
     #[test]

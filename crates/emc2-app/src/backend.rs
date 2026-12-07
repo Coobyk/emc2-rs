@@ -292,6 +292,12 @@ pub enum BackendEvent {
         last_sync: Option<i64>,
         error: Option<String>,
     },
+    SentSyncFinished {
+        accounts: usize,
+        failed: bool,
+        refresh_failed: bool,
+        notice: bool,
+    },
     NewMailArrived(Vec<Mail>),
     LogoLoaded {
         domain: String,
@@ -519,6 +525,17 @@ impl MailTransport for ProviderDispatch {
         })
     }
 
+    fn sync_sent<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        bound: usize,
+    ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::MailResult<emc2_mail::SentImport>> {
+        Box::pin(async move {
+            let transport = self.for_account(account);
+            transport.sync_sent(account, bound).await
+        })
+    }
+
     fn validate_account<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -718,6 +735,17 @@ impl MailTransport for SerializingTransport {
         Box::pin(async move {
             let _permit = self.gate.lock().await;
             self.inner.sync_inbox(account, limit).await
+        })
+    }
+
+    fn sync_sent<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        bound: usize,
+    ) -> emc2_mail::provider::BoxFuture<'a, MailResult<emc2_mail::SentImport>> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner.sync_sent(account, bound).await
         })
     }
 
@@ -2498,6 +2526,13 @@ impl BackendWorker {
             BackendCommand::RemoveAccount(id) => self.remove_account(&id),
             BackendCommand::SyncAccount(id) => {
                 self.sync_accounts(vec![id]).await;
+                return;
+            }
+            BackendCommand::SyncSent {
+                account_ids,
+                notice,
+            } => {
+                self.sync_sent_accounts(account_ids, notice).await;
                 return;
             }
             BackendCommand::RenameAccount { account_id, name } => {
@@ -5725,6 +5760,32 @@ impl BackendWorker {
         self.sync_accounts(account_ids).await;
     }
 
+    async fn sync_sent_accounts(&mut self, account_ids: Vec<String>, notice: bool) {
+        let accounts = account_ids.len();
+        let mut failed = false;
+        for account_id in account_ids {
+            let Some(account) = self.store.get_account(&account_id).unwrap_or(None) else {
+                failed = true;
+                continue;
+            };
+            match import_sent_account(&self.store, self.service.transport().as_ref(), &account, 50)
+                .await
+            {
+                Ok(Some(coverage)) => {
+                    failed |= coverage.error.is_some();
+                }
+                Ok(None) | Err(_) => failed = true,
+            }
+        }
+        let refresh_failed = !self.publish_snapshot();
+        self.sink.emit(BackendEvent::SentSyncFinished {
+            accounts,
+            failed,
+            refresh_failed,
+            notice,
+        });
+    }
+
     async fn sync_accounts(&mut self, account_ids: Vec<String>) {
         self.sink.emit(BackendEvent::SyncStarted);
         let account_count = account_ids.len();
@@ -5785,14 +5846,16 @@ impl BackendWorker {
         });
     }
 
-    fn publish_snapshot(&self) {
+    fn publish_snapshot(&self) -> bool {
         if let Some(mut snapshot) = capture_state_snapshot(&self.store, self.key_source)
             && let Ok(mut slot) = self.snapshots.lock()
         {
             snapshot.draft_id_aliases = self.legacy_draft_aliases.clone();
             snapshot.outbox_id_aliases = self.legacy_outbox_aliases.clone();
             *slot = Some(snapshot);
+            return true;
         }
+        false
     }
 
     async fn restore_mcp(&mut self) {
@@ -6474,6 +6537,124 @@ fn same_account_identity(left: &StoredAccount, right: &StoredAccount) -> bool {
         && left.credentials == right.credentials
 }
 
+fn account_identity_current(store: &MailStore, account: &StoredAccount) -> bool {
+    store
+        .get_account(&account.account.id)
+        .ok()
+        .flatten()
+        .is_some_and(|current| same_account_identity(&current, account))
+}
+
+fn merge_sent_import(mut incoming: Mail, existing: Option<Mail>) -> Mail {
+    if let Some(existing) = existing {
+        incoming.category = existing.category;
+        incoming.relevance = if existing.relevance == 0 {
+            1
+        } else {
+            existing.relevance
+        };
+        incoming.reason = if existing.reason.is_empty() {
+            "Sent evidence".into()
+        } else {
+            existing.reason
+        };
+        incoming.unread = existing.unread;
+        if existing.label_ids.is_some() {
+            incoming.label_ids = existing.label_ids;
+        }
+        incoming.archived = existing.archived;
+        incoming.snoozed_until = existing.snoozed_until.filter(|until| *until != 0);
+        incoming.pinned = (existing.pinned == Some(true)).then_some(true);
+        incoming.direction = Some(existing.direction.unwrap_or(MailDirection::Received));
+        incoming
+    } else {
+        incoming.category = emc2_core::Category::Other;
+        incoming.relevance = 1;
+        incoming.reason = "Sent evidence".into();
+        incoming.unread = incoming
+            .label_ids
+            .as_ref()
+            .is_some_and(|labels| labels.iter().any(|label| label == "UNREAD"))
+            || incoming.unread;
+        incoming.archived = !incoming
+            .label_ids
+            .as_ref()
+            .is_some_and(|labels| labels.iter().any(|label| label == "INBOX"));
+        incoming.snoozed_until = None;
+        incoming.pinned = None;
+        incoming.direction = Some(
+            if incoming
+                .label_ids
+                .as_ref()
+                .is_some_and(|labels| labels.iter().any(|label| label == "INBOX"))
+            {
+                MailDirection::Received
+            } else {
+                MailDirection::Sent
+            },
+        );
+        incoming
+    }
+}
+
+async fn import_sent_account(
+    store: &Arc<MailStore>,
+    transport: &dyn MailTransport,
+    account: &StoredAccount,
+    bound: usize,
+) -> Result<Option<emc2_core::SentCoverage>, BackendError> {
+    if !account_identity_current(store, account) {
+        return Ok(None);
+    }
+    let imported = transport.sync_sent(account, bound).await;
+    if !account_identity_current(store, account) {
+        return Ok(None);
+    }
+    let failure_coverage = || emc2_core::SentCoverage {
+        account_id: account.account.id.clone(),
+        count: 0,
+        bound: u32::try_from(bound).unwrap_or(u32::MAX),
+        observed_at: now_ms(),
+        truncated: true,
+        earliest: None,
+        error: Some(
+            "Sent import failed. Existing evidence is retained; coverage is unknown.".into(),
+        ),
+    };
+    let coverage = match imported {
+        Ok(imported) => {
+            let count = imported.messages.len();
+            let earliest = imported.messages.iter().map(|mail| mail.date).min();
+            let merged = (|| {
+                for incoming in imported.messages {
+                    let existing = store.get_mail(&incoming.id)?;
+                    // The Electron merge intentionally does not carry `handled` or
+                    // provider upload bindings through a bounded Sent import; its
+                    // explicit field list is the canonical merge contract.
+                    store.save_mail(&merge_sent_import(incoming, existing))?;
+                }
+                Ok::<_, BackendError>(())
+            })();
+            if merged.is_err() {
+                failure_coverage()
+            } else {
+                emc2_core::SentCoverage {
+                    account_id: account.account.id.clone(),
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                    bound: u32::try_from(bound).unwrap_or(u32::MAX),
+                    observed_at: now_ms(),
+                    truncated: imported.truncated,
+                    earliest,
+                    error: None,
+                }
+            }
+        }
+        Err(_) => failure_coverage(),
+    };
+    store.save_coverage(&coverage)?;
+    Ok(Some(coverage))
+}
+
 async fn sync_and_record_account(
     store: Arc<MailStore>,
     transport: Arc<dyn MailTransport>,
@@ -6906,7 +7087,8 @@ mod tests {
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
-                | BackendEvent::OfferTimesFinished { .. } => {}
+                | BackendEvent::OfferTimesFinished { .. }
+                | BackendEvent::SentSyncFinished { .. } => {}
             }
         }
         assert!(saw_connect);
@@ -7048,7 +7230,8 @@ mod tests {
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
-                | BackendEvent::OfferTimesFinished { .. } => {}
+                | BackendEvent::OfferTimesFinished { .. }
+                | BackendEvent::SentSyncFinished { .. } => {}
             }
         }
 
@@ -7335,7 +7518,8 @@ mod tests {
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
-                | BackendEvent::OfferTimesFinished { .. } => {}
+                | BackendEvent::OfferTimesFinished { .. }
+                | BackendEvent::SentSyncFinished { .. } => {}
             }
         }
 
@@ -7421,7 +7605,8 @@ mod tests {
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
-                | BackendEvent::OfferTimesFinished { .. } => {}
+                | BackendEvent::OfferTimesFinished { .. }
+                | BackendEvent::SentSyncFinished { .. } => {}
             }
         }
 
@@ -7847,7 +8032,8 @@ mod tests {
                 | BackendEvent::EventInvitationFinished(_)
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
-                | BackendEvent::OfferTimesFinished { .. } => {}
+                | BackendEvent::OfferTimesFinished { .. }
+                | BackendEvent::SentSyncFinished { .. } => {}
             }
         }
 
@@ -9188,6 +9374,226 @@ mod tests {
                     if account_id == "acct-work" && thread_id == "thread-atlas"
             )),
             "provider thread read was not recorded"
+        );
+    }
+
+    #[test]
+    fn sent_import_merge_matches_existing_and_new_evidence_rules() {
+        let existing = Mail {
+            category: emc2_core::Category::Important,
+            relevance: 2,
+            reason: "Local reason".into(),
+            unread: true,
+            label_ids: Some(vec!["INBOX".into()]),
+            archived: false,
+            snoozed_until: Some(42),
+            pinned: Some(true),
+            direction: Some(MailDirection::Received),
+            handled: Some(MailHandled {
+                at: 1,
+                by: MailHandledBy::You,
+                agent_id: None,
+                agent_name: None,
+                reason: None,
+            }),
+            ..Mail::new(
+                "acct-work:sent-1",
+                "acct-work",
+                "sent-1",
+                "Me",
+                "me@example.org",
+                "them@example.org",
+                "Existing",
+                "preview",
+                "body",
+                100,
+            )
+        };
+        let incoming = Mail::new(
+            "acct-work:sent-1",
+            "acct-work",
+            "sent-1",
+            "Me",
+            "me@example.org",
+            "them@example.org",
+            "Imported",
+            "new preview",
+            "new body",
+            200,
+        );
+        let merged = merge_sent_import(incoming, Some(existing));
+        assert_eq!(merged.category, emc2_core::Category::Important);
+        assert_eq!(merged.relevance, 2);
+        assert_eq!(merged.reason, "Local reason");
+        assert!(merged.unread);
+        assert_eq!(merged.label_ids, Some(vec!["INBOX".into()]));
+        assert!(!merged.archived);
+        assert_eq!(merged.snoozed_until, Some(42));
+        assert_eq!(merged.pinned, Some(true));
+        assert_eq!(merged.direction, Some(MailDirection::Received));
+        assert_eq!(
+            merged.handled, None,
+            "Sent import omits handled state like Electron"
+        );
+        assert_eq!(merged.subject, "Imported");
+
+        let mut sparse_existing = Mail::new(
+            "acct-work:sent-1",
+            "acct-work",
+            "sent-1",
+            "Me",
+            "me@example.org",
+            "them@example.org",
+            "Sparse",
+            "preview",
+            "body",
+            100,
+        );
+        sparse_existing.direction = None;
+        sparse_existing.label_ids = None;
+        let mut labelled_incoming = Mail::new(
+            "acct-work:sent-1",
+            "acct-work",
+            "sent-1",
+            "Me",
+            "me@example.org",
+            "them@example.org",
+            "Imported",
+            "new preview",
+            "new body",
+            200,
+        );
+        labelled_incoming.direction = Some(MailDirection::Sent);
+        labelled_incoming.label_ids = Some(vec!["SENT".into()]);
+        let merged = merge_sent_import(labelled_incoming, Some(sparse_existing));
+        assert_eq!(merged.label_ids, Some(vec!["SENT".into()]));
+        assert_eq!(merged.direction, Some(MailDirection::Received));
+
+        let mut fresh = Mail::new(
+            "acct-work:sent-2",
+            "acct-work",
+            "sent-2",
+            "Me",
+            "me@example.org",
+            "them@example.org",
+            "Fresh",
+            "preview",
+            "body",
+            300,
+        );
+        fresh.direction = Some(MailDirection::Sent);
+        fresh.unread = true;
+        let merged = merge_sent_import(fresh, None);
+        assert_eq!(merged.category, emc2_core::Category::Other);
+        assert_eq!(merged.relevance, 1);
+        assert_eq!(merged.reason, "Sent evidence");
+        assert!(merged.unread);
+        assert!(merged.archived);
+        assert_eq!(merged.direction, Some(MailDirection::Sent));
+        assert_eq!(merged.pinned, None);
+    }
+
+    #[test]
+    fn backend_sent_sync_imports_mail_and_records_coverage() {
+        let (store, dir) = synthetic_store("sent-sync");
+        let transport = Arc::new(MockTransport::new());
+        let mut sent = Mail::new(
+            "acct-work:remote-sent",
+            "acct-work",
+            "remote-sent",
+            "Me",
+            "me@example.org",
+            "them@example.org",
+            "Sent evidence",
+            "preview",
+            "body",
+            1_700_000_000_000,
+        );
+        sent.direction = Some(MailDirection::Sent);
+        sent.unread = true;
+        transport.set_sent_messages(vec![sent]);
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        bridge
+            .send(BackendCommand::SyncSent {
+                account_ids: vec!["acct-work".into()],
+                notice: true,
+            })
+            .expect("sent sync command");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let finished = loop {
+            assert!(std::time::Instant::now() < deadline, "sent sync timed out");
+            if let Some(event) = bridge.recv_event(Duration::from_secs(1))
+                && let BackendEvent::SentSyncFinished {
+                    accounts,
+                    failed,
+                    refresh_failed,
+                    notice,
+                } = event
+            {
+                break (accounts, failed, refresh_failed, notice);
+            }
+        };
+        assert_eq!(finished, (1, false, false, true));
+        assert!(transport.calls().iter().any(|call| matches!(
+            call,
+            MockCall::Sent { account_id, bound } if account_id == "acct-work" && *bound == 50
+        )));
+        let stored = store
+            .get_mail("acct-work:remote-sent")
+            .expect("read sent")
+            .expect("sent stored");
+        assert_eq!(stored.category, emc2_core::Category::Other);
+        assert_eq!(stored.relevance, 1);
+        assert_eq!(stored.reason, "Sent evidence");
+        assert_eq!(stored.direction, Some(MailDirection::Sent));
+        assert!(stored.archived);
+        assert!(stored.unread);
+        let coverage = store
+            .list_coverage()
+            .expect("coverage")
+            .into_iter()
+            .find(|coverage| coverage.account_id == "acct-work")
+            .expect("acct coverage");
+        assert_eq!(coverage.count, 1);
+        assert_eq!(coverage.bound, 50);
+        assert_eq!(coverage.earliest, Some(1_700_000_000_000));
+        assert!(!coverage.truncated);
+        assert_eq!(coverage.error, None);
+    }
+
+    #[test]
+    fn backend_sent_sync_failure_retains_evidence_and_marks_unknown_coverage() {
+        let (store, dir) = synthetic_store("sent-sync-failure");
+        let transport = Arc::new(MockTransport::new());
+        transport.set_sent_error(Some("synthetic failure".into()));
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport);
+        bridge
+            .send(BackendCommand::SyncSent {
+                account_ids: vec!["acct-work".into()],
+                notice: false,
+            })
+            .expect("sent sync command");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "sent sync timed out");
+            if let Some(event) = bridge.recv_event(Duration::from_secs(1))
+                && let BackendEvent::SentSyncFinished { failed, .. } = event
+            {
+                assert!(failed);
+                break;
+            }
+        }
+        let coverage = store
+            .list_coverage()
+            .expect("coverage")
+            .into_iter()
+            .find(|coverage| coverage.account_id == "acct-work")
+            .expect("acct coverage");
+        assert_eq!(coverage.count, 0);
+        assert!(coverage.truncated);
+        assert_eq!(
+            coverage.error.as_deref(),
+            Some("Sent import failed. Existing evidence is retained; coverage is unknown.")
         );
     }
 

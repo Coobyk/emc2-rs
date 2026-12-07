@@ -789,6 +789,41 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             state.syncing = true;
             state.status_note = Some("Syncing mail…".into());
         }
+        BackendEvent::SentSyncFinished {
+            failed,
+            refresh_failed,
+            notice,
+            ..
+        } => {
+            state.sent_sync_pending = false;
+            state.sent_sync_accounts.clear();
+            let notify = state.sent_sync_notice_pending && notice;
+            state.sent_sync_notice_pending = false;
+            if notify {
+                if failed {
+                    let message = if refresh_failed {
+                        "Some Sent imports failed, and the cached mail could not be refreshed."
+                    } else {
+                        "Some Sent imports failed. Existing cached mail remains available."
+                    };
+                    push_backend_toast(state, ToastKind::Error, message.to_string());
+                } else {
+                    push_backend_toast(
+                        state,
+                        ToastKind::Success,
+                        "Sent cache refreshed.".to_string(),
+                    );
+                    if refresh_failed {
+                        push_backend_toast(
+                            state,
+                            ToastKind::Error,
+                            "Sent cache refreshed. Inbox refresh failed. Refresh the inbox separately."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
         BackendEvent::NewMailArrived(mails) => {
             notifications::notify_new_mail_batch(state, &mails);
         }
@@ -1560,6 +1595,80 @@ mod tests {
             state.connect_form.error.as_deref(),
             Some("authentication failed")
         );
+        assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn sent_sync_completion_uses_exact_success_and_failure_notices() {
+        for (failed, refresh_failed, expected) in [
+            (false, false, "Sent cache refreshed."),
+            (
+                true,
+                false,
+                "Some Sent imports failed. Existing cached mail remains available.",
+            ),
+            (
+                true,
+                true,
+                "Some Sent imports failed, and the cached mail could not be refreshed.",
+            ),
+        ] {
+            let mut state = AppState::empty();
+            state.sent_sync_pending = true;
+            state.sent_sync_notice_pending = true;
+            apply_backend_event(
+                &mut state,
+                BackendEvent::SentSyncFinished {
+                    accounts: 1,
+                    failed,
+                    refresh_failed,
+                    notice: true,
+                },
+            );
+            assert!(!state.sent_sync_pending);
+            assert!(!state.sent_sync_notice_pending);
+            assert_eq!(
+                state.toasts.last().map(|toast| toast.message.as_str()),
+                Some(expected)
+            );
+        }
+
+        let mut state = AppState::empty();
+        state.sent_sync_pending = true;
+        state.sent_sync_notice_pending = true;
+        apply_backend_event(
+            &mut state,
+            BackendEvent::SentSyncFinished {
+                accounts: 1,
+                failed: false,
+                refresh_failed: true,
+                notice: true,
+            },
+        );
+        assert_eq!(
+            state
+                .toasts
+                .iter()
+                .map(|toast| toast.message.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Sent cache refreshed.",
+                "Sent cache refreshed. Inbox refresh failed. Refresh the inbox separately."
+            ]
+        );
+
+        let mut state = AppState::empty();
+        state.sent_sync_pending = true;
+        apply_backend_event(
+            &mut state,
+            BackendEvent::SentSyncFinished {
+                accounts: 1,
+                failed: false,
+                refresh_failed: false,
+                notice: false,
+            },
+        );
+        assert!(!state.sent_sync_pending);
         assert!(state.toasts.is_empty());
     }
 

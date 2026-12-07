@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use crate::error::{MailError, MailResult};
+use crate::imap_special_use::imap_sent_name_matches;
 use crate::mime::{
     GMAIL_RESPONSE_LIMIT, RAW_MAIL_LIMIT, canonical_base64_size, decode_gmail_source,
     parse_raw_message,
@@ -733,6 +734,12 @@ pub fn gmail_search_query(plan: &ProviderSearchPlan) -> (String, Vec<&'static st
     (parts.join(" "), narrowed)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentImport {
+    pub messages: Vec<Mail>,
+    pub truncated: bool,
+}
+
 /// Shared contract used by live providers and completely synthetic tests.
 pub trait MailTransport: Send + Sync {
     fn sync_inbox<'a>(
@@ -740,6 +747,20 @@ pub trait MailTransport: Send + Sync {
         account: &'a StoredAccount,
         limit: usize,
     ) -> BoxFuture<'a, MailResult<Vec<Mail>>>;
+    /// Fetch bounded Sent evidence. Implementations must preserve provider
+    /// identity strictly and report whether older sent mail remains outside
+    /// the requested bound.
+    fn sync_sent<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        _bound: usize,
+    ) -> BoxFuture<'a, MailResult<SentImport>> {
+        Box::pin(async move {
+            Err(MailError::Unavailable(
+                "This provider cannot import Sent evidence.".into(),
+            ))
+        })
+    }
     /// Validate that the supplied account can authenticate before it is saved.
     /// Transports with a cheaper capability probe should override this; the
     /// fallback performs the smallest inbox sync.
@@ -1114,13 +1135,21 @@ fn imap_session(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MailboxInfo {
     name: String,
+    leaf_name: String,
     attributes: Vec<String>,
 }
 
 impl MailboxInfo {
     fn from_imap(name: &imap::types::Name) -> Self {
+        let full = name.name().to_string();
+        let leaf = name
+            .delimiter()
+            .and_then(|delimiter| full.rsplit(delimiter).next())
+            .unwrap_or(&full)
+            .to_string();
         Self {
-            name: name.name().to_string(),
+            name: full,
+            leaf_name: leaf,
             attributes: name.attributes().iter().map(mailbox_attribute).collect(),
         }
     }
@@ -1375,6 +1404,58 @@ fn resolve_sent_folder(folders: &[MailboxInfo]) -> SentFolderResolution {
         return SentFolderResolution::Existing(folder.name.clone());
     }
     SentFolderResolution::Create("Sent".into())
+}
+
+fn folder_has_known_special_use(folder: &MailboxInfo) -> bool {
+    [
+        "\\all",
+        "\\archive",
+        "\\drafts",
+        "\\flagged",
+        "\\junk",
+        "\\sent",
+        "\\trash",
+    ]
+    .iter()
+    .any(|attribute| folder.has_attribute(attribute))
+}
+
+fn unique_sent_import_folder(
+    folders: &[MailboxInfo],
+    has_special_use_extension: bool,
+) -> MailResult<String> {
+    let declared: Vec<&MailboxInfo> = folders
+        .iter()
+        .filter(|folder| folder.has_attribute("\\sent"))
+        .collect();
+    let has_declared = !declared.is_empty();
+    let candidates: Vec<&MailboxInfo> = if declared.is_empty() {
+        folders
+            .iter()
+            .filter(|folder| {
+                imap_sent_name_matches(&folder.leaf_name)
+                    && (!has_special_use_extension || !folder_has_known_special_use(folder))
+            })
+            .collect()
+    } else {
+        declared
+    };
+    let ambiguous = !has_declared
+        && candidates.len() == 1
+        && folders.iter().any(|folder| {
+            !std::ptr::eq(folder, candidates[0]) && imap_sent_name_matches(&folder.leaf_name)
+        });
+    if candidates.len() != 1
+        || ambiguous
+        || candidates[0].name.is_empty()
+        || candidates[0].name.eq_ignore_ascii_case("INBOX")
+        || !candidates[0].selectable()
+    {
+        return Err(MailError::Unavailable(
+            "A unique selectable Sent folder is unavailable.".into(),
+        ));
+    }
+    Ok(candidates[0].name.clone())
 }
 
 fn unique_declared_mailbox(folders: &[MailboxInfo], attribute: &str) -> Option<String> {
@@ -1864,6 +1945,121 @@ impl MailTransport for ImapSmtpTransport {
             .map_err(|_| MailError::Join)?
         })
     }
+    fn sync_sent<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        bound: usize,
+    ) -> BoxFuture<'a, MailResult<SentImport>> {
+        Box::pin(async move {
+            if !(1..=100).contains(&bound) {
+                return Err(MailError::InvalidInput(
+                    "Sent import bound must be between 1 and 100.".into(),
+                ));
+            }
+            let account = account.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut session = imap_session(&account)?;
+                let result = (|| {
+                    let folders = mailbox_infos(&mut session)?;
+                    let capabilities = session.capabilities().map_err(MailError::transport)?;
+                    let has_special_use =
+                        capabilities.has_str("SPECIAL-USE") || capabilities.has_str("IMAP4rev2");
+                    let path = unique_sent_import_folder(&folders, has_special_use)?;
+                    let mailbox = session.examine(&path).map_err(MailError::transport)?;
+                    let uid_validity =
+                        mailbox
+                            .uid_validity
+                            .filter(|value| *value > 0)
+                            .ok_or_else(|| {
+                                MailError::Unavailable(
+                                    "Sent mailbox identity is unavailable.".into(),
+                                )
+                            })?;
+                    let uid_next = mailbox.uid_next;
+                    let encoded_path =
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path.as_bytes());
+                    let mut messages = Vec::new();
+                    if mailbox.exists > 0 {
+                        let start = mailbox
+                            .exists
+                            .saturating_sub(bound as u32)
+                            .saturating_add(1)
+                            .max(1);
+                        let range = format!("{start}:*");
+                        let query = format!("(UID FLAGS BODY.PEEK[]<0.{}>)", RAW_MAIL_LIMIT + 1);
+                        let fetched = session
+                            .fetch(range, query.as_str())
+                            .map_err(MailError::transport)?;
+                        for fetch in fetched.iter() {
+                            let Some(uid) = fetch.uid.filter(|uid| *uid > 0) else {
+                                return Err(MailError::rejected(
+                                    "Sent email source or identity is unavailable.",
+                                ));
+                            };
+                            let Some(raw) = fetch.body() else {
+                                return Err(MailError::rejected(
+                                    "Sent email source or identity is unavailable.",
+                                ));
+                            };
+                            if messages.len() >= bound {
+                                return Err(MailError::rejected(
+                                    "Sent email source or identity is unavailable.",
+                                ));
+                            }
+                            let remote_id = format!("sent:{encoded_path}:{uid_validity}:{uid}");
+                            if messages
+                                .iter()
+                                .any(|mail: &Mail| mail.remote_id == remote_id)
+                            {
+                                return Err(MailError::rejected(
+                                    "Sent mailbox changed during retrieval.",
+                                ));
+                            }
+                            let mut mail = parse_raw_message(
+                                raw,
+                                &account.account.id,
+                                &remote_id,
+                                Some("sent"),
+                            )?;
+                            mail.direction = Some(MailDirection::Sent);
+                            mail.unread = !fetch
+                                .flags()
+                                .iter()
+                                .any(|flag| matches!(flag, imap::types::Flag::Seen));
+                            mail.mailbox = Some(emc2_core::MailMailbox {
+                                path: path.clone(),
+                                uid_validity: uid_validity.to_string(),
+                                uid: u64::from(uid),
+                            });
+                            messages.push(mail);
+                        }
+                    }
+                    let final_mailbox = session.examine(&path).map_err(MailError::transport)?;
+                    if final_mailbox.exists != mailbox.exists
+                        || final_mailbox.uid_validity != Some(uid_validity)
+                        || final_mailbox.uid_next != uid_next
+                        || messages.len()
+                            != usize::try_from(mailbox.exists)
+                                .unwrap_or(usize::MAX)
+                                .min(bound)
+                    {
+                        return Err(MailError::rejected(
+                            "Sent mailbox changed during retrieval.",
+                        ));
+                    }
+                    Ok(SentImport {
+                        truncated: mailbox.exists as usize > bound,
+                        messages,
+                    })
+                })();
+                let _ = session.logout();
+                result
+            })
+            .await
+            .map_err(|_| MailError::Join)?
+        })
+    }
+
     fn search_provider<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -2576,10 +2772,24 @@ struct GmailList {
 #[derive(Deserialize)]
 struct GmailId {
     id: String,
+    #[serde(rename = "threadId")]
+    thread_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct GmailMessage {
     id: String,
+    #[serde(rename = "threadId")]
+    thread_id: Option<String>,
+    #[serde(rename = "labelIds")]
+    label_ids: Option<Vec<String>>,
+    #[serde(rename = "internalDate")]
+    internal_date: Option<String>,
+    raw: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GmailSentMessage {
+    id: Option<String>,
     #[serde(rename = "threadId")]
     thread_id: Option<String>,
     #[serde(rename = "labelIds")]
@@ -4270,13 +4480,111 @@ impl MailTransport for GmailTransport {
                 };
                 let labels = detail.label_ids.unwrap_or_default();
                 mail.unread = labels.iter().any(|label| label == "UNREAD");
-                mail.thread_id = detail.thread_id.or(mail.thread_id);
+                mail.thread_id = detail.thread_id.or(item.thread_id).or(mail.thread_id);
                 mail.label_ids = Some(labels);
                 output.push(mail);
             }
             Ok(output)
         })
     }
+    fn sync_sent<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        bound: usize,
+    ) -> BoxFuture<'a, MailResult<SentImport>> {
+        Box::pin(async move {
+            if !(1..=100).contains(&bound) {
+                return Err(MailError::InvalidInput(
+                    "Sent import bound must be between 1 and 100.".into(),
+                ));
+            }
+            let token = self.access_token(account).await?;
+            let mut messages = Vec::new();
+            let mut pages = HashSet::<Option<String>>::new();
+            let mut page_token: Option<String> = None;
+            loop {
+                if pages.contains(&page_token) || pages.len() >= 100 {
+                    return Err(MailError::rejected(
+                        "Sent listing exceeded its retrieval bound.",
+                    ));
+                }
+                pages.insert(page_token.clone());
+                let mut url = Url::parse(&self.gmail_url("gmail/v1/users/me/messages"))
+                    .map_err(MailError::transport)?;
+                {
+                    let mut query = url.query_pairs_mut();
+                    query.append_pair("labelIds", "SENT");
+                    query.append_pair("maxResults", &(bound - messages.len()).to_string());
+                    if let Some(page) = &page_token {
+                        query.append_pair("pageToken", page);
+                    }
+                }
+                let page: GmailList = self.get_json(&token, url.to_string()).await?;
+                let items = page.messages.unwrap_or_default();
+                if items.len() > bound - messages.len() {
+                    return Err(MailError::rejected(
+                        "Sent listing exceeded its retrieval bound.",
+                    ));
+                }
+                for item in items {
+                    if item.id.is_empty()
+                        || messages.iter().any(|mail: &Mail| mail.remote_id == item.id)
+                    {
+                        return Err(MailError::rejected("Sent email identity is unavailable."));
+                    }
+                    let detail: GmailSentMessage = self
+                        .get_json(
+                            &token,
+                            self.gmail_url(&format!(
+                                "gmail/v1/users/me/messages/{}?format=raw",
+                                item.id
+                            )),
+                        )
+                        .await?;
+                    let labels = detail.label_ids.unwrap_or_default();
+                    if detail.raw.is_none()
+                        || detail
+                            .id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty() && id != item.id)
+                        || !labels.iter().any(|label| label == "SENT")
+                    {
+                        return Err(MailError::rejected(
+                            "Sent email source or identity is unavailable.",
+                        ));
+                    }
+                    let raw = detail.raw.expect("checked raw");
+                    let bytes = decode_gmail_source(&raw)?;
+                    let mut mail =
+                        parse_raw_message(&bytes, &account.account.id, &item.id, Some("sent"))?;
+                    if let Some(date) = detail
+                        .internal_date
+                        .as_deref()
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .filter(|value| *value != 0)
+                    {
+                        mail.date = date;
+                    }
+                    mail.direction = Some(MailDirection::Sent);
+                    mail.thread_id = detail.thread_id.or(item.thread_id).or(mail.thread_id);
+                    mail.label_ids = Some(labels);
+                    messages.push(mail);
+                    if messages.len() >= bound {
+                        break;
+                    }
+                }
+                page_token = page.next_page_token.filter(|token| !token.is_empty());
+                if page_token.is_none() || messages.len() >= bound {
+                    break;
+                }
+            }
+            Ok(SentImport {
+                truncated: page_token.is_some(),
+                messages,
+            })
+        })
+    }
+
     fn search_provider<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -4761,6 +5069,19 @@ impl MailTransport for LiveTransport {
             }
         })
     }
+    fn sync_sent<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        bound: usize,
+    ) -> BoxFuture<'a, MailResult<SentImport>> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => inner.sync_sent(account, bound).await,
+                Self::Imap(inner) => inner.sync_sent(account, bound).await,
+            }
+        })
+    }
+
     fn validate_account<'a>(&'a self, account: &'a StoredAccount) -> BoxFuture<'a, MailResult<()>> {
         Box::pin(async move {
             match self {
@@ -4966,6 +5287,10 @@ pub enum MockCall {
         account_id: String,
         thread_id: String,
     },
+    Sent {
+        account_id: String,
+        bound: usize,
+    },
     Archive {
         mail_id: String,
     },
@@ -4992,6 +5317,8 @@ pub struct MockTransport {
 struct MockState {
     inbox: Vec<Mail>,
     thread_messages: Vec<Mail>,
+    sent_messages: Vec<Mail>,
+    sent_error: Option<String>,
     calls: Vec<MockCall>,
     send_results: Vec<MailResult<SendResult>>,
     sync_error: Option<String>,
@@ -5020,6 +5347,8 @@ impl MockTransport {
             inner: Mutex::new(MockState {
                 inbox: Vec::new(),
                 thread_messages: Vec::new(),
+                sent_messages: Vec::new(),
+                sent_error: None,
                 calls: Vec::new(),
                 send_results: Vec::new(),
                 sync_error: None,
@@ -5042,6 +5371,17 @@ impl MockTransport {
             .lock()
             .expect("mock transport lock")
             .thread_messages = messages;
+    }
+
+    pub fn set_sent_messages(&self, messages: Vec<Mail>) {
+        self.inner
+            .lock()
+            .expect("mock transport lock")
+            .sent_messages = messages;
+    }
+
+    pub fn set_sent_error(&self, error: Option<String>) {
+        self.inner.lock().expect("mock transport lock").sent_error = error;
     }
 
     pub fn push_send_result(&self, result: MailResult<SendResult>) {
@@ -5122,6 +5462,33 @@ impl Default for MockTransport {
 }
 
 impl MailTransport for MockTransport {
+    fn sync_sent<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        bound: usize,
+    ) -> BoxFuture<'a, MailResult<SentImport>> {
+        Box::pin(async move {
+            let mut state = self.state();
+            state.calls.push(MockCall::Sent {
+                account_id: account.account.id.clone(),
+                bound,
+            });
+            if let Some(error) = state.sent_error.clone() {
+                return Err(MailError::transport(error));
+            }
+            Ok(SentImport {
+                truncated: false,
+                messages: state
+                    .sent_messages
+                    .iter()
+                    .filter(|mail| mail.account_id == account.account.id)
+                    .take(bound)
+                    .cloned()
+                    .collect(),
+            })
+        })
+    }
+
     fn fetch_thread<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -5648,6 +6015,7 @@ mod tests {
     fn mailbox(name: &str, attributes: &[&str]) -> MailboxInfo {
         MailboxInfo {
             name: name.into(),
+            leaf_name: name.into(),
             attributes: attributes
                 .iter()
                 .map(|attribute| attribute.to_ascii_lowercase())
@@ -5694,6 +6062,44 @@ mod tests {
         assert_eq!(
             resolve_sent_folder(&folders),
             SentFolderResolution::Create("Sent".into())
+        );
+    }
+
+    #[test]
+    fn sent_import_requires_one_selectable_declared_folder() {
+        let folders = vec![
+            mailbox("Sent", &["\\Sent"]),
+            mailbox("Gesendet", &["\\Sent"]),
+        ];
+        assert!(unique_sent_import_folder(&folders, true).is_err());
+        let folders = vec![mailbox("Sent", &["\\Sent", "\\NoSelect"])];
+        assert!(unique_sent_import_folder(&folders, true).is_err());
+        let folders = vec![mailbox("INBOX", &["\\Sent"])];
+        assert!(unique_sent_import_folder(&folders, true).is_err());
+        let folders = vec![mailbox("Sent", &["\\Sent"])];
+        assert_eq!(
+            unique_sent_import_folder(&folders, true).expect("unique sent"),
+            "Sent"
+        );
+    }
+
+    #[test]
+    fn sent_import_localized_fallback_rejects_ambiguity_and_extension_conflicts() {
+        let folders = vec![mailbox("Gesendete Elemente", &[])];
+        assert_eq!(
+            unique_sent_import_folder(&folders, false).expect("localized sent"),
+            "Gesendete Elemente"
+        );
+        let folders = vec![mailbox("Sent", &[]), mailbox("Éléments envoyés", &[])];
+        assert!(unique_sent_import_folder(&folders, false).is_err());
+        let folders = vec![mailbox("Sent", &["\\Archive"])];
+        assert!(
+            unique_sent_import_folder(&folders, true).is_err(),
+            "authoritative non-Sent special use must not fall back to the name"
+        );
+        assert_eq!(
+            unique_sent_import_folder(&folders, false).expect("name fallback"),
+            "Sent"
         );
     }
 
@@ -6373,6 +6779,78 @@ mod tests {
         );
         assert!(
             requests[2].starts_with("GET /gmail/v1/users/me/messages/remote-1?format=raw "),
+            "{}",
+            requests[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_sent_import_uses_bounded_sent_listing_and_raw_messages() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept test request");
+                let request = test_http::read_test_request(&mut stream);
+                let target = request.split_whitespace().nth(1).unwrap_or_default();
+                let body = if target == "/token" {
+                    r#"{"access_token":"synthetic-access"}"#.to_string()
+                } else if target == "/gmail/v1/users/me/messages?labelIds=SENT&maxResults=1" {
+                    r#"{"messages":[{"id":"sent-remote","threadId":"thread-sent"}],"nextPageToken":"older"}"#.to_string()
+                } else if target == "/gmail/v1/users/me/messages/sent-remote?format=raw" {
+                    let raw = b"From: Owner <owner@example.com>\r\nTo: Person <person@example.org>\r\nSubject: Sent evidence\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <sent-remote@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSent body\r\n";
+                    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+                    format!(
+                        "{{\"id\":\"sent-remote\",\"threadId\":\"thread-sent\",\"labelIds\":[\"SENT\"],\"internalDate\":\"1700000000000\",\"raw\":\"{encoded}\"}}"
+                    )
+                } else {
+                    panic!("unexpected Google test endpoint {target}")
+                };
+                test_http::write_test_response(&mut stream, &body);
+                requests.push(request);
+            }
+            requests
+        });
+        let base = format!("http://{address}");
+        let endpoints = GoogleEndpoints::new(format!("{base}/token"), &base, &base);
+        let transport = GmailTransport::with_endpoints(
+            Some(GoogleOAuthConfig {
+                client_id: "synthetic-client".into(),
+                client_secret: None,
+            }),
+            endpoints,
+        );
+        let mut account = account();
+        account.account.provider = Provider::Gmail;
+        account.credentials.refresh_token = Some("synthetic-refresh".into());
+        let imported = transport
+            .sync_sent(&account, 1)
+            .await
+            .expect("loopback Gmail sent import succeeds");
+        assert!(imported.truncated);
+        assert_eq!(imported.messages.len(), 1);
+        let mail = &imported.messages[0];
+        assert_eq!(mail.remote_id, "sent-remote");
+        assert_eq!(mail.thread_id.as_deref(), Some("thread-sent"));
+        assert_eq!(mail.direction, Some(MailDirection::Sent));
+        assert_eq!(mail.date, 1_700_000_000_000);
+        assert_eq!(mail.body.trim(), "Sent body");
+        assert!(!mail.unread);
+        assert_eq!(
+            mail.label_ids.as_deref(),
+            Some(["SENT".to_string()].as_slice())
+        );
+        let requests = server.join().expect("test server completes");
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[1].starts_with("GET /gmail/v1/users/me/messages?labelIds=SENT&maxResults=1 "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[2].starts_with("GET /gmail/v1/users/me/messages/sent-remote?format=raw "),
             "{}",
             requests[2]
         );

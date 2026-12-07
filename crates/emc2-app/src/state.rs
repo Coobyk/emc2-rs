@@ -1676,6 +1676,10 @@ pub enum BackendCommand {
     CancelGmailOAuth,
     RemoveAccount(String),
     SyncAccount(String),
+    SyncSent {
+        account_ids: Vec<String>,
+        notice: bool,
+    },
     RenameAccount {
         account_id: String,
         name: Option<String>,
@@ -2091,6 +2095,10 @@ pub struct AppState {
     pub focused_toast_ids: BTreeSet<u64>,
     pub toast_pause_remaining_ms: BTreeMap<u64, u32>,
     pub syncing: bool,
+    pub sent_sync_pending: bool,
+    pub sent_sync_accounts: BTreeSet<String>,
+    pub sent_sync_notice_pending: bool,
+    pub workspace_coverage_open: bool,
     pub last_sync: Option<i64>,
     pub status_note: Option<String>,
     pub demo_mode: bool,
@@ -2330,6 +2338,10 @@ impl AppState {
             focused_toast_ids: BTreeSet::new(),
             toast_pause_remaining_ms: BTreeMap::new(),
             syncing: false,
+            sent_sync_pending: false,
+            sent_sync_accounts: BTreeSet::new(),
+            sent_sync_notice_pending: false,
+            workspace_coverage_open: false,
             last_sync: None,
             status_note: None,
             demo_mode,
@@ -3705,6 +3717,18 @@ impl AppState {
         );
     }
 
+    pub fn account_mail_busy(&self, account_id: &str) -> bool {
+        self.mail_mutations
+            .iter()
+            .any(|(_, account)| account == account_id)
+            || self.bulk_mail_batch.as_ref().is_some_and(|batch| {
+                batch
+                    .pending
+                    .iter()
+                    .any(|(_, account)| account == account_id)
+            })
+    }
+
     pub fn mail_mutation_busy(&self, id: &str) -> bool {
         if !self.pending_sends.is_empty() {
             return true;
@@ -3712,6 +3736,7 @@ impl AppState {
         selection_key_index(&self.messages, id).is_some_and(|index| {
             let mail = &self.messages[index];
             self.bulk_batch_has_index(index)
+                || self.sent_sync_accounts.contains(&mail.account_id)
                 || self
                     .mail_mutations
                     .contains(&(mail.id.clone(), mail.account_id.clone()))

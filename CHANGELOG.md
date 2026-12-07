@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Sent evidence synchronization is now implemented: Sent and All cached expose the original Fetch Sent control, Workbench coverage exposes the exact evidence disclosure and per-account fetch controls, Gmail imports bounded raw Sent pages, IMAP imports through a strictly unique selectable localized Sent folder with read-only mailbox identity/stability validation, imported evidence is encrypted with the Electron merge contract, success/failure coverage is persisted for conversation completeness notes, and the original success/partial-failure notices are used.
+
 - Conversation interaction now matches the Electron reader more closely: opening a conversation expands only the selected message by default, every other message exposes Select for actions and a message-scoped context menu, conversation rows support Enter/Left/Right/Up/Down/Home/End expand/collapse/focus behavior, and missing-message coverage is hidden behind the original disclosure with exact older/Sent, IMAP-reference and sent-import limitation notes.
 
 - Gmail conversations can now load their full provider thread from the reader. Expansion uses the bounded Gmail thread/message identity checks, preserves local category/relevance/reason/archive/snooze/pin/handled state, stores returned messages and cached attachments encrypted, and keeps cached mail available with the original inline failure notice when provider expansion cannot complete.

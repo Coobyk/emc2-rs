@@ -328,10 +328,8 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
         searching,
         visible.len(),
         side_by_side,
+        typo_fallback,
     ));
-    if typo_fallback {
-        root = root.child(typo_banner(theme));
-    }
     if state.bulk_mail_batch_pending() {
         root = root.child(bulk_progress(theme));
     }
@@ -525,6 +523,7 @@ fn category_rail(
     searching: bool,
     visible_count: usize,
     compact_tabs: bool,
+    typo_fallback: bool,
 ) -> El {
     let selection_count = selected_in_scope(state).len();
     let mut rail = row()
@@ -550,7 +549,7 @@ fn category_rail(
             .child(inbox_tabs(state, theme, compact_tabs))
             .child(rune::spacer())
     } else {
-        summary_controls(theme, view, visible_count)
+        summary_controls(state, theme, kit, view, visible_count, typo_fallback)
     };
     rail.child(content.grow(1.0).min_w(0.0).shrink())
 }
@@ -901,49 +900,94 @@ fn inbox_tab_slug(tab: InboxTab) -> &'static str {
     }
 }
 
-fn summary_controls(theme: &Emc2Theme, view: MailView, visible_count: usize) -> El {
-    let title = match view {
-        MailView::Inbox => "Inbox",
-        MailView::Sent => "Sent",
-        MailView::Drafts => "Drafts",
-        MailView::Scheduled => "Scheduled",
-        MailView::Snoozed => "Snoozed",
-        MailView::Handled => "Handled",
-        MailView::Archive => "Archive",
-        MailView::AllCached => "All cached",
-        MailView::Trash => "Trash",
-    };
-    row()
+fn summary_controls(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    view: MailView,
+    visible_count: usize,
+    typo_fallback: bool,
+) -> El {
+    let mut controls = row()
         .key("mail-summary-controls")
         .w_full()
         .center_y()
         .gap(8.0)
         .child(
-            text(format!("{visible_count} in {title}"))
-                .font(TextStyle::new(13.0, 500.0))
-                .color(theme.text_secondary)
-                .truncate()
-                .shrink(),
+            text(format!(
+                "{visible_count} cached {}{}",
+                if visible_count == 1 {
+                    "message"
+                } else {
+                    "messages"
+                },
+                if typo_fallback {
+                    " · No exact match, showing close spellings"
+                } else {
+                    ""
+                }
+            ))
+            .font(TextStyle::new(13.0, 500.0))
+            .color(theme.text_secondary)
+            .truncate()
+            .shrink(),
         )
-        .child(rune::spacer())
-}
-
-fn typo_banner(theme: &Emc2Theme) -> El {
-    row()
-        .key("typo-fallback-banner")
-        .w_full()
-        .h(28.0)
-        .px(ROW_INSET)
-        .center_y()
-        .fill(theme.accent_soft.alpha(theme.accent_soft.a * 0.55))
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.line_subtle)
-        .border_layout()
-        .child(
-            text("No exact matches; including close matches with one typo.")
-                .font(TextStyle::new(12.0, 400.0))
-                .color(theme.text_secondary)
-                .truncate(),
-        )
+        .child(rune::spacer());
+    if matches!(view, MailView::Sent | MailView::AllCached) {
+        let all_accounts = state.account_filter.is_none();
+        let scope_busy = if let Some(account_id) = state.account_filter.as_deref() {
+            state.account_mail_busy(account_id)
+        } else {
+            state
+                .accounts
+                .iter()
+                .any(|account| state.account_mail_busy(&account.id))
+        };
+        let disabled = state.accounts.is_empty()
+            || state.syncing
+            || state.sent_sync_pending
+            || scope_busy
+            || !state.pending_sends.is_empty();
+        controls = controls.child(
+            Button::new("Fetch Sent")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .help(if all_accounts {
+                    "Fetch up to 50 Sent messages per account"
+                } else {
+                    "Fetch up to 50 Sent messages"
+                })
+                .on_press(move |state: &mut AppState| {
+                    if state.sent_sync_pending {
+                        return;
+                    }
+                    let account_ids = if all_accounts {
+                        state
+                            .accounts
+                            .iter()
+                            .map(|account| account.id.clone())
+                            .collect()
+                    } else {
+                        state
+                            .account_filter
+                            .as_ref()
+                            .map(|id| vec![id.clone()])
+                            .unwrap_or_default()
+                    };
+                    state.sent_sync_pending = true;
+                    state.sent_sync_accounts = account_ids.iter().cloned().collect();
+                    state.sent_sync_notice_pending = true;
+                    state.pending_commands.push(BackendCommand::SyncSent {
+                        account_ids,
+                        notice: true,
+                    });
+                })
+                .build(kit)
+                .key("fetch-sent"),
+        );
+    }
+    controls
 }
 
 fn mail_scroll(
@@ -2661,6 +2705,54 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("inbox-tabs").is_some());
         assert!(runtime.find("mail-label-filter-trigger").is_none());
+    }
+
+    #[test]
+    fn sent_and_all_views_queue_bounded_sent_fetch() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Sent);
+        let mut runtime = Runtime::new(state, list_view, (1120.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("fetch-sent").expect("fetch sent control");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.sent_sync_pending);
+        assert!(runtime.state.sent_sync_notice_pending);
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::SyncSent { account_ids, notice: true }
+                        if account_ids.len() == runtime.state.accounts.len()
+                ))
+        );
+
+        runtime.update(|state, _| {
+            state.pending_commands.clear();
+            state.sent_sync_pending = false;
+            state.sent_sync_notice_pending = false;
+            state.account_filter = Some("acct-work".into());
+        });
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("fetch-sent").expect("fetch sent control");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .state
+                .pending_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    BackendCommand::SyncSent { account_ids, notice: true }
+                        if account_ids.len() == 1 && account_ids[0] == "acct-work"
+                ))
+        );
     }
 
     #[test]
