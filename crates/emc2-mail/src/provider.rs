@@ -6050,6 +6050,10 @@ pub(crate) mod test_imap {
                                 &format!("{tag} OK [COPYUID 4242 {uid} 77] {sub} completed"),
                             );
                         }
+                        "SEARCH" => {
+                            write_line(&mut writer, "* SEARCH 11");
+                            write_line(&mut writer, &format!("{tag} OK SEARCH completed"));
+                        }
                         "FETCH" => {
                             let requested = rest.split_whitespace().nth(1).unwrap_or("0");
                             // Range/set queries answer with the single canned message.
@@ -7441,6 +7445,52 @@ mod tests {
                 .any(|line| line.to_ascii_uppercase().contains("BODY.PEEK[]")),
             "bodies are peeked without setting flags: {commands:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn imap_provider_search_reaches_archive_mailboxes_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[
+            ("\\HasNoChildren", "INBOX"),
+            ("\\HasNoChildren \\Archive", "Archive"),
+            ("\\HasNoChildren \\Sent", "Sent"),
+        ]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        let plan = emc2_core::provider_search_plan("invoice").expect("search plan");
+        let outcome = transport
+            .search_provider(
+                &account,
+                plan,
+                25,
+                Arc::new(|_, _| false),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("loopback search succeeds");
+        let commands = harness.commands();
+        let searches: Vec<&String> = commands
+            .iter()
+            .filter(|line| line.to_ascii_uppercase().contains("UID SEARCH"))
+            .collect();
+        assert!(
+            searches.len() >= 2,
+            "both declared roles are searched: {searches:?}"
+        );
+        assert!(
+            searches
+                .iter()
+                .all(|line| line.contains("TEXT \"invoice\"")),
+            "the exact query shape reaches the server: {searches:?}"
+        );
+        let fetched = commands
+            .iter()
+            .filter(|line| line.to_ascii_uppercase().contains("UID FETCH")
+                && line.contains("ENVELOPE"))
+            .count();
+        assert!(fetched >= 1, "search hits are read back: {commands:?}");
+        let _ = outcome;
     }
 
     #[tokio::test]

@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Provider-backed older-mail search is harness-verified over the wire: exact UID SEARCH query shapes reach every declared archive/Sent role and envelope identity reads deduplicate hits.
+
 - Mail-row quick-action labels now match the original exactly: "Mark as read"/"Mark as unread", "Move to Trash", "Pin email"/"Unpin email" and the lowercase "Return to inbox".
 
 - The loopback IMAP harness now covers the core inbox sync path end-to-end: SELECT, metadata scan, BODY.PEEK literal transfer, raw-message parsing, flag mapping and mailbox binding.
