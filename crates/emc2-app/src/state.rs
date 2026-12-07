@@ -2107,6 +2107,8 @@ pub struct AppState {
     pub pending_commands: Vec<BackendCommand>,
     pub mail_mutations: BTreeSet<(String, String)>,
     pub pending_reads: BTreeSet<(String, String)>,
+    pub pending_mail_success_notices: BTreeMap<(String, String), String>,
+    pub pending_mail_action_commands: BTreeMap<(String, String), BackendCommand>,
     pub forward_preparation: Option<PendingForwardPreparation>,
     pub compose_generation: u64,
     pub(crate) bulk_mail_batch: Option<ActiveBulkMailBatch>,
@@ -2351,6 +2353,8 @@ impl AppState {
             pending_commands: Vec::new(),
             mail_mutations: BTreeSet::new(),
             pending_reads: BTreeSet::new(),
+            pending_mail_success_notices: BTreeMap::new(),
+            pending_mail_action_commands: BTreeMap::new(),
             forward_preparation: None,
             compose_generation: 0,
             bulk_mail_batch: None,
@@ -3753,24 +3757,36 @@ impl AppState {
         })
     }
 
+    fn submit_explicit_mail_action(
+        &mut self,
+        index: usize,
+        action: BulkMailAction,
+        success_notice: Option<&str>,
+    ) {
+        let mail = self.messages[index].clone();
+        let key = (mail.id.clone(), mail.account_id.clone());
+        self.mail_mutations.insert(key.clone());
+        if let Some(success_notice) = success_notice {
+            self.pending_mail_success_notices
+                .insert(key.clone(), success_notice.to_string());
+        }
+        let command = BackendCommand::SaveMailBulkAction { mail, action };
+        self.pending_mail_action_commands
+            .insert(key, command.clone());
+        self.pending_commands.push(command);
+    }
+
     pub fn archive_mail(&mut self, id: &str) {
         if self.mail_mutation_busy(id) {
             return;
         }
-        let mut changed = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && !mail.archived
-            && !is_sent(mail)
-        {
-            mail.archived = true;
-            changed = true;
-        }
-        if !changed {
+        let Some(index) = selection_key_index(&self.messages, id) else {
+            return;
+        };
+        if self.messages[index].archived || is_sent(&self.messages[index]) {
             return;
         }
-        self.selected_mail_ids.remove(id);
-        self.save_mail_command(id);
-        self.push_toast("Email archived.", ToastKind::Success, None);
+        self.submit_explicit_mail_action(index, BulkMailAction::Archive, Some("Email archived."));
     }
 
     pub fn mark_handled(&mut self, id: &str) {
@@ -3948,35 +3964,17 @@ impl AppState {
         if self.mail_mutation_busy(id) {
             return;
         }
-        let mut changed = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && !is_trash(mail)
-        {
-            match &mut mail.mailbox {
-                Some(mailbox) => mailbox.path = "Trash".into(),
-                None => {
-                    mail.mailbox = Some(MailMailbox {
-                        path: "Trash".into(),
-                        uid_validity: String::new(),
-                        uid: 0,
-                    });
-                }
-            }
-            mail.archived = true;
-            changed = true;
+        let Some(index) = selection_key_index(&self.messages, id) else {
+            return;
+        };
+        if is_trash(&self.messages[index]) {
+            return;
         }
-        if changed {
-            self.selected_mail_ids.remove(id);
-            if let Some(mail) = self.messages.iter().find(|mail| mail.id == id) {
-                self.mail_mutations
-                    .insert((mail.id.clone(), mail.account_id.clone()));
-                self.pending_commands
-                    .push(BackendCommand::SaveMailBulkAction {
-                        mail: mail.clone(),
-                        action: BulkMailAction::Trash,
-                    });
-            }
-        }
+        self.submit_explicit_mail_action(
+            index,
+            BulkMailAction::Trash,
+            Some("Email moved to Trash."),
+        );
     }
 
     fn finish_bulk_batch_if_ready(&mut self) {
@@ -4044,13 +4042,13 @@ impl AppState {
         account_id: &str,
         result: &Result<(), String>,
         provider_attempted: bool,
-    ) {
+    ) -> bool {
         let key = (mail_id.to_string(), account_id.to_string());
         let Some(batch) = self.bulk_mail_batch.as_mut() else {
-            return;
+            return false;
         };
         if !batch.pending.remove(&key) {
-            return;
+            return false;
         }
         let status = match result {
             Ok(()) => BulkMailItemStatus::Done,
@@ -4058,6 +4056,7 @@ impl AppState {
         };
         batch.results.insert(key, status);
         self.finish_bulk_batch_if_ready();
+        true
     }
 
     pub fn dismiss_bulk_mail_outcome(&mut self) {
@@ -6460,39 +6459,34 @@ impl AppState {
             }
             return;
         }
-        let mut changed = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
-            && !is_sent(mail)
-            && mail.unread != unread
-        {
-            mail.unread = unread;
-            changed = true;
+        let Some(index) = selection_key_index(&self.messages, mail_id) else {
+            return;
+        };
+        if is_sent(&self.messages[index]) || self.messages[index].unread {
+            return;
         }
-        if changed {
-            self.save_mail_command(mail_id);
-        }
+        let mut requested = self.messages[index].clone();
+        requested.unread = true;
+        let key = (requested.id.clone(), requested.account_id.clone());
+        self.mail_mutations.insert(key.clone());
+        let command = BackendCommand::SaveMail(requested);
+        self.pending_mail_action_commands
+            .insert(key, command.clone());
+        self.pending_commands.push(command);
     }
 
     pub fn restore_mail_to_inbox(&mut self, mail_id: &str) {
         if self.mail_mutation_busy(mail_id) {
             return;
         }
-        let mut changed = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
-            && !is_sent(mail)
-            && (mail.archived || is_trash(mail))
-        {
-            mail.archived = false;
-            if let Some(mailbox) = mail.mailbox.as_mut()
-                && mailbox.path.eq_ignore_ascii_case("trash")
-            {
-                mailbox.path = "INBOX".into();
-            }
-            changed = true;
+        let Some(index) = selection_key_index(&self.messages, mail_id) else {
+            return;
+        };
+        let mail = &self.messages[index];
+        if is_sent(mail) || (!mail.archived && !is_trash(mail)) {
+            return;
         }
-        if changed {
-            self.save_mail_command(mail_id);
-        }
+        self.submit_explicit_mail_action(index, BulkMailAction::Inbox, None);
     }
 
     pub fn unsnooze_mail(&mut self, mail_id: &str) {
@@ -7325,6 +7319,77 @@ impl AppState {
                 });
             self.finish_forward_preparation(&mail_id, &account_id, request_id, result);
         }
+        let mail_commands = self
+            .pending_mail_action_commands
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for command in mail_commands {
+            match command {
+                BackendCommand::SaveMailBulkAction { mail, action } => match action {
+                    BulkMailAction::Trash => {
+                        self.messages.retain(|current| {
+                            !(current.id == mail.id && current.account_id == mail.account_id)
+                        });
+                    }
+                    BulkMailAction::Archive | BulkMailAction::Inbox => {
+                        if let Some(current) = self.messages.iter_mut().find(|current| {
+                            current.id == mail.id && current.account_id == mail.account_id
+                        }) {
+                            if action == BulkMailAction::Archive {
+                                current.archived = true;
+                                if let Some(labels) = current.label_ids.as_mut() {
+                                    labels.retain(|label| label != "INBOX");
+                                }
+                            } else {
+                                current.archived = false;
+                                current.mailbox = None;
+                                let mut labels = current.label_ids.take().unwrap_or_default();
+                                if !labels.iter().any(|label| label == "INBOX") {
+                                    labels.push("INBOX".into());
+                                    labels.sort();
+                                }
+                                current.label_ids = Some(labels);
+                            }
+                        }
+                    }
+                    BulkMailAction::Pin | BulkMailAction::Unpin | BulkMailAction::Snooze => {
+                        if let Some(current) = self.messages.iter_mut().find(|current| {
+                            current.id == mail.id && current.account_id == mail.account_id
+                        }) {
+                            match action {
+                                BulkMailAction::Pin => current.pinned = Some(true),
+                                BulkMailAction::Unpin => current.pinned = None,
+                                BulkMailAction::Snooze => {
+                                    current.snoozed_until = mail.snoozed_until;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    BulkMailAction::Read | BulkMailAction::Unread => {}
+                },
+                BackendCommand::SaveMail(requested) => {
+                    if let Some(index) = self.messages.iter().position(|current| {
+                        current.id == requested.id && current.account_id == requested.account_id
+                    }) {
+                        self.messages[index] = requested;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let success_notices = self
+            .mail_mutations
+            .iter()
+            .filter_map(|key| self.pending_mail_success_notices.remove(key))
+            .collect::<Vec<_>>();
+        for notice in success_notices {
+            self.push_toast(notice, ToastKind::Success, None);
+        }
+        for key in self.mail_mutations.iter().cloned().collect::<Vec<_>>() {
+            self.pending_mail_action_commands.remove(&key);
+        }
         self.mail_mutations.clear();
         self.pending_commands.retain(|command| {
             !matches!(
@@ -7880,17 +7945,33 @@ mod tests {
                 .messages
                 .iter()
                 .find(|mail| mail.id == id)
-                .is_some_and(|mail| mail.archived)
+                .is_some_and(|mail| !mail.archived),
+            "archive is not optimistic"
         );
         assert!(
             state.pending_commands[command_start..]
                 .iter()
-                .any(|command| matches!(command, BackendCommand::SaveMail(mail) if mail.id == id && mail.archived))
+                .any(|command| matches!(command, BackendCommand::SaveMailBulkAction { mail, action } if mail.id == id && *action == BulkMailAction::Archive))
+        );
+        assert!(
+            state
+                .toasts
+                .last()
+                .is_none_or(|toast| toast.message != "Email archived."),
+            "the success toast waits for backend confirmation"
+        );
+        state.finish_demo_mail_mutations();
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == id)
+                .is_some_and(|mail| mail.archived)
         );
         let toast = state
             .toasts
             .last()
-            .expect("archive produces a success toast")
+            .expect("confirmed archive produces a success toast")
             .clone();
         assert_eq!(toast.message, "Email archived.");
         assert!(toast.undo_action.is_none());
@@ -8178,6 +8259,15 @@ mod tests {
                 .messages
                 .iter()
                 .find(|mail| mail.id == id)
+                .is_some_and(|mail| !mail.archived),
+            "the submitted archive waits for backend confirmation"
+        );
+        state.finish_demo_mail_mutations();
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == id)
                 .is_some_and(|mail| mail.archived)
         );
     }
@@ -8275,10 +8365,16 @@ mod tests {
             .iter()
             .find(|mail| mail.id == id)
             .expect("message remains cached");
+        assert!(mail.archived, "inbox restoration is not optimistic");
+        state.finish_demo_mail_mutations();
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .expect("message remains cached");
         assert!(!mail.archived);
         assert_eq!(mail.snoozed_until, Some(snoozed_until));
         assert!(mail.handled.is_some());
-        state.finish_demo_mail_mutations();
         state.unsnooze_mail(&id);
         let mail = state
             .messages
@@ -8862,6 +8958,16 @@ mod tests {
         );
 
         assert!(state.handle_key_shortcut(key_text("e"), Mods::default()));
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == first)
+                .is_some_and(|mail| !mail.archived),
+            "archive is not optimistic"
+        );
+        assert!(!state.mail_mutations.is_empty());
+        state.finish_demo_mail_mutations();
         assert!(
             state
                 .messages

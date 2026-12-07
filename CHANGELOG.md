@@ -14,6 +14,7 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Individual archive, inbox-restore, mark-unread and Move to Trash now wait for provider confirmation instead of mutating local state optimistically; success copy ("Email archived.", "Email moved to Trash.") is published only after the backend confirms, failures surface the exact Electron error copy including the Trash provider-check suffix, bulk rows stay silent inside the outcome review, and a confirmed Trash closes the reader.
 - IMAP read/unread writes now use the original non-silent STORE commands and permanent-flag preflight, and collapse command failure into the original singular/plural “Could not mark … Sync and try again.” outcome rather than exposing transport-specific failure text.
 
 - Read-on-open and manual Mark as read now use the Electron pending-read contract: the cached unread state is not changed optimistically, duplicate submissions are coalesced, Sent/bulk/mutation conflicts are enforced before submission, other mutations and selection controls stay locked while the provider write is pending, confirmation updates only the same account/message/remote identity and removes UNREAD without inventing labels, and failures or post-success refresh failures use the original retry/refresh notices. Reader controls expose “Marking as read…” and “Read update pending.” while the write is active.

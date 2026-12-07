@@ -882,8 +882,39 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             result,
             provider_attempted,
         } => {
-            state.record_bulk_mail_result(&mail_id, &account_id, &result, provider_attempted);
-            state.mail_mutations.remove(&(mail_id, account_id));
+            let key = (mail_id.clone(), account_id.clone());
+            let action_command = state.pending_mail_action_commands.remove(&key);
+            let success_notice = state.pending_mail_success_notices.remove(&key);
+            let was_bulk =
+                state.record_bulk_mail_result(&mail_id, &account_id, &result, provider_attempted);
+            state.mail_mutations.remove(&key);
+            let individual_trash = matches!(
+                action_command,
+                Some(BackendCommand::SaveMailBulkAction {
+                    action: crate::state::BulkMailAction::Trash,
+                    ..
+                })
+            );
+            match result {
+                Ok(()) => {
+                    if let Some(success_notice) = success_notice {
+                        push_backend_toast(state, ToastKind::Success, success_notice);
+                    }
+                    if individual_trash && state.open_mail_id.as_deref() == Some(mail_id.as_str()) {
+                        state.close_reader();
+                    }
+                }
+                Err(error) => {
+                    if !was_bulk {
+                        let copy = if individual_trash {
+                            format!("{error} Check your provider before trying again.")
+                        } else {
+                            error
+                        };
+                        push_backend_toast(state, ToastKind::Error, copy);
+                    }
+                }
+            }
         }
         BackendEvent::OpenedMailReadFinished {
             mail_id,
@@ -1860,5 +1891,133 @@ mod tests {
         form.title.replace_text("Changed");
         form.title.replace_text("");
         assert!(!state.close_guarded_unsaved_work());
+    }
+
+    #[test]
+    fn confirmed_archive_toasts_exact_copy_after_backend_completion() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state.archive_mail(&mail.id);
+        assert!(
+            state
+                .toasts
+                .iter()
+                .all(|toast| toast.message != "Email archived.")
+        );
+        apply_backend_event(
+            &mut state,
+            BackendEvent::MailSaveFinished {
+                mail_id: mail.id.clone(),
+                account_id: mail.account_id.clone(),
+                result: Ok(()),
+                provider_attempted: true,
+            },
+        );
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|toast| toast.message == "Email archived." && toast.kind == ToastKind::Success)
+        );
+        assert!(state.mail_mutations.is_empty());
+    }
+
+    #[test]
+    fn confirmed_trash_closes_reader_and_failure_uses_exact_retry_copy() {
+        let mut state = AppState::demo();
+        let mail = state.messages[0].clone();
+        state.open_mail(&mail.id);
+        state.finish_demo_mail_mutations();
+        state.open_mail_id = Some(mail.id.clone());
+        state.move_to_trash(&mail.id);
+        apply_backend_event(
+            &mut state,
+            BackendEvent::MailSaveFinished {
+                mail_id: mail.id.clone(),
+                account_id: mail.account_id.clone(),
+                result: Err("server loss".into()),
+                provider_attempted: true,
+            },
+        );
+        assert!(
+            state.toasts.iter().any(|toast| toast.message
+                == "server loss Check your provider before trying again."
+                && toast.kind == ToastKind::Error),
+            "trash failure must use the exact Electron retry copy"
+        );
+        assert!(
+            state
+                .toasts
+                .iter()
+                .all(|toast| toast.message != "server loss")
+        );
+        assert!(
+            state.open_mail_id.is_some(),
+            "failed trash keeps the reader open"
+        );
+
+        state.move_to_trash(&mail.id);
+        apply_backend_event(
+            &mut state,
+            BackendEvent::MailSaveFinished {
+                mail_id: mail.id.clone(),
+                account_id: mail.account_id.clone(),
+                result: Ok(()),
+                provider_attempted: true,
+            },
+        );
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|toast| toast.message == "Email moved to Trash.")
+        );
+        assert_eq!(
+            state.open_mail_id, None,
+            "confirmed trash closes the reader"
+        );
+    }
+
+    #[test]
+    fn bulk_action_failure_stays_in_outcome_review_without_an_error_toast() {
+        let mut state = AppState::demo();
+        let keys: Vec<String> = state
+            .messages
+            .iter()
+            .take(2)
+            .map(|mail| format!("{}\u{1f}{}", mail.account_id, mail.id))
+            .collect();
+        for key in &keys {
+            state.selected_mail_ids.insert(key.clone());
+        }
+        state.bulk_archive();
+        assert!(
+            state.bulk_mail_batch_pending(),
+            "the demo rows must enter a pending bulk batch"
+        );
+        let (mail_id, account_id) = state
+            .mail_mutations
+            .iter()
+            .next()
+            .expect("bulk row mutation")
+            .clone();
+        let before = state.toasts.len();
+        apply_backend_event(
+            &mut state,
+            BackendEvent::MailSaveFinished {
+                mail_id,
+                account_id,
+                result: Err("provider loss".into()),
+                provider_attempted: true,
+            },
+        );
+        let _ = before;
+        assert!(
+            state
+                .toasts
+                .iter()
+                .all(|toast| !toast.message.contains("provider loss")),
+            "bulk rows must not produce raw error toasts"
+        );
     }
 }

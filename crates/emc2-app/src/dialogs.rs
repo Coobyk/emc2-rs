@@ -5956,10 +5956,18 @@ mod tests {
                 .iter()
                 .find(|mail| mail.id == mail_id)
                 .expect("mail remains visible locally");
-            assert!(mail.archived);
-            assert_eq!(
-                mail.mailbox.as_ref().map(|mailbox| mailbox.path.as_str()),
-                Some("Trash")
+            assert!(!mail.archived, "trash is not optimistic");
+            assert!(state.mail_mutations.iter().any(|(id, _)| id == &mail_id));
+            state.finish_demo_mail_mutations();
+            assert!(
+                !state.messages.iter().any(|mail| mail.id == mail_id),
+                "a confirmed trash removes the cached row"
+            );
+            assert!(
+                state
+                    .toasts
+                    .iter()
+                    .any(|toast| toast.message == "Email moved to Trash.")
             );
         });
     }

@@ -2340,15 +2340,25 @@ impl BackendWorker {
 
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
-            BackendCommand::SaveMail(mail) => self.save_mail_with_event(mail).await,
+            // Mail mutations report through their completion events. The UI
+            // decides between the exact individual-action error copy and the
+            // silent bulk outcome review, so these must not also produce a
+            // generic backend error notice.
+            BackendCommand::SaveMail(mail) => {
+                let _ = self.save_mail_with_event(mail).await;
+                Ok(())
+            }
             BackendCommand::SaveMailBulkAction { mail, action } => {
-                self.save_bulk_mail_with_event(mail, action).await
+                let _ = self.save_bulk_mail_with_event(mail, action).await;
+                Ok(())
             }
             BackendCommand::SaveMailReadBatch(mails) => {
-                self.save_read_batch_with_events(mails).await
+                let _ = self.save_read_batch_with_events(mails).await;
+                Ok(())
             }
             BackendCommand::MarkOpenedMailRead(mail) => {
-                self.mark_opened_mail_read_with_event(mail).await
+                let _ = self.mark_opened_mail_read_with_event(mail).await;
+                Ok(())
             }
             BackendCommand::ExpandConversation {
                 mail_id,
@@ -10421,7 +10431,10 @@ mod tests {
         while !saw_error {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!remaining.is_zero(), "provider failure was not reported");
-            if let Some(BackendEvent::Notice { message, .. }) = bridge.recv_event(remaining) {
+            if let Some(BackendEvent::MailSaveFinished { result, .. }) =
+                bridge.recv_event(remaining)
+                && let Err(message) = result
+            {
                 saw_error = message.contains("synthetic archive loss");
             }
         }
