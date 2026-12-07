@@ -231,6 +231,11 @@ stroke_icon!(
     "emc2-attach",
     r#"<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.49 8.49a2 2 0 0 1-2.83-2.83l8.49-8.48"/>"#
 );
+pub static IMPORTANT: rune::Icon = rune::Icon::svg(
+    "emc2-important",
+    r#"<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 5h12l5 7-5 7H3l4-7z"/></svg>"#,
+);
+
 stroke_icon!(CHECK, "emc2-check", r#"<path d="M20 6L9 17l-5-5"/>"#);
 stroke_icon!(MINUS, "emc2-minus", r#"<path d="M5 12h14"/>"#);
 stroke_icon!(CLOSE, "emc2-close", r#"<path d="M18 6L6 18M6 6l12 12"/>"#);
@@ -364,6 +369,7 @@ mod tests {
         &CLOCK,
         &ATTACH,
         &CHECK,
+        &IMPORTANT,
         &BELL,
         &CLOSE,
         &PLUS,
@@ -384,7 +390,7 @@ mod tests {
 
     #[test]
     fn every_requested_icon_is_defined_with_valid_viewbox() {
-        assert_eq!(ALL_ICONS.len(), 58);
+        assert_eq!(ALL_ICONS.len(), 59);
         let mut names = std::collections::HashSet::new();
         for icon in ALL_ICONS {
             assert!(names.insert(icon.name), "duplicate icon name {}", icon.name);

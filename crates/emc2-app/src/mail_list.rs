@@ -1273,7 +1273,7 @@ fn full_width_mail_row(
         .w_full()
         .h(height)
         .px(ROW_INSET)
-        .gap(10.0)
+        .gap(geometry.avatar_gap)
         .center_y()
         .hover_group()
         .focusable(true)
@@ -1309,27 +1309,26 @@ fn full_width_mail_row(
             }
         })
         .child(selection_checkbox(state, theme, mail))
-        .child(sender_avatar(state, theme, mail, geometry.avatar_size))
-        .child(sender_column(state, theme, mail, font_size));
+        .child(sender_avatar(
+            state,
+            theme,
+            mail,
+            geometry.avatar_size,
+            false,
+        ))
+        .child(full_width_text_line(state, theme, mail, font_size));
 
-    if let Some(chip) = reason_chip(state, theme, mail, false) {
-        content = content.child(chip);
-    }
     if mail.pinned.unwrap_or(false) {
         content = content.child(
-            icon(&icons::PIN, 13.0)
+            icon(&icons::PIN, theme.scaled(12.0))
                 .key(format!("mail-pin-{id}"))
-                .color(theme.accent)
-                .label("Pinned"),
+                .color(theme.text_muted)
+                .label("Pinned")
+                .a11y_hidden(),
         );
     }
 
     content = content
-        .child(
-            subject_preview(state, theme, mail, font_size, true)
-                .grow(1.0)
-                .min_w(0.0),
-        )
         .child(full_width_trailing(state, theme, mail))
         .child(overlay_quick_actions(state, theme, mail, ROW_INSET));
 
@@ -1376,55 +1375,95 @@ fn accessible_row_label(state: &AppState, mail: &Mail, position: usize, count: u
     parts.join(", ")
 }
 
+fn full_width_text_line(state: &AppState, theme: &Emc2Theme, mail: &Mail, font_size: f32) -> El {
+    let mut line = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .child(sender_column(state, theme, mail, font_size))
+        .child(
+            subject_preview(
+                state,
+                theme,
+                mail,
+                SubjectPreviewStyle {
+                    font_size,
+                    preview_size: font_size,
+                    include_preview: true,
+                    no_subject_fallback: false,
+                    unread_preview_color: theme.row_read_preview,
+                },
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        );
+    let show_account = state.account_filter.is_none() && state.accounts.len() > 1;
+    let chip = reason_chip(state, theme, mail, false);
+    if show_account || chip.is_some() {
+        let mut metadata = row().center_y().gap(6.0).ml(12.0).shrink();
+        if show_account && let Some(index) = account_index(state, mail) {
+            let dot = theme.scaled(6.0);
+            metadata = metadata.child(
+                el().size(dot, dot)
+                    .radius(dot / 2.0)
+                    .fill(theme.account_dot(index))
+                    .label("Account color"),
+            );
+        }
+        if let Some(chip) = chip {
+            metadata = metadata.child(chip);
+        }
+        line = line.child(metadata);
+    }
+    row().grow(1.0).min_w(0.0).center_y().child(line)
+}
+
 fn sender_column(state: &AppState, theme: &Emc2Theme, mail: &Mail, font_size: f32) -> El {
     let mut sender = row()
-        .w(196.0)
+        .w(200.0)
+        .max_w(200.0)
         .min_w(0.0)
+        .mr(24.0)
         .shrink()
-        .gap(5.0)
-        .center_y()
-        .child(
-            text(state.display_text(&mail.sender, Some(mail)))
-                .font(TextStyle::new(
-                    font_size,
-                    if mail.unread { 600.0 } else { 400.0 },
-                ))
-                .color(if mail.unread {
-                    theme.text
-                } else {
-                    theme.row_read_ink
-                })
-                .truncate()
-                .shrink(),
-        );
+        .gap(4.0)
+        .center_y();
     if mail.relevance >= 3 {
         sender = sender.child(
-            text("Important")
-                .font(TextStyle::new(10.5, 600.0))
-                .color(theme.accent_ink)
-                .shrink(),
+            icon(&icons::IMPORTANT, theme.scaled(12.0))
+                .color(theme.accent)
+                .label("Important")
+                .a11y_hidden(),
         );
     }
-    if state.account_filter.is_none()
-        && let Some(index) = account_index(state, mail)
-    {
-        sender = sender.child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(theme.account_dot(index))
-                .label("Account color"),
-        );
-    }
-    sender
+    sender.child(
+        text(state.display_text(&mail.sender, Some(mail)))
+            .font(TextStyle::new(
+                font_size,
+                if mail.unread { 600.0 } else { 400.0 },
+            ))
+            .color(if mail.unread {
+                theme.text
+            } else {
+                theme.row_read_ink
+            })
+            .truncate()
+            .shrink(),
+    )
 }
 
 fn full_width_trailing(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
     row()
         .center_y()
+        .min_w(56.0)
+        .justify_end()
         .child(
             text(format_mail_date(mail.date, state.now_ms()))
-                .font(TextStyle::new(12.0, 400.0))
-                .color(theme.text_muted)
+                .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                .color(if mail.unread {
+                    theme.text_secondary
+                } else {
+                    theme.text_muted
+                })
                 .align(rune::Align::End),
         )
         .group_opacity(1.0, 0.0)
@@ -1450,18 +1489,20 @@ fn overlay_quick_actions(state: &AppState, theme: &Emc2Theme, mail: &Mail, inset
     // A stepped horizontal fade (Rune gradients are vertical) softens the
     // edge where the action backing covers the row's trailing metadata.
     let mut backing = row().center_y().h_full();
-    for step in 0..6 {
-        backing = backing.child(el().w(4.0).h_full().fill(wash.alpha(step as f32 / 6.0)));
+    for step in 0..4 {
+        backing = backing.child(el().w(4.0).h_full().fill(wash.alpha(step as f32 / 4.0)));
     }
     backing = backing.child(
         row_quick_actions(theme, mail)
             .h_full()
             .center_y()
-            .pl(2.0)
+            .pl(4.0)
+            .pr(8.0)
             .fill(wash),
     );
+    let _ = inset;
     backing
-        .pin(None, Some(0.0), Some(inset), Some(0.0))
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .group_opacity(0.0, 1.0)
 }
 
@@ -1616,12 +1657,12 @@ fn quick_icon_button(
         .role("button")
         .label(label)
         .focusable(true)
-        .size(25.0, 24.0)
+        .size(26.0, 24.0)
         .center()
         .radius(RADIUS_CONTROL)
-        .hover(theme.hover)
+        .hover(theme.selected)
         .on_press(action)
-        .child(icon(glyph, 14.0).color(theme.text_secondary).a11y_hidden())
+        .child(icon(glyph, 16.0).color(theme.text_muted).a11y_hidden())
 }
 
 fn selection_checkbox(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
@@ -1673,27 +1714,48 @@ fn card_mail_row(
     let key_for_double = key.clone();
     let geometry = theme.mail_row_geometry(MailRowLayout::Card, true);
     let font_size = geometry.font_size;
-    let mut first_line = row().w_full().h(21.0).center_y().gap(6.0).child(
-        text(state.display_text(&mail.sender, Some(mail)))
-            .font(TextStyle::new(
-                font_size,
-                if mail.unread { 600.0 } else { 400.0 },
-            ))
-            .color(if mail.unread {
-                theme.text
-            } else {
-                theme.row_read_ink
-            })
-            .truncate()
-            .shrink(),
-    );
+    let mut first_line = row()
+        .w_full()
+        .h(theme.scaled(18.0))
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(state.display_text(&mail.sender, Some(mail)))
+                .font(TextStyle::new(
+                    font_size,
+                    if mail.unread { 600.0 } else { 400.0 },
+                ))
+                .color(if mail.unread {
+                    theme.text
+                } else {
+                    theme.row_read_ink
+                })
+                .truncate()
+                .shrink(),
+        );
+    if mail.relevance >= 3 {
+        first_line = first_line.child(
+            icon(&icons::IMPORTANT, theme.scaled(12.0))
+                .color(theme.accent)
+                .label("Important")
+                .a11y_hidden(),
+        );
+    }
+    if mail.pinned.unwrap_or(false) {
+        first_line = first_line.child(
+            icon(&icons::PIN, theme.scaled(12.0))
+                .color(theme.text_muted)
+                .label("Pinned")
+                .a11y_hidden(),
+        );
+    }
     let mut trailing = row().center_y().gap(6.0);
-    if state.account_filter.is_none()
-        && let Some(index) = account_index(state, mail)
-    {
+    let show_account = state.account_filter.is_none() && state.accounts.len() > 1;
+    if show_account && let Some(index) = account_index(state, mail) {
+        let dot = theme.scaled(6.0);
         trailing = trailing.child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
+            el().size(dot, dot)
+                .radius(dot / 2.0)
                 .fill(theme.account_dot(index))
                 .label("Account color"),
         );
@@ -1701,13 +1763,14 @@ fn card_mail_row(
     if let Some(chip) = reason_chip(state, theme, mail, true) {
         trailing = trailing.child(chip);
     }
-    if mail.pinned.unwrap_or(false) {
-        trailing = trailing.child(icon(&icons::PIN, 12.0).color(theme.accent).label("Pinned"));
-    }
     trailing = trailing.child(
         text(format_mail_date(mail.date, state.now_ms()))
-            .font(TextStyle::new(11.5, 400.0))
-            .color(theme.text_muted)
+            .font(TextStyle::new(theme.scaled(12.0), 400.0))
+            .color(if mail.unread {
+                theme.text_secondary
+            } else {
+                theme.text_muted
+            })
             .align(rune::Align::End)
             .group_opacity(1.0, 0.0),
     );
@@ -1717,8 +1780,13 @@ fn card_mail_row(
         state,
         theme,
         mail,
-        font_size,
-        theme.density != crate::theme::Density::Compact,
+        SubjectPreviewStyle {
+            font_size,
+            preview_size: theme.scaled(13.0),
+            include_preview: theme.density != crate::theme::Density::Compact,
+            no_subject_fallback: true,
+            unread_preview_color: theme.row_read_preview,
+        },
     )
     .w_full()
     .min_w(0.0);
@@ -1730,7 +1798,7 @@ fn card_mail_row(
         .w_full()
         .h(geometry.height)
         .px(geometry.horizontal_inset)
-        .gap(10.0)
+        .gap(geometry.avatar_gap)
         .center_y()
         .hover_group()
         .focusable(true)
@@ -1766,13 +1834,23 @@ fn card_mail_row(
             }
         })
         .child(selection_checkbox(state, theme, mail))
-        .child(sender_avatar(state, theme, mail, geometry.avatar_size))
+        .child(sender_avatar(
+            state,
+            theme,
+            mail,
+            geometry.avatar_size,
+            true,
+        ))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .shrink()
-                .gap(1.0)
+                .gap(if theme.density == crate::theme::Density::Compact {
+                    theme.scaled(1.0)
+                } else {
+                    theme.scaled(2.0)
+                })
                 .child(first_line)
                 .child(second_line),
         )
@@ -1786,15 +1864,26 @@ fn card_mail_row(
     row_surface(state, theme, mail, content)
 }
 
-fn sender_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail, size: f32) -> El {
+fn sender_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail, size: f32, card: bool) -> El {
     let (fill, ink) = theme.avatar_colors(&mail.address);
     let sender = state.display_text(&mail.sender, Some(mail));
-    let initial = sender
-        .chars()
-        .find(|ch| ch.is_alphanumeric())
-        .unwrap_or('•')
-        .to_uppercase()
-        .to_string();
+    let initial = if state.privacy_mode {
+        "·".to_string()
+    } else {
+        sender
+            .chars()
+            .find(|ch| ch.is_alphanumeric())
+            .unwrap_or('•')
+            .to_uppercase()
+            .to_string()
+    };
+    let letter_size = theme.scaled(if theme.density == crate::theme::Density::Compact {
+        9.0
+    } else if card {
+        12.0
+    } else {
+        10.5
+    });
     let logo = (!state.privacy_mode)
         .then(|| emc2_mail::logo_domain_for_address(&mail.address))
         .flatten()
@@ -1807,14 +1896,20 @@ fn sender_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail, size: f32) ->
             .a11y_hidden()
     } else {
         text(initial)
-            .font(TextStyle::new(size * 0.48, 650.0))
+            .font(TextStyle::new(letter_size, 500.0))
             .color(ink)
             .a11y_hidden()
     };
+    let radius = theme.avatar_radius(size);
     let mut avatar = el()
         .key(format!("mail-avatar-{}", mail.id))
         .size(size, size)
-        .radius(size * 0.34)
+        .corners([
+            radius.top_left,
+            radius.top_right,
+            radius.bottom_right,
+            radius.bottom_left,
+        ])
         .fill(if logo.is_some() {
             Color::p3(0.93, 0.93, 0.93)
         } else {
@@ -1824,16 +1919,18 @@ fn sender_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail, size: f32) ->
         .label(format!("Avatar for {sender}"))
         .child(content);
     if mail.unread {
+        let dot = theme.scaled(7.0);
+        let ringed = dot + 4.0;
         avatar = avatar.child(
-            el().size(10.0, 10.0)
-                .radius(5.0)
+            el().size(ringed, ringed)
+                .radius(ringed / 2.0)
                 .fill(theme.surface)
                 .center()
                 .pin(None, None, Some(-2.0), Some(-2.0))
                 .label("Unread")
                 .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
+                    el().size(dot, dot)
+                        .radius(dot / 2.0)
                         .fill(theme.accent)
                         .a11y_hidden(),
                 ),
@@ -1842,31 +1939,54 @@ fn sender_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail, size: f32) ->
     avatar
 }
 
+fn short_reason_label(reason: &str) -> String {
+    const TRAILING_WORDS: &[&str] = &[
+        "a", "an", "and", "or", "the", "to", "of", "for", "your", "with",
+    ];
+    let words = reason.split_whitespace().collect::<Vec<_>>();
+    let mut kept = Vec::<&str>::new();
+    for word in words.iter().copied() {
+        if kept
+            .iter()
+            .copied()
+            .chain([word])
+            .collect::<Vec<_>>()
+            .join(" ")
+            .len()
+            > 14
+        {
+            break;
+        }
+        kept.push(word);
+    }
+    while kept.len() > 1 && TRAILING_WORDS.contains(&kept[kept.len() - 1].to_lowercase().as_str()) {
+        kept.pop();
+    }
+    if kept.is_empty() {
+        words.first().copied().unwrap_or("").to_string()
+    } else {
+        kept.join(" ")
+    }
+}
+
 fn reason_chip(state: &AppState, theme: &Emc2Theme, mail: &Mail, compact: bool) -> Option<El> {
     let reason = mail.reason.trim();
-    if reason.is_empty() || (mail.relevance < 3 && !reason.starts_with("May need")) {
+    if reason.is_empty() || mail.relevance != 3 {
         return None;
     }
-    let attention = reason.starts_with("May need");
-    let (fill, ink) = if attention {
-        (theme.reason_bg, theme.reason_ink)
-    } else {
-        (theme.hover, theme.text_secondary)
-    };
-    let label = state.display_text(reason, Some(mail));
+    let label = state.display_text(&short_reason_label(reason), Some(mail));
     Some(
-        el().h(if compact { 18.0 } else { 22.0 })
-            .max_w(if compact { 112.0 } else { 164.0 })
+        el().max_w(if compact { 112.0 } else { 164.0 })
             .px(6.0)
+            .py(1.0)
             .center()
-            .radius(6.0)
-            .fill(fill)
-            .border(1.0, theme.line_subtle)
+            .radius(RADIUS_CONTROL)
+            .border(1.0, theme.line_2)
             .label(label.clone())
             .child(
                 text(label)
-                    .font(TextStyle::new(if compact { 10.5 } else { 12.0 }, 500.0))
-                    .color(ink)
+                    .font(TextStyle::new(theme.scaled(11.0), 400.0))
+                    .color(theme.text_secondary)
                     .truncate()
                     .a11y_hidden(),
             ),
@@ -1891,30 +2011,50 @@ fn stored_or_legacy_preview(mail: &Mail) -> String {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct SubjectPreviewStyle {
+    font_size: f32,
+    preview_size: f32,
+    include_preview: bool,
+    no_subject_fallback: bool,
+    unread_preview_color: Color,
+}
+
 fn subject_preview(
     state: &AppState,
     theme: &Emc2Theme,
     mail: &Mail,
-    font_size: f32,
-    include_preview: bool,
+    style: SubjectPreviewStyle,
 ) -> El {
-    let subject = state.display_text(&mail.subject, Some(mail));
+    let SubjectPreviewStyle {
+        font_size,
+        preview_size,
+        include_preview,
+        no_subject_fallback,
+        unread_preview_color,
+    } = style;
+    let mut subject = state.display_text(&mail.subject, Some(mail));
+    if subject.is_empty() && no_subject_fallback {
+        subject = "(no subject)".to_string();
+    }
     let preview = if include_preview {
         state.display_text(&stored_or_legacy_preview(mail), Some(mail))
     } else {
         String::new()
     };
-    let separator = if preview.is_empty() { "" } else { " — " };
+    let separator = if preview.is_empty() { "" } else { "  " };
     let content = format!("{subject}{separator}{preview}");
     let subject_weight = if mail.unread { 500.0 } else { 400.0 };
     let mut spans = vec![Span::new(0, subject.len()).weight(subject_weight)];
     if !preview.is_empty() {
         spans.push(
-            Span::new(subject.len() + separator.len(), content.len()).color(if mail.unread {
-                theme.text_faint
-            } else {
-                theme.row_read_preview
-            }),
+            Span::new(subject.len() + separator.len(), content.len())
+                .size(preview_size)
+                .color(if mail.unread {
+                    unread_preview_color
+                } else {
+                    theme.row_read_preview
+                }),
         );
     }
     rich(content, spans)
@@ -2728,6 +2868,13 @@ mod tests {
         assert!(!state.messages[1].unread);
         assert_eq!(state.open_mail_id.as_deref(), Some("same"));
         assert_eq!(state.cursor_mail_id.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn short_reason_label_uses_the_browser_word_cap() {
+        assert_eq!(short_reason_label("May need your review"), "May need");
+        assert_eq!(short_reason_label("Needs a decision"), "Needs");
+        assert_eq!(short_reason_label("Important"), "Important");
     }
 
     #[test]

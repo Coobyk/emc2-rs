@@ -1105,11 +1105,7 @@ impl Emc2Theme {
 
     pub fn mail_row_geometry(&self, layout: MailRowLayout, narrow: bool) -> MailRowGeometry {
         let card = layout == MailRowLayout::Card;
-        let font_size = if card {
-            self.scaled(13.0)
-        } else {
-            self.scaled(self.density.row_font_size())
-        };
+        let font_size = self.scaled(14.0);
         let avatar = if card {
             if narrow {
                 24.0
@@ -2056,13 +2052,16 @@ mod tests {
             assert!((compact_theme.card_row_height() - compact_card).abs() < 0.001);
             let geometry = theme.mail_row_geometry(MailRowLayout::Card, false);
             assert!((geometry.avatar_size - 30.0 * scale).abs() < 0.001);
-            assert!((geometry.font_size - 13.0 * scale).abs() < 0.001);
+            assert!((geometry.font_size - 14.0 * scale).abs() < 0.001);
             assert!((geometry.line_height - 18.0 * scale).abs() < 0.001);
             assert!((geometry.vertical_padding - 8.0 * scale).abs() < 0.001);
             let compact_geometry = compact_theme.mail_row_geometry(MailRowLayout::Card, false);
             assert!((compact_geometry.avatar_size - 22.0 * scale).abs() < 0.001);
             let wide_geometry = theme.mail_row_geometry(MailRowLayout::FullWidth, false);
             assert!((wide_geometry.font_size - 14.0 * scale).abs() < 0.001);
+            let compact_wide_geometry =
+                compact_theme.mail_row_geometry(MailRowLayout::FullWidth, false);
+            assert!((compact_wide_geometry.font_size - 14.0 * scale).abs() < 0.001);
             assert!((wide_geometry.avatar_size - 24.0 * scale).abs() < 0.001);
             assert!((theme.reader_avatar_size() - 36.0 * scale).abs() < 0.001);
             assert!(
