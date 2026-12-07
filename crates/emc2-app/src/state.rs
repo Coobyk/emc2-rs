@@ -3410,9 +3410,10 @@ impl AppState {
     }
 
     pub fn conversation_for(&self, mail_id: &str) -> Vec<&Mail> {
-        let Some(target) = self.messages.iter().find(|mail| mail.id == mail_id) else {
+        let Some(index) = selection_key_index(&self.messages, mail_id) else {
             return Vec::new();
         };
+        let target = &self.messages[index];
         let key = conversation_key(target);
         let mut conversation: Vec<&Mail> = self
             .messages
@@ -3455,13 +3456,11 @@ impl AppState {
         if !self.pending_sends.is_empty() {
             return true;
         }
-        self.messages
-            .iter()
-            .find(|mail| mail.id == id)
-            .is_some_and(|mail| {
-                self.mail_mutations
-                    .contains(&(mail.id.clone(), mail.account_id.clone()))
-            })
+        selection_key_index(&self.messages, id).is_some_and(|index| {
+            let mail = &self.messages[index];
+            self.mail_mutations
+                .contains(&(mail.id.clone(), mail.account_id.clone()))
+        })
     }
 
     pub fn archive_mail(&mut self, id: &str) {
@@ -3658,22 +3657,13 @@ impl AppState {
     pub fn bulk_archive(&mut self) {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         for id in &ids {
-            let mutation_busy = self.selected_mail_mutation_busy(id);
-            let mut saved = None;
-            if let Some(mail) = self
-                .messages
-                .iter_mut()
-                .find(|mail| selection_key_matches(mail, id))
-                && !mutation_busy
-                && !mail.archived
-                && !is_sent(mail)
-            {
+            self.mutate_selected_mail(id, |mail| {
+                if mail.archived || is_sent(mail) {
+                    return false;
+                }
                 mail.archived = true;
-                saved = Some(mail.id.clone());
-            }
-            if let Some(mail_id) = saved {
-                self.save_mail_command(&mail_id);
-            }
+                true
+            });
         }
         self.selected_mail_ids.clear();
     }
@@ -3682,17 +3672,10 @@ impl AppState {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         let now = self.now_ms();
         for id in &ids {
-            let mutation_busy = self.selected_mail_mutation_busy(id);
-            let mut saved = None;
-            if let Some(mail) = self
-                .messages
-                .iter_mut()
-                .find(|mail| selection_key_matches(mail, id))
-                && !mutation_busy
-                && mail.handled.is_none()
-                && !mail.archived
-                && !is_sent(mail)
-            {
+            self.mutate_selected_mail(id, |mail| {
+                if mail.handled.is_some() || mail.archived || is_sent(mail) {
+                    return false;
+                }
                 mail.handled = Some(MailHandled {
                     at: now,
                     by: MailHandledBy::You,
@@ -3700,11 +3683,8 @@ impl AppState {
                     agent_name: None,
                     reason: Some("Marked handled locally".into()),
                 });
-                saved = Some(mail.id.clone());
-            }
-            if let Some(mail_id) = saved {
-                self.save_mail_command(&mail_id);
-            }
+                true
+            });
         }
         self.selected_mail_ids.clear();
     }
@@ -3715,16 +3695,14 @@ impl AppState {
         for id in &ids {
             let mutation_busy = self.selected_mail_mutation_busy(id);
             let mut saved = None;
-            if let Some(mail) = self
-                .messages
-                .iter_mut()
-                .find(|mail| selection_key_matches(mail, id))
+            if let Some(index) = selection_key_index(&self.messages, id)
                 && !mutation_busy
-                && !is_sent(mail)
-                && mail.unread != unread
             {
-                mail.unread = unread;
-                saved = Some(mail.clone());
+                let mail = &mut self.messages[index];
+                if !is_sent(mail) && mail.unread != unread {
+                    mail.unread = unread;
+                    saved = Some(mail.clone());
+                }
             }
             if let Some(mail) = saved {
                 self.mail_mutations
@@ -3742,27 +3720,97 @@ impl AppState {
     pub fn bulk_toggle_pin(&mut self) {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         let all_pinned = ids.iter().all(|id| {
-            self.messages
-                .iter()
-                .find(|mail| selection_key_matches(mail, id))
-                .is_some_and(|mail| mail.pinned.unwrap_or(false))
+            selection_key_index(&self.messages, id)
+                .is_some_and(|index| self.messages[index].pinned.unwrap_or(false))
         });
         for id in &ids {
-            let mutation_busy = self.selected_mail_mutation_busy(id);
-            let mut saved = None;
-            if let Some(mail) = self
-                .messages
-                .iter_mut()
-                .find(|mail| selection_key_matches(mail, id))
-                && !mutation_busy
-            {
+            self.mutate_selected_mail(id, |mail| {
                 mail.pinned = Some(!all_pinned);
-                saved = Some(mail.id.clone());
-            }
-            if let Some(mail_id) = saved {
-                self.save_mail_command(&mail_id);
-            }
+                true
+            });
         }
+        self.selected_mail_ids.clear();
+    }
+
+    fn mutate_selected_mail(&mut self, key: &str, mutate: impl FnOnce(&mut Mail) -> bool) -> bool {
+        if self.selected_mail_mutation_busy(key) {
+            return false;
+        }
+        let Some(index) = selection_key_index(&self.messages, key) else {
+            return false;
+        };
+        if !mutate(&mut self.messages[index]) {
+            return false;
+        }
+        self.save_mail_command(key);
+        true
+    }
+
+    pub fn bulk_restore_inbox(&mut self) {
+        let keys: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
+        self.bulk_restore_inbox_keys(&keys);
+        self.selected_mail_ids.clear();
+    }
+
+    pub fn bulk_restore_inbox_keys(&mut self, keys: &[String]) -> usize {
+        let mut changed = 0;
+        for key in keys {
+            changed += usize::from(self.mutate_selected_mail(key, |mail| {
+                if is_sent(mail) || (!mail.archived && !is_trash(mail)) {
+                    return false;
+                }
+                mail.archived = false;
+                if let Some(mailbox) = mail.mailbox.as_mut()
+                    && mailbox.path.eq_ignore_ascii_case("trash")
+                {
+                    mailbox.path = "INBOX".into();
+                }
+                true
+            }));
+        }
+        changed
+    }
+
+    pub fn bulk_snooze_keys(&mut self, keys: &[String], until_ms: i64) -> usize {
+        let now = self.now_ms();
+        if until_ms < now || until_ms > now + 366 * 86_400_000 {
+            return 0;
+        }
+        let mut changed = 0;
+        for key in keys {
+            changed += usize::from(self.mutate_selected_mail(key, |mail| {
+                if mail.archived || is_sent(mail) {
+                    return false;
+                }
+                mail.snoozed_until = Some(until_ms);
+                true
+            }));
+        }
+        changed
+    }
+
+    pub fn bulk_trash_keys(&mut self, keys: &[String]) -> usize {
+        let mut changed = 0;
+        for key in keys {
+            changed += usize::from(self.mutate_selected_mail(key, |mail| {
+                if is_trash(mail) {
+                    return false;
+                }
+                match &mut mail.mailbox {
+                    Some(mailbox) => mailbox.path = "Trash".into(),
+                    None => {
+                        mail.mailbox = Some(MailMailbox {
+                            path: "Trash".into(),
+                            uid_validity: String::new(),
+                            uid: 0,
+                        });
+                    }
+                }
+                mail.archived = true;
+                true
+            }));
+        }
+        changed
     }
 
     pub fn toggle_select_all(&mut self) {
@@ -3790,25 +3838,26 @@ impl AppState {
         if conversation.is_empty() {
             return;
         }
+        let Some(index) = selection_key_index(&self.messages, id) else {
+            return;
+        };
+        let opened_id = self.messages[index].id.clone();
         let conversation_ids: BTreeSet<String> =
             conversation.iter().map(|mail| mail.id.clone()).collect();
         let latest_id = conversation
             .last()
             .map(|mail| mail.id.clone())
-            .unwrap_or_else(|| id.to_string());
+            .unwrap_or_else(|| opened_id.clone());
         let mutation_busy = self.mail_mutation_busy(id);
         let mut marked_read = false;
-        if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
-            && mail.unread
-            && !mutation_busy
-        {
-            mail.unread = false;
+        if self.messages[index].unread && !mutation_busy {
+            self.messages[index].unread = false;
             marked_read = true;
         }
         if marked_read {
             self.save_mail_command(id);
         }
-        self.open_mail_id = Some(id.to_string());
+        self.open_mail_id = Some(opened_id);
         self.cursor_mail_id = Some(id.to_string());
         self.expanded_thread_ids
             .retain(|expanded| !conversation_ids.contains(expanded));
@@ -3872,13 +3921,11 @@ impl AppState {
         if !self.pending_sends.is_empty() {
             return true;
         }
-        self.messages
-            .iter()
-            .find(|mail| selection_key_matches(mail, key))
-            .is_some_and(|mail| {
-                self.mail_mutations
-                    .contains(&(mail.id.clone(), mail.account_id.clone()))
-            })
+        selection_key_index(&self.messages, key).is_some_and(|index| {
+            let mail = &self.messages[index];
+            self.mail_mutations
+                .contains(&(mail.id.clone(), mail.account_id.clone()))
+        })
     }
 
     pub fn undo_action_blocked(&self, action: &UndoAction) -> bool {
@@ -6580,7 +6627,9 @@ impl AppState {
     }
 
     fn save_mail_command(&mut self, id: &str) {
-        if let Some(mail) = self.messages.iter().find(|mail| mail.id == id).cloned() {
+        if let Some(mail) =
+            selection_key_index(&self.messages, id).map(|index| self.messages[index].clone())
+        {
             self.mail_mutations
                 .insert((mail.id.clone(), mail.account_id.clone()));
             self.pending_commands.push(BackendCommand::SaveMail(mail));
@@ -6750,6 +6799,18 @@ fn selection_key_matches(mail: &Mail, key: &str) -> bool {
     } else {
         mail.id == decode_selection_key_part(key)
     }
+}
+
+fn selection_key_index(messages: &[Mail], key: &str) -> Option<usize> {
+    if !key.contains('\u{1f}') {
+        let id = decode_selection_key_part(key);
+        if messages.iter().filter(|mail| mail.id == id).count() != 1 {
+            return None;
+        }
+    }
+    messages
+        .iter()
+        .position(|mail| selection_key_matches(mail, key))
 }
 
 fn is_sent(mail: &Mail) -> bool {
@@ -7188,6 +7249,42 @@ mod tests {
                 .iter()
                 .all(|mail| !mail.unread && mail.id != second)
         );
+    }
+
+    #[test]
+    fn bulk_actions_preserve_independent_mail_state_and_skip_busy_rows() {
+        let mut state = AppState::demo();
+        let first = state.messages[0].id.clone();
+        let second = state.messages[1].id.clone();
+        let future = state.now_ms() + 60_000;
+        let first_key = format!("{}\u{1f}{first}", state.messages[0].account_id);
+        state.messages[0].snoozed_until = Some(future);
+        state.selected_mail_ids = [first_key.clone()].into_iter().collect();
+        state.bulk_archive();
+        assert!(state.messages[0].archived);
+        assert_eq!(state.messages[0].snoozed_until, Some(future));
+        assert!(state.pending_commands.iter().any(|command| {
+            matches!(command, BackendCommand::SaveMail(mail) if mail.id == first)
+        }));
+        state.finish_demo_mail_mutations();
+
+        state.messages[0].handled = Some(MailHandled {
+            at: state.now_ms(),
+            by: MailHandledBy::You,
+            agent_id: None,
+            agent_name: None,
+            reason: None,
+        });
+        state.messages[1].archived = true;
+        state
+            .mail_mutations
+            .insert((second.clone(), state.messages[1].account_id.clone()));
+        state.selected_mail_ids = [first_key, second].into_iter().collect();
+        state.bulk_restore_inbox();
+        assert!(!state.messages[0].archived);
+        assert_eq!(state.messages[0].snoozed_until, Some(future));
+        assert!(state.messages[0].handled.is_some());
+        assert!(state.messages[1].archived, "busy rows remain untouched");
     }
 
     #[test]

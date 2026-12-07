@@ -2,10 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use chrono::{Datelike, Local, TimeZone};
-use emc2_core::{
-    INBOX_TABS, InboxTab, Mail, MailDirection, MailHandled, MailHandledBy, MailMailbox, inbox_tab,
-    reply_preview,
-};
+use emc2_core::{INBOX_TABS, InboxTab, Mail, MailDirection, inbox_tab, reply_preview};
 use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, SurfaceFit, TextStyle, Tx, col, el,
     hairline, icon, rich, row, text,
@@ -76,25 +73,6 @@ fn key_matches(mail: &Mail, key: &str) -> bool {
         (Some(account), id) => mail.account_id == account && mail.id == id,
         (None, id) => mail.id == id,
     }
-}
-
-fn mutate_mail_exact(state: &mut AppState, key: &str, mutate: impl FnOnce(&mut Mail)) -> bool {
-    let (account, id) = split_mail_key(key);
-    if account.is_none() && state.messages.iter().filter(|mail| mail.id == id).count() != 1 {
-        return false;
-    }
-    let Some(index) = state
-        .messages
-        .iter()
-        .position(|mail| key_matches(mail, key))
-    else {
-        return false;
-    };
-    mutate(&mut state.messages[index]);
-    state
-        .pending_commands
-        .push(BackendCommand::SaveMail(state.messages[index].clone()));
-    true
 }
 
 fn canonical_visible_messages(state: &AppState) -> (Vec<&Mail>, bool) {
@@ -192,134 +170,13 @@ fn apply_range_selection(state: &mut AppState, target: &str, additive: bool) {
     state.cursor_mail_id = Some(target.to_string());
 }
 
-fn archive_exact(state: &mut AppState, key: &str) -> bool {
-    mutate_mail_exact(state, key, |mail| {
-        mail.archived = true;
-        mail.snoozed_until = None;
-    })
-}
-
-fn mark_handled_exact(state: &mut AppState, key: &str) -> bool {
-    let now = state.now_ms();
-    mutate_mail_exact(state, key, |mail| {
-        if mail.handled.is_none() {
-            mail.handled = Some(MailHandled {
-                at: now,
-                by: MailHandledBy::You,
-                agent_id: None,
-                agent_name: None,
-                reason: Some("Marked handled locally".into()),
-            });
-        }
-    })
-}
-
-fn set_exact_read(state: &mut AppState, key: &str, unread: bool) -> bool {
-    mutate_mail_exact(state, key, |mail| mail.unread = unread)
-}
-
-fn toggle_exact_pin(state: &mut AppState, key: &str) -> bool {
-    mutate_mail_exact(state, key, |mail| {
-        mail.pinned = Some(!mail.pinned.unwrap_or(false));
-    })
-}
-
-fn move_inbox_exact(state: &mut AppState, key: &str) -> bool {
-    mutate_mail_exact(state, key, |mail| {
-        mail.archived = false;
-        mail.handled = None;
-        mail.snoozed_until = None;
-        if let Some(mailbox) = &mut mail.mailbox {
-            mailbox.path = "INBOX".into();
-        }
-    })
-}
-
-fn trash_exact(state: &mut AppState, key: &str) -> bool {
-    mutate_mail_exact(state, key, |mail| {
-        match &mut mail.mailbox {
-            Some(mailbox) => mailbox.path = "Trash".into(),
-            None => {
-                mail.mailbox = Some(MailMailbox {
-                    path: "Trash".into(),
-                    uid_validity: String::new(),
-                    uid: 0,
-                });
-            }
-        }
-        mail.archived = true;
-    })
-}
-
-fn snooze_exact(state: &mut AppState, key: &str, until_ms: i64) -> bool {
-    let now = state.now_ms();
-    // Same contract as the original list: strictly future, no more than one year out.
-    if until_ms <= now || until_ms > now + 366 * 86_400_000 {
-        return false;
-    }
-    mutate_mail_exact(state, key, |mail| mail.snoozed_until = Some(until_ms))
-}
-
-fn local_conversation_key(mail: &Mail) -> String {
-    if let Some(thread_id) = mail.thread_id.as_deref().filter(|id| !id.trim().is_empty()) {
-        return format!("thread:{}", thread_id.trim());
-    }
-    let mut value = mail
-        .subject
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    loop {
-        let stripped = ["re:", "fwd:", "fw:"]
-            .iter()
-            .find_map(|prefix| value.strip_prefix(prefix));
-        let Some(rest) = stripped else { break };
-        value = rest.trim_start().to_string();
-    }
-    format!("subject:{value}")
-}
-
 /// Open the exact account/message pair. The reader still receives the current bare-id
 /// contract, but read persistence and cursor state are anchored to the composite row key.
 fn open_mail_exact(state: &mut AppState, key: &str) {
-    let Some(target) = state
-        .messages
-        .iter()
-        .find(|mail| key_matches(mail, key))
-        .cloned()
-    else {
+    if !state.messages.iter().any(|mail| key_matches(mail, key)) {
         return;
-    };
-    let conversation_key = local_conversation_key(&target);
-    let mut conversation: Vec<&Mail> = state
-        .messages
-        .iter()
-        .filter(|mail| {
-            mail.account_id == target.account_id && local_conversation_key(mail) == conversation_key
-        })
-        .collect();
-    conversation.sort_by(|left, right| {
-        left.date
-            .cmp(&right.date)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    let conversation_ids: std::collections::BTreeSet<String> =
-        conversation.iter().map(|mail| mail.id.clone()).collect();
-    let latest_id = conversation
-        .last()
-        .map(|mail| mail.id.clone())
-        .unwrap_or_else(|| target.id.clone());
-    if target.direction == Some(MailDirection::Received) && target.unread {
-        mutate_mail_exact(state, key, |mail| mail.unread = false);
     }
-    state.open_mail_id = Some(target.id.clone());
-    state.cursor_mail_id = Some(key.to_string());
-    state
-        .expanded_thread_ids
-        .retain(|expanded| !conversation_ids.contains(expanded));
-    state.expanded_thread_ids.insert(latest_id);
-    state.request_open_remote_images();
+    state.open_mail(key);
 }
 
 fn mail_is_sent(mail: &Mail) -> bool {
@@ -534,10 +391,7 @@ fn trash_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit) -> El
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press(move |state: &mut AppState| {
-                            let mut changed = 0;
-                            for key in &confirm_keys {
-                                changed += usize::from(trash_exact(state, key));
-                            }
+                            let changed = state.bulk_trash_keys(&confirm_keys);
                             clear_list_selection(state);
                             interaction_update(|interaction| {
                                 interaction.trash_confirmation.clear()
@@ -564,24 +418,14 @@ fn snooze_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit, now:
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(move |state: &mut AppState| {
-                    let mut changed = 0;
-                    let mut rejected = 0;
-                    for key in &apply_keys {
-                        if snooze_exact(state, key, timestamp) {
-                            changed += 1;
-                        } else {
-                            rejected += 1;
-                        }
-                    }
+                    let changed = state.bulk_snooze_keys(&apply_keys, timestamp);
+                    let rejected = apply_keys.len().saturating_sub(changed);
                     clear_list_selection(state);
                     interaction_update(|interaction| interaction.snooze_confirmation.clear());
                     state.status_note = Some(if rejected == 0 {
                         batch_message(changed, "snoozed")
                     } else {
-                        format!(
-                            "{} snoozed; {rejected} rejected by date validation",
-                            changed
-                        )
+                        format!("{changed} snoozed; {rejected} unavailable or busy")
                     });
                 })
                 .build(kit),
@@ -781,11 +625,8 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "bulk-mark-read",
             "Mark read",
             move |state| {
-                let mut changed = 0;
-                for key in &keys {
-                    changed += usize::from(set_exact_read(state, key, false));
-                }
-                state.status_note = Some(batch_message(changed, "marked read"));
+                state.selected_mail_ids = keys.iter().cloned().collect();
+                state.bulk_mark_read(false);
             },
         ));
     }
@@ -796,11 +637,8 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "bulk-mark-unread",
             "Mark unread",
             move |state| {
-                let mut changed = 0;
-                for key in &keys {
-                    changed += usize::from(set_exact_read(state, key, true));
-                }
-                state.status_note = Some(batch_message(changed, "marked unread"));
+                state.selected_mail_ids = keys.iter().cloned().collect();
+                state.bulk_mark_read(true);
             },
         ));
     }
@@ -815,24 +653,16 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 "Archive"
             },
             move |state| {
-                let mut changed = 0;
-                for key in &keys {
-                    changed += usize::from(archive_exact(state, key));
-                }
-                clear_list_selection(state);
-                state.status_note = Some(batch_message(changed, "archived"));
+                state.selected_mail_ids = keys.iter().cloned().collect();
+                state.bulk_archive();
             },
         ));
     }
     if !any_sent && any_unhandled {
         let keys = keys.clone();
         bar = bar.child(bulk_button(kit, "bulk-handled", "Handled", move |state| {
-            let mut changed = 0;
-            for key in &keys {
-                changed += usize::from(mark_handled_exact(state, key));
-            }
-            clear_list_selection(state);
-            state.status_note = Some(batch_message(changed, "marked handled"));
+            state.selected_mail_ids = keys.iter().cloned().collect();
+            state.bulk_mark_handled();
         }));
     }
     if !any_sent && any_archived_or_handled {
@@ -842,12 +672,8 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "bulk-move-inbox",
             "Move to Inbox",
             move |state| {
-                let mut changed = 0;
-                for key in &keys {
-                    changed += usize::from(move_inbox_exact(state, key));
-                }
-                clear_list_selection(state);
-                state.status_note = Some(batch_message(changed, "moved to Inbox"));
+                state.selected_mail_ids = keys.iter().cloned().collect();
+                state.bulk_restore_inbox();
             },
         ));
     }
@@ -867,16 +693,8 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         "bulk-pin",
         if all_pinned { "Unpin" } else { "Pin" },
         move |state| {
-            let mut changed = 0;
-            for key in &pin_keys {
-                changed += usize::from(mutate_mail_exact(state, key, |mail| {
-                    mail.pinned = Some(!all_pinned);
-                }));
-            }
-            state.status_note = Some(batch_message(
-                changed,
-                if all_pinned { "unpinned" } else { "pinned" },
-            ));
+            state.selected_mail_ids = pin_keys.iter().cloned().collect();
+            state.bulk_toggle_pin();
         },
     ));
 
@@ -1536,10 +1354,11 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
             format!("mail-archive-{}", row_element_key(&key)),
             if archived { "Move to Inbox" } else { "Archive" },
             move |state: &mut AppState| {
+                let id = split_mail_key(&archive_key).1;
                 if archived {
-                    move_inbox_exact(state, &archive_key);
+                    state.restore_mail_to_inbox(&id);
                 } else {
-                    archive_exact(state, &archive_key);
+                    state.archive_mail(&id);
                 }
             },
         ));
@@ -1554,7 +1373,7 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
             if snoozed { "Return to Inbox" } else { "Snooze" },
             move |state: &mut AppState| {
                 if snoozed {
-                    mutate_mail_exact(state, &snooze_key, |mail| mail.snoozed_until = None);
+                    state.unsnooze_mail(&split_mail_key(&snooze_key).1);
                 } else {
                     // DialogKind currently carries only a bare id; this is the remaining exactness
                     // integration seam. Collision-free composite keys are used once the result returns.
@@ -1611,7 +1430,7 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
                 "Mark unread"
             },
             move |state: &mut AppState| {
-                set_exact_read(state, &read_key, !unread);
+                state.set_mail_unread(&split_mail_key(&read_key).1, !unread);
             },
         ))
         .child(quick_icon_button(
@@ -1624,7 +1443,7 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
                 "Pin"
             },
             move |state: &mut AppState| {
-                toggle_exact_pin(state, &pin_key);
+                state.toggle_pin(&split_mail_key(&pin_key).1);
             },
         ))
         .child(quick_icon_button(
@@ -2781,13 +2600,18 @@ mod tests {
         let first = mail_key(&state.messages[0]);
         let second = mail_key(&state.messages[1]);
         assert_ne!(first, second);
-        assert!(set_exact_read(&mut state, &first, false));
+        state.selected_mail_ids.insert(first.clone());
+        state.bulk_mark_read(false);
         assert!(!state.messages[0].unread);
         assert!(state.messages[1].unread);
         assert!(state.pending_commands.iter().any(|command| {
-            matches!(command, BackendCommand::SaveMail(mail) if mail.account_id == "account-a")
+            matches!(command, BackendCommand::SaveMailReadBatch(mails) if mails.iter().any(|mail| mail.account_id == "account-a"))
         }));
-        assert!(!set_exact_read(&mut state, "same", false));
+        state.finish_demo_mail_mutations();
+        state.selected_mail_ids.insert("same".to_string());
+        state.bulk_mark_read(true);
+        assert!(!state.messages[0].unread);
+        assert!(state.messages[1].unread);
     }
 
     #[test]
@@ -2882,8 +2706,14 @@ mod tests {
         let mut state = collision_state();
         let key = mail_key(&state.messages[0]);
         let now = state.now_ms();
-        assert!(!snooze_exact(&mut state, &key, now - 1));
-        assert!(!snooze_exact(&mut state, &key, now + 367 * 86_400_000));
-        assert!(snooze_exact(&mut state, &key, now + 60_000));
+        assert_eq!(
+            state.bulk_snooze_keys(std::slice::from_ref(&key), now - 1),
+            0
+        );
+        assert_eq!(
+            state.bulk_snooze_keys(std::slice::from_ref(&key), now + 367 * 86_400_000),
+            0
+        );
+        assert_eq!(state.bulk_snooze_keys(&[key], now + 60_000), 1);
     }
 }

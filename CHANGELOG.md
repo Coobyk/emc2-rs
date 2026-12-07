@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Mail-list bulk buttons, confirmations, row quick actions and opening rows now use the shared mutation pipeline instead of local direct writes: read/unread uses provider batching, archive/snooze/pin/trash/inbox operations track per-mail busy state, busy rows are skipped, independent snooze/handled state is preserved, and composite row keys resolve exact account/message pairs without acting on ambiguous bare ids.
+
 - Bulk read/unread actions now use the Electron provider batching contract: messages are grouped by account, Gmail uses one `batchModify` request, IMAP batches only plain nonzero Inbox UIDs without archive/mailbox bindings, untouched messages fall back to the single-message path, and post-submission partial failures mark rows unknown without guessing or retrying them. Composite bulk-selection keys now resolve to the exact account/message identity for every bulk action.
 
 - Mail actions now follow the Electron pending-mutation interlock more closely: opening mail can still happen while a read update is pending, but archive/snooze/handled/pin/trash/inbox/read mutations wait for that mail action or active send enqueue to finish, bulk operations skip busy messages, and demo/headless scenes complete synthetic mutations through the same state path.

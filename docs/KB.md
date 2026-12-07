@@ -174,7 +174,10 @@ still require current test receipts before being claimed for a change:
   pending mutation, but its read update and other archive/snooze/handled/pin/
   trash/inbox/read mutations wait for that mail action or active send enqueue;
   bulk operations skip busy messages, and bulk selection resolves composite
-  account/message keys exactly. Bulk read/unread work groups by account and
+  account/message keys exactly while refusing ambiguous bare ids. Mail-list
+  bulk buttons, confirmations, row quick actions and row opening all route
+  through that shared mutation pipeline rather than writing mail records
+  directly. Bulk read/unread work groups by account and
   uses Gmail `batchModify` or eligible IMAP Inbox UID batching; provider-
   untouched rows fall back singly, while post-submission partial failures are
   treated as unknown and are not retried automatically. The exact Electron
