@@ -913,6 +913,9 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             let was_bulk =
                 state.record_bulk_mail_result(&mail_id, &account_id, &result, provider_attempted);
             state.mail_mutations.remove(&key);
+            if state.pending_undo_key.as_ref() == Some(&key) {
+                state.pending_undo_key = None;
+            }
             let individual_trash = matches!(
                 action_command,
                 Some(BackendCommand::SaveMailBulkAction {

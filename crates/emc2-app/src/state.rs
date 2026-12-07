@@ -2184,6 +2184,7 @@ pub struct AppState {
     pub active_action_scopes: BTreeSet<ActionScope>,
     pub pending_scope_success: BTreeMap<ActionScope, String>,
     pub pending_rename_account: Option<String>,
+    pub pending_undo_key: Option<(String, String)>,
     pub forward_preparation: Option<PendingForwardPreparation>,
     pub compose_generation: u64,
     pub(crate) bulk_mail_batch: Option<ActiveBulkMailBatch>,
@@ -2435,6 +2436,7 @@ impl AppState {
             active_action_scopes: BTreeSet::new(),
             pending_scope_success: BTreeMap::new(),
             pending_rename_account: None,
+            pending_undo_key: None,
             forward_preparation: None,
             compose_generation: 0,
             bulk_mail_batch: None,
@@ -4546,7 +4548,8 @@ impl AppState {
 
     pub fn undo_action_blocked(&self, action: &UndoAction) -> bool {
         let compose_busy = !self.pending_sends.is_empty();
-        if self.syncing || compose_busy || self.dialog.is_some() {
+        if self.syncing || compose_busy || self.dialog.is_some() || self.pending_undo_key.is_some()
+        {
             return true;
         }
         match action {
@@ -4603,12 +4606,14 @@ impl AppState {
                 {
                     let mut desired = desired;
                     desired.pinned = previous;
+                    let key = (desired.id.clone(), desired.account_id.clone());
                     self.submit_desired_mail_action(
                         desired,
                         Some("Local action undone."),
                         None,
                         MailErrorStyle::UndoUnconfirmed,
                     );
+                    self.pending_undo_key = Some(key);
                 }
             }
             UndoAction::Handled {
@@ -4629,12 +4634,14 @@ impl AppState {
                 {
                     let mut desired = desired;
                     desired.handled = previous;
+                    let key = (desired.id.clone(), desired.account_id.clone());
                     self.submit_desired_mail_action(
                         desired,
                         Some("Local action undone."),
                         None,
                         MailErrorStyle::UndoUnconfirmed,
                     );
+                    self.pending_undo_key = Some(key);
                 }
             }
             UndoAction::Snooze {
@@ -4655,12 +4662,14 @@ impl AppState {
                 {
                     let mut desired = desired;
                     desired.snoozed_until = previous;
+                    let key = (desired.id.clone(), desired.account_id.clone());
                     self.submit_desired_mail_action(
                         desired,
                         Some("Local action undone."),
                         None,
                         MailErrorStyle::UndoUnconfirmed,
                     );
+                    self.pending_undo_key = Some(key);
                 }
             }
             UndoAction::UndoSend { outbox_id, .. } => {
@@ -7581,6 +7590,9 @@ impl AppState {
             self.pending_mail_action_commands.remove(&key);
             self.pending_mail_undo_specs.remove(&key);
             self.pending_mail_error_styles.remove(&key);
+            if self.pending_undo_key.as_ref() == Some(&key) {
+                self.pending_undo_key = None;
+            }
         }
         self.mail_mutations.clear();
         self.pending_commands.retain(|command| {
@@ -8167,6 +8179,49 @@ mod tests {
             .clone();
         assert_eq!(toast.message, "Email archived.");
         assert!(toast.undo_action.is_none());
+    }
+
+    #[test]
+    fn undo_lock_is_global_until_the_inverse_completes() {
+        let mut state = AppState::demo();
+        let first = state.messages[0].id.clone();
+        let second = state.messages[1].id.clone();
+        state.toggle_pin(&first);
+        state.finish_demo_mail_mutations();
+        state.toggle_pin(&second);
+        state.finish_demo_mail_mutations();
+        let first_toast = state
+            .toasts
+            .iter()
+            .find(|toast| matches!(toast.undo_action, Some(UndoAction::Pin { .. })))
+            .expect("first pin toast")
+            .clone();
+        let second_toast = state
+            .toasts
+            .iter()
+            .rev()
+            .find(|toast| matches!(toast.undo_action, Some(UndoAction::Pin { .. })))
+            .expect("second pin toast")
+            .clone();
+        assert_ne!(first_toast.id, second_toast.id);
+
+        state.undo_toast(first_toast.id);
+        assert!(
+            state.pending_undo_key.is_some(),
+            "the inverse submission holds the global undo lock"
+        );
+        state.undo_toast(second_toast.id);
+        assert!(
+            state.toasts.iter().any(|toast| toast.id == second_toast.id),
+            "a second undo stays available while the first is in flight"
+        );
+        state.finish_demo_mail_mutations();
+        assert!(state.pending_undo_key.is_none());
+        state.undo_toast(second_toast.id);
+        assert!(
+            !state.toasts.iter().any(|toast| toast.id == second_toast.id),
+            "the second undo is consumed once the lock releases"
+        );
     }
 
     #[test]
