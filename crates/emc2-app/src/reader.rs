@@ -22,9 +22,8 @@ use crate::theme::{Emc2Theme, RADIUS_CONTROL, READER_MEASURE};
 
 const THREAD_CHEVRON_WIDTH: f32 = 24.0;
 const THREAD_AVATAR_WIDTH: f32 = 36.0;
-const THREAD_COLUMN_GAP: f32 = 10.0;
-const THREAD_CONTENT_INDENT: f32 =
-    THREAD_CHEVRON_WIDTH + THREAD_AVATAR_WIDTH + THREAD_COLUMN_GAP * 2.0;
+const THREAD_COLUMN_GAP: f32 = 12.0;
+const THREAD_CONTENT_INDENT: f32 = THREAD_AVATAR_WIDTH + THREAD_COLUMN_GAP;
 const THREAD_INDENT_MIN_WIDTH: f32 = 720.0;
 
 pub fn view_reader(state: &AppState, theme: &Emc2Theme, kit: &Kit, full_width: bool) -> El {
@@ -170,9 +169,9 @@ fn reader_tab_button(state: &AppState, theme: &Emc2Theme, tab: InboxTab, index: 
         .role("tab")
         .label(meta.label)
         .focusable(true)
-        .h(32.0)
-        .px(8.0)
-        .gap(5.0)
+        .h(30.0)
+        .px(7.0)
+        .gap(0.0)
         .center_y()
         .radius(RADIUS_CONTROL)
         .fill(if active {
@@ -414,17 +413,17 @@ fn toolbar_button(
             .role("button")
             .label(label)
             .focusable(true)
-            .h(32.0)
-            .px(8.0)
-            .gap(6.0)
+            .h(30.0)
+            .px(7.0)
+            .gap(0.0)
             .center_y()
             .radius(RADIUS_CONTROL)
             .hover(theme.hover)
             .on_press(action)
-            .child(icon(glyph, 15.0).color(theme.text_secondary).a11y_hidden())
+            .child(icon(glyph, 20.0).color(theme.text_secondary).a11y_hidden())
             .child(
                 text(label)
-                    .font(TextStyle::new(12.5, 500.0))
+                    .font(TextStyle::new(theme.scaled(11.0), 400.0))
                     .color(theme.text_secondary)
                     .a11y_hidden(),
             );
@@ -439,7 +438,7 @@ fn toolbar_button(
         .radius(RADIUS_CONTROL)
         .hover(theme.hover)
         .on_press(action)
-        .child(icon(glyph, 16.0).color(theme.text_secondary).a11y_hidden())
+        .child(icon(glyph, 20.0).color(theme.text_secondary).a11y_hidden())
 }
 
 fn toolbar_caption_button(
@@ -461,10 +460,10 @@ fn toolbar_caption_button(
         .radius(RADIUS_CONTROL)
         .hover(theme.hover)
         .on_press(action)
-        .child(icon(glyph, 14.0).color(theme.text_secondary).a11y_hidden())
+        .child(icon(glyph, 20.0).color(theme.text_secondary).a11y_hidden())
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 500.0))
+                .font(TextStyle::new(theme.scaled(11.0), 400.0))
                 .color(theme.text_secondary)
                 .a11y_hidden(),
         )
@@ -573,7 +572,7 @@ fn subject_block(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
     let mut block = col().w_full().gap(8.0).child(
         row().w_full().gap(8.0).center_y().child(
             text(subject)
-                .font(TextStyle::new(20.0, 600.0).lh(26.0))
+                .font(TextStyle::new(theme.scaled(20.0), 600.0).lh(theme.scaled(26.0)))
                 .color(theme.text)
                 .wrap()
                 .grow(1.0)
@@ -2296,15 +2295,12 @@ fn message_header(
     let id = mail.id.clone();
     let sender = state.display_text(&mail.sender, Some(mail));
     let address = state.display_text(&mail.address, Some(mail));
-    let recipients = if mail.cc.as_deref().unwrap_or("").trim().is_empty() {
-        format!("To {}", state.display_text(&mail.to, Some(mail)))
-    } else {
-        format!(
-            "To {} · Cc {}",
-            state.display_text(&mail.to, Some(mail)),
-            state.display_text(mail.cc.as_deref().unwrap_or(""), Some(mail))
-        )
-    };
+    let to_line = format!("To {}", state.display_text(&mail.to, Some(mail)));
+    let cc_line = mail
+        .cc
+        .as_deref()
+        .filter(|cc| !cc.trim().is_empty())
+        .map(|cc| format!("Cc {}", state.display_text(cc, Some(mail))));
 
     let chevron: El = if collapsible {
         let toggle_id = id.clone();
@@ -2349,7 +2345,7 @@ fn message_header(
     }
     timestamp = timestamp.child(
         text(short_date(mail.date, state.now_ms()))
-            .font(TextStyle::new(12.0, 400.0))
+            .font(TextStyle::new(theme.scaled(12.0), 400.0))
             .color(theme.text_muted),
     );
 
@@ -2360,8 +2356,8 @@ fn message_header(
         .center_y()
         .child(chevron)
         .child(reader_avatar(state, theme, mail))
-        .child(
-            col()
+        .child({
+            let mut from_text = col()
                 .grow(1.0)
                 .min_w(0.0)
                 .shrink()
@@ -2372,35 +2368,49 @@ fn message_header(
                         .center_y()
                         .child(
                             text(sender)
-                                .font(TextStyle::new(14.5, 600.0))
+                                .font(TextStyle::new(theme.scaled(14.0), 600.0))
                                 .color(theme.text)
                                 .truncate()
                                 .shrink(),
                         )
                         .child(
                             text(address)
-                                .font(TextStyle::new(12.5, 400.0))
+                                .font(TextStyle::new(theme.scaled(12.0), 400.0))
                                 .color(theme.text_muted)
                                 .truncate()
                                 .shrink(),
                         ),
                 )
                 .child(
-                    text(recipients)
-                        .font(TextStyle::new(12.0, 400.0))
+                    text(to_line)
+                        .font(TextStyle::new(theme.scaled(12.0), 400.0))
                         .color(theme.text_muted)
                         .truncate(),
-                ),
-        )
+                );
+            if let Some(cc_line) = cc_line {
+                from_text = from_text.child(
+                    text(cc_line)
+                        .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                        .color(theme.text_muted)
+                        .truncate(),
+                );
+            }
+            from_text
+        })
         .child(
             col().items_end().gap(2.0).child(timestamp).child(
                 row()
                     .gap(2.0)
                     .child(header_action(
                         theme,
-                        &icons::PIN,
+                        if mail.pinned.unwrap_or(false) {
+                            &icons::STAR_ACTIVE
+                        } else {
+                            &icons::STAR
+                        },
                         format!("reader-pin-{id}"),
                         "Pin",
+                        mail.pinned.unwrap_or(false),
                         {
                             let id = id.clone();
                             move |s: &mut AppState| s.toggle_pin(&id)
@@ -2411,6 +2421,7 @@ fn message_header(
                         &icons::REPLY,
                         format!("reader-message-reply-{id}"),
                         "Reply",
+                        false,
                         {
                             let id = id.clone();
                             move |s: &mut AppState| s.open_reply(&id, false, true)
@@ -2421,6 +2432,7 @@ fn message_header(
                         &icons::MORE,
                         format!("reader-message-more-{id}"),
                         "More message actions",
+                        false,
                         {
                             let id = id.clone();
                             let anchor = format!("reader-message-more-{id}");
@@ -2439,12 +2451,16 @@ fn message_header(
 fn reader_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
     let (fill, ink) = theme.avatar_colors(&mail.address);
     let sender = state.display_text(&mail.sender, Some(mail));
-    let initial = sender
-        .chars()
-        .find(|ch| ch.is_alphanumeric())
-        .unwrap_or('•')
-        .to_uppercase()
-        .to_string();
+    let initial = if state.privacy_mode {
+        "·".to_string()
+    } else {
+        sender
+            .chars()
+            .find(|ch| ch.is_alphanumeric())
+            .unwrap_or('•')
+            .to_uppercase()
+            .to_string()
+    };
     let logo = (!state.privacy_mode)
         .then(|| emc2_mail::logo_domain_for_address(&mail.address))
         .flatten()
@@ -2457,12 +2473,18 @@ fn reader_avatar(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
             .a11y_hidden()
     } else {
         text(initial)
-            .font(TextStyle::new(16.0, 650.0))
+            .font(TextStyle::new(theme.scaled(14.0), 500.0))
             .color(ink)
             .a11y_hidden()
     };
+    let radius = theme.avatar_radius(36.0);
     el().size(36.0, 36.0)
-        .radius(12.0)
+        .corners([
+            radius.top_left,
+            radius.top_right,
+            radius.bottom_right,
+            radius.bottom_left,
+        ])
         .fill(if logo.is_some() {
             Color::p3(0.93, 0.93, 0.93)
         } else {
@@ -2478,6 +2500,7 @@ fn header_action(
     glyph: &'static rune::Icon,
     key: String,
     label: &'static str,
+    active: bool,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
     row()
@@ -2485,12 +2508,20 @@ fn header_action(
         .role("button")
         .label(label)
         .focusable(true)
-        .size(24.0, 24.0)
+        .size(30.0, 30.0)
         .center()
-        .radius(6.0)
+        .radius(RADIUS_CONTROL)
         .hover(theme.hover)
         .on_press(action)
-        .child(icon(glyph, 13.0).color(theme.text_muted).a11y_hidden())
+        .child(
+            icon(glyph, 18.0)
+                .color(if active {
+                    theme.pin
+                } else {
+                    theme.text_secondary
+                })
+                .a11y_hidden(),
+        )
 }
 
 fn mail_notices(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bool) -> Option<El> {
@@ -4381,7 +4412,7 @@ fn reply_strip(_state: &AppState, theme: &Emc2Theme, kit: &Kit, mail: &Mail) -> 
     let mut actions = row()
         .key(format!("reply-strip-{id}"))
         .w_full()
-        .pt(8.0)
+        .pt(12.0)
         .gap(8.0)
         .center_y()
         .child(reply_button(
@@ -4451,19 +4482,19 @@ fn reply_button(
         .label(label)
         .focusable(true)
         .h(32.0)
-        .px(11.0)
-        .gap(6.0)
+        .pl(10.0)
+        .pr(12.0)
+        .gap(8.0)
         .center_y()
         .radius(RADIUS_CONTROL)
-        .fill(theme.surface)
-        .border(1.0, theme.control_border)
+        .border(1.0, theme.line_2)
         .hover(theme.hover)
         .on_press(action)
-        .child(icon(glyph, 14.0).color(theme.text_secondary).a11y_hidden())
+        .child(icon(glyph, 16.0).color(theme.text_secondary).a11y_hidden())
         .child(
             text(label)
-                .font(TextStyle::new(12.5, 500.0))
-                .color(theme.text)
+                .font(TextStyle::new(theme.scaled(13.0), 500.0))
+                .color(theme.text_secondary)
                 .a11y_hidden(),
         )
 }
@@ -5163,6 +5194,42 @@ mod tests {
                 .lines()
                 .any(|line| line.trim() == "Label_9")
         );
+    }
+
+    #[test]
+    fn reader_header_actions_reply_buttons_and_body_indent_use_browser_metrics() {
+        let runtime = runtime_with("work-001");
+        let rect = |key: &str| {
+            runtime
+                .elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .map(|element| element.rect)
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        for key in [
+            "reader-pin-work-001",
+            "reader-message-reply-work-001",
+            "reader-message-more-work-001",
+        ] {
+            let rect = rect(key);
+            assert!((rect[2] - 30.0).abs() < 0.01, "{key} width {rect:?}");
+            assert!((rect[3] - 30.0).abs() < 0.01, "{key} height {rect:?}");
+        }
+        let reply = rect("footer-reply-work-001");
+        assert!((reply[3] - 32.0).abs() < 0.01, "reply height {reply:?}");
+        let header = rect("reader-header-work-001");
+        if let Some(body) = runtime
+            .elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("plain-body-work-001"))
+        {
+            assert!(
+                (body.rect[0] - (header[0] + 48.0)).abs() < 0.01,
+                "body x {:?}, header {header:?}",
+                body.rect
+            );
+        }
     }
 
     #[test]

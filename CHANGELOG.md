@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Reader chrome now uses the original scaled subject/sender/recipient/date typography, asymmetric privacy-safe avatars, 30 px header actions with active star pinning, separate To/Cc lines, the 48 px wide-body indent, compact toolbar glyph/label metrics and exact outlined Reply/Reply all/Forward pill sizing.
+
 - Mail list rows now use the final Electron row grammar more closely: 14 px sender/subject type in both densities, fixed sender columns, trailing account/status metadata, importance/pin glyphs, browser short status labels, exact preview/date color and weight treatment, asymmetric avatar radii, privacy-safe avatar initials, scaled unread dots and Gmail-style hover-action fade/button metrics.
 
 - In-app toast notifications now use the original width/padding/radius/shadow, typed icon wells, title/detail typography, direction-aware entrance and exit motion, exact link/dismiss controls, collapsed overflow with Expand/Dismiss all behavior, newest-edge stacking and hover/focus-paused dismissal timers.

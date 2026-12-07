@@ -197,6 +197,15 @@ stroke_icon!(
     r#"<polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#
 );
 stroke_icon!(
+    STAR,
+    "emc2-star",
+    r#"<path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01Z"/>"#
+);
+pub static STAR_ACTIVE: rune::Icon = rune::Icon::svg(
+    "emc2-star-active",
+    r#"<svg viewBox="0 0 24 24" fill="currentColor"><path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01Z"/></svg>"#,
+);
+stroke_icon!(
     PIN,
     "emc2-pin",
     r#"<path d="M12 17v5"/><path d="M9 3h6l-1 7 4 4H6l4-4-1-7z"/>"#
@@ -361,6 +370,8 @@ mod tests {
         &REPLY,
         &REPLY_ALL,
         &FORWARD,
+        &STAR,
+        &STAR_ACTIVE,
         &PIN,
         &UNREAD,
         &TEACH,
@@ -390,7 +401,7 @@ mod tests {
 
     #[test]
     fn every_requested_icon_is_defined_with_valid_viewbox() {
-        assert_eq!(ALL_ICONS.len(), 59);
+        assert_eq!(ALL_ICONS.len(), 61);
         let mut names = std::collections::HashSet::new();
         for icon in ALL_ICONS {
             assert!(names.insert(icon.name), "duplicate icon name {}", icon.name);

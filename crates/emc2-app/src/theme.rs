@@ -598,6 +598,7 @@ pub struct Emc2Theme {
     pub success_soft: Color,
     pub warning: Color,
     pub warning_soft: Color,
+    pub pin: Color,
     pub skeleton: Color,
     pub skeleton_peak: Color,
     pub code_bg: Color,
@@ -962,6 +963,11 @@ impl Emc2Theme {
             success_soft: mix_oklab(success, surface, status_fill),
             warning,
             warning_soft: mix_oklab(warning, surface, status_fill),
+            pin: if is_dark {
+                hex("#f4b400")
+            } else {
+                hex("#b77900")
+            },
             skeleton,
             skeleton_peak,
             code_bg: veil,
