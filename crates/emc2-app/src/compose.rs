@@ -2372,7 +2372,7 @@ fn schedule_row(
     )
 }
 
-fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit, desktop: bool) -> El {
     let frozen = state
         .compose
         .as_ref()
@@ -2433,14 +2433,18 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     .min_w(0.0)
                     .truncate(),
             )
-            .child(text_button_disabled(
-                "Save draft",
-                "compose-save-draft",
-                kit,
-                ButtonVariant::Outline,
-                frozen,
-                |s: &mut AppState| s.save_current_draft(),
-            ))
+            .child(if desktop {
+                el().key("compose-keep-draft-hidden").size(0.0, 0.0)
+            } else {
+                text_button_disabled(
+                    "Keep draft",
+                    "compose-keep-draft",
+                    kit,
+                    ButtonVariant::Outline,
+                    frozen,
+                    close_composer,
+                )
+            })
             .child(
                 composer_icon_button_disabled(
                     &icons::TRASH,
@@ -2549,6 +2553,7 @@ fn composer_resize_handle(
                 Phase::Down => {
                     let start = compose
                         .window_box
+                        .map(|value| resize_composer_box(value, "se", 0.0, 0.0, viewport_size))
                         .unwrap_or_else(|| default_composer_box(viewport_size));
                     compose.resize_start_box = Some(start);
                     compose.window_box = Some(start);
@@ -3169,7 +3174,7 @@ fn composer_panel(
                 .child(fields)
                 .child(body_column),
         )
-        .child(composer_footer(state, theme, kit));
+        .child(composer_footer(state, theme, kit, desktop));
     if desktop && !compose.expanded {
         let horizontal_width = (panel_width - 28.0).max(0.0);
         let vertical_height = (panel_height - 28.0).max(0.0);
@@ -3397,12 +3402,12 @@ pub fn view_inline_reply(
                     toggle_schedule_open,
                 ))
                 .child(text_button_disabled(
-                    "Save draft",
-                    "inline-save-draft",
+                    "Keep draft",
+                    "inline-keep-draft",
                     kit,
                     ButtonVariant::Outline,
                     frozen,
-                    |s: &mut AppState| s.save_current_draft(),
+                    close_composer,
                 ))
                 .child(row().grow(1.0).min_w(8.0))
                 .child(text_button_disabled(
@@ -4144,6 +4149,15 @@ mod tests {
         )
     }
 
+    fn composer_mobile_view(s: &AppState, _: &mut Cx<AppState>) -> El {
+        let theme = Emc2Theme::resolve(&s.theme, false);
+        let kit = theme.to_kit();
+        rune_kit::root(
+            el().key("base"),
+            view_composer_overlay(s, &theme, &kit, (700.0, 800.0)),
+        )
+    }
+
     fn drafts_view(s: &AppState, _: &mut Cx<AppState>) -> El {
         let theme = Emc2Theme::resolve(&s.theme, false);
         let kit = theme.to_kit();
@@ -4264,6 +4278,11 @@ mod tests {
                 .iter()
                 .any(|element| element.key.as_deref() == Some("compose-send-tomorrow"))
         );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("compose-keep-draft"))
+        );
         click(&mut rt, "compose-send-later");
         assert!(
             rt.elements()
@@ -4325,6 +4344,50 @@ mod tests {
             assert_eq!(state.outbox.len(), outbox_count + 1);
             assert!(state.toasts.iter().any(|toast| toast.undo_action.is_some()));
         });
+    }
+
+    #[test]
+    fn mobile_composer_shows_keep_draft_and_closes_it() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        let mut rt = Runtime::new(
+            state,
+            composer_mobile_view,
+            (700.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("compose-keep-draft"))
+        );
+        click(&mut rt, "compose-keep-draft");
+        assert!(rt.state.compose.is_none());
+    }
+
+    #[test]
+    fn inline_reply_keep_draft_closes_after_saving() {
+        let mut state = AppState::demo();
+        state.open_new_compose();
+        if let Some(compose) = &mut state.compose {
+            compose.inline_under_mail_id = Some("mail-inline".into());
+        }
+        fn inline_view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let theme = Emc2Theme::resolve(&s.theme, false);
+            let kit = theme.to_kit();
+            rune_kit::root(
+                view_inline_reply(s, &theme, &kit, "mail-inline")
+                    .unwrap_or_else(|| el().key("inline-reply-closed")),
+                std::iter::empty(),
+            )
+        }
+        let mut rt = Runtime::new(state, inline_view, (1100.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(visible_text(&rt).contains("Keep draft"));
+        assert!(!visible_text(&rt).contains("Save draft"));
+        click(&mut rt, "inline-keep-draft");
+        assert!(rt.state.compose.is_none());
     }
 
     #[test]

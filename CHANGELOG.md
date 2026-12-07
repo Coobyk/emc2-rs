@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Composer footers now use the original Keep draft semantics, hide that control in the desktop floating window, and preserve viewport-clamped resize state across further drags.
+
 - The pop-out composer now has Electron-style edge and corner resizing with directional bounds, viewport clamping and immediate drag response.
 
 - Google mail and Calendar HTTP endpoints are now isolated behind injectable endpoint configuration, with loopback synthetic integration coverage for token exchange, Gmail inbox retrieval, account identity and Calendar free/busy request behavior; production endpoints are unchanged.
