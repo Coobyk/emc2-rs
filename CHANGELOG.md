@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Gmail-over-IMAP archive is harness-verified in both directions: atomic MOVE into a declared All Mail mailbox, and fail-closed behavior without one.
+
 - The loopback IMAP harness now answers `(UID ENVELOPE)` fetches, so inbox restoration is verified end-to-end: envelope Message-ID validation before mutation, atomic MOVE back to INBOX, and COPYUID identity rebinding.
 
 - The loopback IMAP harness now also covers atomic MOVE trash targeting and fail-closed mutation behavior when the server rejects a STORE command.

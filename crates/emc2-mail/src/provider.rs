@@ -7317,6 +7317,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gmail_imap_archive_requires_declared_all_mail_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[("\\HasNoChildren", "INBOX")]);
+        let mut account = imap_loopback_account(harness.port);
+        account.account.provider = Provider::GmailImap;
+        let transport = ImapSmtpTransport::new();
+        let result = transport
+            .archive_remote(&account, &imap_bound_mail("one", 11))
+            .await;
+        assert!(
+            matches!(result, Err(MailError::Unavailable(_))),
+            "Gmail archive without All Mail fails closed: {result:?}"
+        );
+        let commands = harness.commands();
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line.to_ascii_uppercase().contains("UID MOVE")
+                    || line.to_ascii_uppercase().contains("UID COPY")),
+            "no mutation without a declared target: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_imap_archive_uses_declared_all_mail_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[
+            ("\\HasNoChildren", "INBOX"),
+            ("\\HasNoChildren \\All", "[Gmail]/All Mail"),
+        ]);
+        let mut account = imap_loopback_account(harness.port);
+        account.account.provider = Provider::GmailImap;
+        let transport = ImapSmtpTransport::new();
+        transport
+            .archive_remote(&account, &imap_bound_mail("one", 11))
+            .await
+            .expect("loopback Gmail archive succeeds");
+        let commands = harness.commands();
+        let mv = commands
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID MOVE"))
+            .expect("atomic MOVE reached the server");
+        assert!(
+            mv.contains("All Mail"),
+            "Gmail archive targets the declared All Mail mailbox: {mv}"
+        );
+    }
+
+    #[tokio::test]
     async fn imap_uidvalidity_mismatch_never_reaches_the_server() {
         let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
         let _guard = LoopbackPlaintextGuard::arm();
