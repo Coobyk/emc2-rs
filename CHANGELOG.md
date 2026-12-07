@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Mail actions are no longer blocked while a send is in flight, matching the Electron `mailBusy` contract exactly: busy covers scopes, bulk batches, mutations, pending reads and draft admission, but never sending itself. Undo guards drop the same incorrect send coupling.
+
 - Undo is globally single-flight like the Electron undo lock: while an inverse restoration is being confirmed, other undo receipts stay available instead of submitting concurrently, and the lock releases only when that inverse completes.
 
 - Account rename and inbox-autopilot saves are no longer optimistic: the canonical snapshot carries the confirmed value back, the rename form stays open until the scoped outcome arrives, closes only on success, and shows the exact inline error "Could not rename account. Try again." on failure, matching the Electron AccountNameForm behavior.

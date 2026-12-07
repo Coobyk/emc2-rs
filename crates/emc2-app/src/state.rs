@@ -3892,9 +3892,9 @@ impl AppState {
     }
 
     pub fn mail_mutation_busy(&self, id: &str) -> bool {
-        if !self.pending_sends.is_empty() {
-            return true;
-        }
+        // Electron mailBusy covers draft/send admission, scopes, batch,
+        // mutations and pending reads, but not sending itself; Rust drafts
+        // admit locally, so there is no admission window to mirror here.
         selection_key_index(&self.messages, id).is_some_and(|index| {
             let mail = &self.messages[index];
             self.background_blocks_mail(&mail.account_id)
@@ -4547,9 +4547,7 @@ impl AppState {
     }
 
     pub fn undo_action_blocked(&self, action: &UndoAction) -> bool {
-        let compose_busy = !self.pending_sends.is_empty();
-        if self.syncing || compose_busy || self.dialog.is_some() || self.pending_undo_key.is_some()
-        {
+        if self.syncing || self.dialog.is_some() || self.pending_undo_key.is_some() {
             return true;
         }
         match action {
