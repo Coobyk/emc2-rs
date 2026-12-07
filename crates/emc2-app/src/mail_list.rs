@@ -23,8 +23,6 @@ const KEY_SEPARATOR: char = '\u{1f}';
 #[derive(Default)]
 struct ListInteractionState {
     anchor: Option<String>,
-    trash_confirmation: Vec<String>,
-    snooze_confirmation: Vec<String>,
 }
 
 thread_local! {
@@ -108,18 +106,25 @@ fn row_element_key(key: &str) -> String {
 }
 
 fn selected_in_scope(state: &AppState) -> Vec<String> {
-    canonical_keys(state)
-        .into_iter()
-        .filter(|key| {
-            state.selected_mail_ids.contains(key)
-                || (split_mail_key(key).0.is_some()
-                    && state.selected_mail_ids.contains(&split_mail_key(key).1)
-                    && state
-                        .messages
-                        .iter()
-                        .filter(|mail| mail.id == split_mail_key(key).1)
-                        .count()
-                        == 1)
+    let canonical = canonical_keys(state);
+    state
+        .selected_mail_ids
+        .iter()
+        .filter_map(|selected| {
+            if canonical.iter().any(|key| key == selected) {
+                return Some(selected.clone());
+            }
+            let bare = split_mail_key(selected).1;
+            if bare == *selected
+                && state.messages.iter().filter(|mail| mail.id == bare).count() == 1
+            {
+                canonical
+                    .iter()
+                    .find(|key| split_mail_key(key).1 == bare)
+                    .cloned()
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -137,8 +142,6 @@ fn clear_list_selection(state: &mut AppState) {
     state.selected_mail_ids.clear();
     interaction_update(|interaction| {
         interaction.anchor = None;
-        interaction.trash_confirmation.clear();
-        interaction.snooze_confirmation.clear();
     });
 }
 
@@ -182,14 +185,6 @@ fn open_mail_exact(state: &mut AppState, key: &str) {
 
 fn mail_is_sent(mail: &Mail) -> bool {
     mail.direction == Some(MailDirection::Sent)
-}
-
-fn batch_message(count: usize, verb: &str) -> String {
-    if count == 1 {
-        format!("1 message {verb}")
-    } else {
-        format!("{count} messages {verb}")
-    }
 }
 
 fn handle_list_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -344,19 +339,6 @@ pub fn view_mail_list(state: &AppState, theme: &Emc2Theme, kit: &Kit, side_by_si
         root = root.child(bulk_outcome_panel(state, theme, kit, outcome));
     }
     root = root.child(mail_scroll(state, theme, kit, side_by_side, view, visible));
-    let trash_confirmation = interaction_read(|interaction| interaction.trash_confirmation.clone());
-    let snooze_confirmation =
-        interaction_read(|interaction| interaction.snooze_confirmation.clone());
-    if !trash_confirmation.is_empty() {
-        root = root.child(trash_confirmation_panel(&trash_confirmation, theme, kit));
-    } else if !snooze_confirmation.is_empty() {
-        root = root.child(snooze_confirmation_panel(
-            &snooze_confirmation,
-            theme,
-            kit,
-            state.now_ms(),
-        ));
-    }
     root
 }
 
@@ -534,114 +516,6 @@ fn bulk_outcome_panel(
     panel
 }
 
-fn trash_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit) -> El {
-    let count = keys.len();
-    let confirm_keys = keys.to_vec();
-    el().key("mail-trash-confirmation")
-        .role("alertdialog")
-        .label(format!("Move {count} messages to Trash?"))
-        .absolute(ROW_INSET, CATEGORY_RAIL_HEIGHT + 8.0)
-        .padding(10.0)
-        .fill(theme.raised)
-        .border(1.0, theme.line)
-        .radius(RADIUS_CONTROL)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(if count == 1 {
-                        "Move this message to Trash?".to_string()
-                    } else {
-                        format!("Move {count} messages to Trash?")
-                    })
-                    .font(TextStyle::new(12.5, 550.0))
-                    .color(theme.text),
-                )
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(|_: &mut AppState| {
-                            interaction_update(|interaction| interaction.trash_confirmation.clear())
-                        })
-                        .build(kit),
-                )
-                .child(
-                    Button::new("Trash")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |state: &mut AppState| {
-                            let changed = state.bulk_trash_keys(&confirm_keys);
-                            clear_list_selection(state);
-                            interaction_update(|interaction| {
-                                interaction.trash_confirmation.clear()
-                            });
-                            state.status_note = Some(batch_message(changed, "moved to Trash"));
-                        })
-                        .build(kit),
-                ),
-        )
-}
-
-fn snooze_confirmation_panel(keys: &[String], theme: &Emc2Theme, kit: &Kit, now: i64) -> El {
-    let count = keys.len();
-    let presets = [
-        ("Later today", now + 3 * 60 * 60 * 1000),
-        ("Tomorrow morning", now + 24 * 60 * 60 * 1000),
-        ("Next week", now + 7 * 24 * 60 * 60 * 1000),
-    ];
-    let mut choices = row().gap(6.0).center_y();
-    for (label, timestamp) in presets {
-        let apply_keys = keys.to_vec();
-        choices = choices.child(
-            Button::new(label)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(move |state: &mut AppState| {
-                    let changed = state.bulk_snooze_keys(&apply_keys, timestamp);
-                    let rejected = apply_keys.len().saturating_sub(changed);
-                    clear_list_selection(state);
-                    interaction_update(|interaction| interaction.snooze_confirmation.clear());
-                    state.status_note = Some(if rejected == 0 {
-                        batch_message(changed, "snoozed")
-                    } else {
-                        format!("{changed} snoozed; {rejected} unavailable or busy")
-                    });
-                })
-                .build(kit),
-        );
-    }
-    choices = choices.child(
-        Button::new("Cancel")
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .on_press(|_: &mut AppState| {
-                interaction_update(|interaction| interaction.snooze_confirmation.clear())
-            })
-            .build(kit),
-    );
-
-    el().key("mail-snooze-confirmation")
-        .role("dialog")
-        .label(format!("Snooze {count} messages"))
-        .absolute(ROW_INSET, CATEGORY_RAIL_HEIGHT + 8.0)
-        .padding(10.0)
-        .fill(theme.raised)
-        .border(1.0, theme.line)
-        .radius(RADIUS_CONTROL)
-        .child(
-            col()
-                .gap(8.0)
-                .child(
-                    text(format!("Snooze {count} selected until"))
-                        .font(TextStyle::new(12.5, 550.0))
-                        .color(theme.text),
-                )
-                .child(choices),
-        )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn category_rail(
     state: &AppState,
@@ -807,8 +681,7 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "Mark as read",
             actions_blocked,
             move |state| {
-                state.selected_mail_ids = keys.iter().cloned().collect();
-                state.bulk_mark_read(false);
+                state.run_bulk_action(&keys, crate::state::BulkMailAction::Read, None);
             },
         ));
     }
@@ -820,8 +693,7 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "Mark as unread",
             actions_blocked,
             move |state| {
-                state.selected_mail_ids = keys.iter().cloned().collect();
-                state.bulk_mark_read(true);
+                state.run_bulk_action(&keys, crate::state::BulkMailAction::Unread, None);
             },
         ));
     }
@@ -837,8 +709,7 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             },
             actions_blocked,
             move |state| {
-                state.selected_mail_ids = keys.iter().cloned().collect();
-                state.bulk_archive();
+                state.run_bulk_action(&keys, crate::state::BulkMailAction::Archive, None);
             },
         ));
     }
@@ -850,8 +721,7 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "Move to Inbox",
             actions_blocked,
             move |state| {
-                state.selected_mail_ids = keys.iter().cloned().collect();
-                state.bulk_restore_inbox();
+                state.run_bulk_action(&keys, crate::state::BulkMailAction::Inbox, None);
             },
         ));
     }
@@ -862,11 +732,8 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "bulk-snooze",
             "Snooze",
             actions_blocked,
-            move |_state| {
-                interaction_update(|interaction| {
-                    interaction.snooze_confirmation = keys.clone();
-                    interaction.trash_confirmation.clear();
-                });
+            move |state| {
+                state.open_bulk_snooze_dialog(keys.clone());
             },
         ));
     }
@@ -879,8 +746,7 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "Pin",
             actions_blocked,
             move |state| {
-                state.selected_mail_ids = pin_keys.iter().cloned().collect();
-                state.bulk_set_pin(true);
+                state.run_bulk_action(&pin_keys, crate::state::BulkMailAction::Pin, None);
             },
         ));
     }
@@ -892,8 +758,7 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
             "Unpin",
             actions_blocked,
             move |state| {
-                state.selected_mail_ids = pin_keys.iter().cloned().collect();
-                state.bulk_set_pin(false);
+                state.run_bulk_action(&pin_keys, crate::state::BulkMailAction::Unpin, None);
             },
         ));
     }
@@ -904,11 +769,8 @@ fn bulk_actions(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
         "bulk-trash",
         "Move to Trash",
         actions_blocked,
-        move |_state| {
-            interaction_update(|interaction| {
-                interaction.trash_confirmation = trash_keys.clone();
-                interaction.snooze_confirmation.clear();
-            });
+        move |state| {
+            state.open_bulk_trash_dialog(trash_keys.clone());
         },
     ));
     bar.child(
@@ -1603,11 +1465,14 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
         format!("mail-trash-{}", row_element_key(&key)),
         "Trash",
         move |state: &mut AppState| {
-            let _ = state;
-            interaction_update(|interaction| {
-                interaction.trash_confirmation = vec![trash_key.clone()];
-                interaction.snooze_confirmation.clear();
-            });
+            let bare = split_mail_key(&trash_key).1;
+            state.open_reader_menu(
+                &format!("{bare}\u{1f}trash-confirm"),
+                crate::state::MenuAnchor::Trigger(format!(
+                    "mail-trash-{}",
+                    row_element_key(&trash_key)
+                )),
+            );
         },
     ));
 
@@ -2430,6 +2295,38 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.bulk_mail_outcome.is_none());
         assert!(runtime.find("bulk-result").is_none());
+    }
+
+    #[test]
+    fn row_trash_quick_action_opens_the_single_message_confirmation_dialog() {
+        let mut runtime = app_runtime(AppState::demo(), 1000.0);
+        let row_key = first_row_key(&runtime);
+        let (x, y) = runtime.find(&row_key).expect("row");
+        runtime.pointer_move(x, y);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let trash_key = runtime
+            .elements()
+            .iter()
+            .find_map(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .filter(|key| key.starts_with("mail-trash-"))
+                    .map(str::to_string)
+            })
+            .expect("trash quick action");
+        let (x, y) = runtime.find(&trash_key).expect("trash action");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(matches!(
+            runtime.state.dialog,
+            Some(crate::state::DialogKind::ReaderMoreMenu(ref target))
+                if target.ends_with("\u{1f}trash-confirm")
+        ));
+        assert!(runtime.find("trash-confirmation-dialog").is_some());
     }
 
     #[test]

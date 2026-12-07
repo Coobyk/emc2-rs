@@ -965,6 +965,7 @@ pub enum DateTimePickerTarget {
     EventStartTime,
     EventEndTime,
     SnoozeUntil,
+    BulkSnoozeUntil,
     OfferFirstDay,
     OfferLastDay,
     OfferWorkingStart,
@@ -984,7 +985,7 @@ impl DateTimePickerTarget {
             | Self::EventEndTime
             | Self::OfferWorkingStart
             | Self::OfferWorkingEnd => DateTimePickerKind::Time,
-            Self::SnoozeUntil => DateTimePickerKind::DateTime,
+            Self::SnoozeUntil | Self::BulkSnoozeUntil => DateTimePickerKind::DateTime,
             Self::ComposeSchedule | Self::OutboxSchedule => DateTimePickerKind::DateTimeSpace,
         }
     }
@@ -1287,6 +1288,8 @@ pub enum MenuAnchor {
 pub enum DialogKind {
     CommandPalette,
     Snooze(String),
+    BulkSnooze(Vec<String>),
+    BulkTrash(Vec<String>),
     Teach,
     ConnectAccount,
     DisconnectAccount(String),
@@ -1567,6 +1570,10 @@ impl ActiveBulkMailBatch {
 pub enum BackendCommand {
     SyncAll,
     SaveMail(Mail),
+    SaveMailBulkAction {
+        mail: Mail,
+        action: BulkMailAction,
+    },
     SaveMailReadBatch(Vec<Mail>),
     DeleteMail(String),
     SaveRule(Rule),
@@ -1849,6 +1856,63 @@ pub struct ProviderSearchState {
     pub phase: ProviderSearchPhase,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct MailSelection {
+    order: Vec<String>,
+    membership: BTreeSet<String>,
+}
+
+impl MailSelection {
+    pub fn insert(&mut self, key: String) -> bool {
+        if self.membership.insert(key.clone()) {
+            self.order.push(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&mut self, key: &str) -> bool {
+        if self.membership.remove(key) {
+            self.order.retain(|existing| existing != key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.membership.clear();
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.membership.contains(key)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, String> {
+        self.order.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub fn extend(&mut self, keys: impl IntoIterator<Item = String>) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+}
+
+impl FromIterator<String> for MailSelection {
+    fn from_iter<T: IntoIterator<Item = String>>(iter: T) -> Self {
+        let mut selection = Self::default();
+        selection.extend(iter);
+        selection
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub search_edit: TextEdit,
@@ -1863,6 +1927,8 @@ pub struct AppState {
     pub focus_region: ShellRegion,
     pub preference_store: ShellPreferenceStore,
     pub command_palette_edit: TextEdit,
+    pub bulk_snooze_edit: TextEdit,
+    pub bulk_snooze_error: Option<String>,
     pub settings_filter_edit: TextEdit,
     pub contacts_search_edit: TextEdit,
     pub compose: Option<ComposeState>,
@@ -1964,7 +2030,7 @@ pub struct AppState {
     pub cursor_mail_id: Option<String>,
     pub open_mail_id: Option<String>,
     pub reader_paper_for: Option<String>,
-    pub selected_mail_ids: BTreeSet<String>,
+    pub selected_mail_ids: MailSelection,
     pub expanded_thread_ids: BTreeSet<String>,
     pub invitation_reviewed: BTreeSet<String>,
     /// Messages the user explicitly collapsed while they were the open
@@ -2092,6 +2158,8 @@ impl AppState {
             focus_region: ShellRegion::List,
             preference_store: ShellPreferenceStore::memory(),
             command_palette_edit: TextEdit::new(""),
+            bulk_snooze_edit: TextEdit::new(""),
+            bulk_snooze_error: None,
             settings_filter_edit: TextEdit::new(""),
             contacts_search_edit: TextEdit::new(""),
             compose: None,
@@ -2196,7 +2264,7 @@ impl AppState {
             cursor_mail_id: None,
             open_mail_id: None,
             reader_paper_for: None,
-            selected_mail_ids: BTreeSet::new(),
+            selected_mail_ids: MailSelection::default(),
             expanded_thread_ids: BTreeSet::new(),
             invitation_reviewed: BTreeSet::new(),
             collapsed_thread_ids: BTreeSet::new(),
@@ -3749,7 +3817,15 @@ impl AppState {
         }
         if changed {
             self.selected_mail_ids.remove(id);
-            self.save_mail_command(id);
+            if let Some(mail) = self.messages.iter().find(|mail| mail.id == id) {
+                self.mail_mutations
+                    .insert((mail.id.clone(), mail.account_id.clone()));
+                self.pending_commands
+                    .push(BackendCommand::SaveMailBulkAction {
+                        mail: mail.clone(),
+                        action: BulkMailAction::Trash,
+                    });
+            }
         }
     }
 
@@ -3897,6 +3973,12 @@ impl AppState {
                 Err(()) => {
                     immediate.insert(identity, BulkMailItemStatus::Failed);
                 }
+                Ok(false) if matches!(action, BulkMailAction::Archive | BulkMailAction::Trash) => {
+                    // Electron submits explicit archive/trash operations even when the row
+                    // already appears to be in that state; only read/inbox-style no-ops are
+                    // locally short-circuited.
+                    changed.push(candidate);
+                }
                 Ok(false) => {
                     immediate.insert(identity, BulkMailItemStatus::Done);
                 }
@@ -3927,7 +4009,8 @@ impl AppState {
             }
             _ => {
                 for mail in changed {
-                    self.pending_commands.push(BackendCommand::SaveMail(mail));
+                    self.pending_commands
+                        .push(BackendCommand::SaveMailBulkAction { mail, action });
                 }
             }
         }
@@ -3982,6 +4065,22 @@ impl AppState {
             },
             None,
         );
+    }
+
+    pub fn open_bulk_snooze_dialog(&mut self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        self.bulk_snooze_edit.replace_text("");
+        self.bulk_snooze_edit.focused = true;
+        self.bulk_snooze_error = None;
+        self.dialog = Some(DialogKind::BulkSnooze(keys));
+    }
+
+    pub fn open_bulk_trash_dialog(&mut self, keys: Vec<String>) {
+        if !keys.is_empty() {
+            self.dialog = Some(DialogKind::BulkTrash(keys));
+        }
     }
 
     pub fn bulk_restore_inbox(&mut self) {
@@ -5067,6 +5166,7 @@ impl AppState {
                 .as_ref()
                 .map(|form| form.end_time.text.as_str()),
             DateTimePickerTarget::SnoozeUntil => Some(self.command_palette_edit.text.as_str()),
+            DateTimePickerTarget::BulkSnoozeUntil => Some(self.bulk_snooze_edit.text.as_str()),
             DateTimePickerTarget::OfferFirstDay => Some(self.offer_times.first_day.text.as_str()),
             DateTimePickerTarget::OfferLastDay => Some(self.offer_times.last_day.text.as_str()),
             DateTimePickerTarget::OfferWorkingStart => Some(self.offer_times.start.text.as_str()),
@@ -5098,6 +5198,7 @@ impl AppState {
                 .as_mut()
                 .map(|form| &mut form.end_time),
             DateTimePickerTarget::SnoozeUntil => Some(&mut self.command_palette_edit),
+            DateTimePickerTarget::BulkSnoozeUntil => Some(&mut self.bulk_snooze_edit),
             DateTimePickerTarget::OfferFirstDay => Some(&mut self.offer_times.first_day),
             DateTimePickerTarget::OfferLastDay => Some(&mut self.offer_times.last_day),
             DateTimePickerTarget::OfferWorkingStart => Some(&mut self.offer_times.start),
@@ -6825,6 +6926,10 @@ impl AppState {
                 command,
                 BackendCommand::SaveMail(mail)
                     if mail.id == mail_id && mail.account_id == account_id
+            ) && !matches!(
+                command,
+                BackendCommand::SaveMailBulkAction { mail, .. }
+                    if mail.id == mail_id && mail.account_id == account_id
             )
         });
     }
@@ -6843,7 +6948,9 @@ impl AppState {
         self.pending_commands.retain(|command| {
             !matches!(
                 command,
-                BackendCommand::SaveMail(_) | BackendCommand::SaveMailReadBatch(_)
+                BackendCommand::SaveMail(_)
+                    | BackendCommand::SaveMailBulkAction { .. }
+                    | BackendCommand::SaveMailReadBatch(_)
             )
         });
         true
@@ -7051,7 +7158,7 @@ fn apply_bulk_mutation(
             mail.pinned = Some(true);
         }
         BulkMailAction::Unpin => {
-            if mail.pinned != Some(true) {
+            if mail.pinned.is_none() {
                 return Ok(false);
             }
             mail.pinned = None;
@@ -7536,6 +7643,28 @@ mod tests {
     }
 
     #[test]
+    fn bulk_submission_preserves_selection_insertion_order() {
+        let mut state = AppState::demo();
+        let first = state.messages[0].id.clone();
+        let third = state.messages[2].id.clone();
+        state.messages[0].unread = true;
+        state.messages[2].unread = true;
+        state.selected_mail_ids.insert(third.clone());
+        state.selected_mail_ids.insert(first.clone());
+        let keys: Vec<String> = state.selected_mail_ids.iter().cloned().collect();
+        state.run_bulk_action(&keys, BulkMailAction::Read, None);
+        let batch = state.bulk_mail_batch.as_ref().expect("active batch");
+        assert_eq!(
+            batch
+                .items
+                .iter()
+                .map(|mail| mail.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![third.as_str(), first.as_str()]
+        );
+    }
+
+    #[test]
     fn bulk_actions_wait_for_sync_before_submission() {
         let mut state = AppState::demo();
         let id = state.messages[0].id.clone();
@@ -7642,7 +7771,7 @@ mod tests {
         assert!(state.messages[0].archived);
         assert_eq!(state.messages[0].snoozed_until, Some(future));
         assert!(state.pending_commands.iter().any(|command| {
-            matches!(command, BackendCommand::SaveMail(mail) if mail.id == first)
+            matches!(command, BackendCommand::SaveMailBulkAction { mail, action: BulkMailAction::Archive } if mail.id == first)
         }));
         state.finish_demo_mail_mutations();
 

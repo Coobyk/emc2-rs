@@ -161,6 +161,11 @@ pub(crate) fn close_dialog(s: &mut AppState) {
         s.command_palette_edit.replace_text("");
         s.command_palette_edit.focused = false;
     }
+    if matches!(s.dialog, Some(DialogKind::BulkSnooze(_))) {
+        s.bulk_snooze_edit.replace_text("");
+        s.bulk_snooze_edit.focused = false;
+        s.bulk_snooze_error = None;
+    }
     if matches!(s.dialog, Some(DialogKind::Teach)) {
         TEACH_UI.with(|ui| *ui.borrow_mut() = TeachUiState::default());
         s.command_palette_edit.replace_text("");
@@ -1233,22 +1238,28 @@ fn apply_snooze_time(s: &mut AppState, mail_id: &str, until_ms: i64) {
     close_dialog(s);
 }
 
-fn step_snooze_datetime(s: &mut AppState, delta: i32) -> bool {
-    let caret = s.command_palette_edit.focus;
-    let min = format_local_datetime_input(s.now_ms());
-    let Some(next) =
-        emc2_core::step_datetime_input_value(&s.command_palette_edit.text, caret, delta, &min)
-    else {
+fn step_datetime_edit(edit: &mut rune::TextEdit, now_ms: i64, delta: i32) -> bool {
+    let caret = edit.focus;
+    let min = format_local_datetime_input(now_ms);
+    let Some(next) = emc2_core::step_datetime_input_value(&edit.text, caret, delta, &min) else {
         return false;
     };
-    s.command_palette_edit.replace_text(next);
-    s.command_palette_edit
-        .set_caret(caret.min(s.command_palette_edit.text.len()));
+    edit.replace_text(next);
+    edit.set_caret(caret.min(edit.text.len()));
     true
 }
 
-fn move_snooze_datetime_segment(s: &mut AppState, direction: i32) -> bool {
-    let edit = &mut s.command_palette_edit;
+fn step_snooze_datetime(s: &mut AppState, delta: i32) -> bool {
+    let now = s.now_ms();
+    step_datetime_edit(&mut s.command_palette_edit, now, delta)
+}
+
+fn step_bulk_snooze_datetime(s: &mut AppState, delta: i32) -> bool {
+    let now = s.now_ms();
+    step_datetime_edit(&mut s.bulk_snooze_edit, now, delta)
+}
+
+fn move_datetime_segment(edit: &mut rune::TextEdit, direction: i32) -> bool {
     let caret = edit.focus;
     let starts = [0usize, 5, 8, 11, 14];
     let current = starts
@@ -1264,6 +1275,14 @@ fn move_snooze_datetime_segment(s: &mut AppState, direction: i32) -> bool {
     true
 }
 
+fn move_snooze_datetime_segment(s: &mut AppState, direction: i32) -> bool {
+    move_datetime_segment(&mut s.command_palette_edit, direction)
+}
+
+fn move_bulk_snooze_datetime_segment(s: &mut AppState, direction: i32) -> bool {
+    move_datetime_segment(&mut s.bulk_snooze_edit, direction)
+}
+
 fn snooze_datetime_key(s: &mut AppState, event: &rune::KeyEvent) -> bool {
     if event.mods.shift || event.mods.cmd || event.mods.alt || event.mods.ctrl || event.mods.logo {
         return false;
@@ -1273,6 +1292,19 @@ fn snooze_datetime_key(s: &mut AppState, event: &rune::KeyEvent) -> bool {
         Key::Down => step_snooze_datetime(s, -1),
         Key::Left => move_snooze_datetime_segment(s, -1),
         Key::Right => move_snooze_datetime_segment(s, 1),
+        _ => false,
+    }
+}
+
+fn bulk_snooze_datetime_key(s: &mut AppState, event: &rune::KeyEvent) -> bool {
+    if event.mods.shift || event.mods.cmd || event.mods.alt || event.mods.ctrl || event.mods.logo {
+        return false;
+    }
+    match event.key {
+        Key::Up => step_bulk_snooze_datetime(s, 1),
+        Key::Down => step_bulk_snooze_datetime(s, -1),
+        Key::Left => move_bulk_snooze_datetime_segment(s, -1),
+        Key::Right => move_bulk_snooze_datetime_segment(s, 1),
         _ => false,
     }
 }
@@ -1487,6 +1519,148 @@ fn snooze_dialog(
         ),
     )
 }
+fn submit_bulk_snooze(state: &mut AppState, keys: &[String]) {
+    let now = state.now_ms();
+    let until = parse_local_datetime_input(state.bulk_snooze_edit.text.trim());
+    if let Some(until) = until
+        && until > now
+        && until <= now + 366 * 86_400_000
+    {
+        state.bulk_snooze_keys(keys, until);
+        close_dialog(state);
+    } else {
+        state.bulk_snooze_error = Some("Choose a future time within the next year.".into());
+    }
+}
+
+fn bulk_snooze_dialog(keys: &[String], state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let count = keys.len();
+    let submit_keys = keys.to_vec();
+    let mut body = col()
+        .key("bulk-snooze-body")
+        .w_full()
+        .gap(12.0)
+        .child(
+            TextInput::new(&state.bulk_snooze_edit)
+                .height(40.0)
+                .width(None)
+                .label("Snooze until")
+                .placeholder("2026-10-26T08:00")
+                .on_edit(|state: &mut AppState| &mut state.bulk_snooze_edit)
+                .on_key(|state: &mut AppState, event, _| bulk_snooze_datetime_key(state, event))
+                .trailing(crate::datetime_picker::button(
+                    crate::state::DateTimePickerTarget::BulkSnoozeUntil,
+                    "bulk-snooze-until",
+                    kit,
+                ))
+                .on_submit(move |state: &mut AppState, _| submit_bulk_snooze(state, &submit_keys))
+                .build(kit)
+                .key("bulk-snooze-until")
+                .w_full(),
+        )
+        .child(
+            text("Choose a future time within the next year.")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_muted),
+        );
+    if let Some(error) = &state.bulk_snooze_error {
+        body = body.child(
+            text(error.clone())
+                .key("bulk-snooze-error")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.danger),
+        );
+    }
+    let submit_keys = keys.to_vec();
+    body = body.child(
+        row().w_full().justify_end().child(
+            Button::new(format!("Snooze {count} messages"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .disabled(state.syncing)
+                .on_press(move |state: &mut AppState| submit_bulk_snooze(state, &submit_keys))
+                .build(kit)
+                .key("bulk-snooze-submit"),
+        ),
+    );
+    if state.syncing {
+        body = body.child(
+            text("Waiting for sync…")
+                .role("status")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_muted),
+        );
+    }
+    dialog_frame(
+        "bulk-snooze-dialog",
+        "Snooze selected messages",
+        420.0,
+        theme,
+        kit,
+        body,
+    )
+}
+
+fn bulk_trash_dialog(keys: &[String], state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+    let count = keys.len();
+    let confirm_keys = keys.to_vec();
+    let mut body = col()
+        .key("bulk-trash-body")
+        .w_full()
+        .gap(16.0)
+        .child(
+            text(format!(
+                "Move exactly {count} messages to Trash? Recovery depends on your provider."
+            ))
+            .font(TextStyle::new(13.0, 400.0).lh(19.0))
+            .color(theme.text_body)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(close_dialog)
+                        .build(kit)
+                        .key("bulk-trash-cancel"),
+                )
+                .child(
+                    Button::new(format!("Move {count} messages to Trash"))
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .disabled(state.syncing)
+                        .on_press(move |state: &mut AppState| {
+                            state.bulk_trash_keys(&confirm_keys);
+                            close_dialog(state);
+                        })
+                        .build(kit)
+                        .key("bulk-trash-confirm"),
+                ),
+        );
+    if state.syncing {
+        body = body.child(
+            text("Waiting for sync…")
+                .role("status")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(theme.text_muted),
+        );
+    }
+    dialog_frame(
+        "bulk-trash-dialog",
+        "Move messages to Trash",
+        460.0,
+        theme,
+        kit,
+        body,
+    )
+}
+
 fn teach_condition(
     choice: TeachConditionChoice,
     literal: &str,
@@ -5022,6 +5196,8 @@ pub fn view_overlays(
         let element = match dialog {
             DialogKind::CommandPalette => command_palette(state, theme, kit, viewport_size),
             DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit, viewport_size),
+            DialogKind::BulkSnooze(keys) => bulk_snooze_dialog(keys, state, theme, kit),
+            DialogKind::BulkTrash(keys) => bulk_trash_dialog(keys, state, theme, kit),
             DialogKind::Teach => teach_dialog(state, theme, kit, &mut dialog_layer),
             DialogKind::ConnectAccount => connect_dialog(state, theme, kit, &mut dialog_layer),
             DialogKind::CalendarEventEditor => {
@@ -5059,6 +5235,7 @@ pub fn view_overlays(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::BulkMailAction;
     use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime, el};
 
     fn overlays_view(s: &AppState, _: &mut Cx<AppState>) -> El {
@@ -5096,6 +5273,62 @@ mod tests {
         rt.elements()
             .iter()
             .any(|element| element.key.as_deref() == Some(key) && !element.exiting)
+    }
+
+    #[test]
+    fn bulk_trash_dialog_confirms_exact_batch_action() {
+        let mut state = AppState::demo();
+        let id = state.messages[0].id.clone();
+        state.open_bulk_trash_dialog(vec![id]);
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "bulk-trash-dialog"));
+        assert!(has_key(&rt, "bulk-trash-cancel"));
+        assert!(has_key(&rt, "bulk-trash-confirm"));
+        click(&mut rt, "bulk-trash-confirm");
+        assert_eq!(rt.state.dialog, None);
+        assert!(rt.state.bulk_mail_batch_pending());
+        assert_eq!(
+            rt.state
+                .pending_commands
+                .iter()
+                .filter(|command| {
+                    matches!(
+                        command,
+                        BackendCommand::SaveMailBulkAction {
+                            action: BulkMailAction::Trash,
+                            ..
+                        }
+                    )
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn bulk_snooze_dialog_validates_then_submits_one_datetime() {
+        let mut state = AppState::demo();
+        let id = state.messages[0].id.clone();
+        state.open_bulk_snooze_dialog(vec![id]);
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "bulk-snooze-dialog"));
+        assert!(rt.state.bulk_snooze_edit.focused);
+        click(&mut rt, "bulk-snooze-submit");
+        assert!(matches!(rt.state.dialog, Some(DialogKind::BulkSnooze(_))));
+        assert_eq!(
+            rt.state.bulk_snooze_error.as_deref(),
+            Some("Choose a future time within the next year.")
+        );
+        assert!(rt.state.bulk_mail_batch.is_none());
+
+        let until = rt.state.now_ms() + 2 * 60 * 60 * 1000;
+        rt.state
+            .bulk_snooze_edit
+            .replace_text(format_local_datetime_input(until));
+        click(&mut rt, "bulk-snooze-submit");
+        assert_eq!(rt.state.dialog, None);
+        assert!(rt.state.bulk_mail_batch_pending());
+        assert_eq!(rt.state.messages[0].snoozed_until, Some(until));
     }
 
     #[test]

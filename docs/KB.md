@@ -191,14 +191,16 @@ still require current test receipts before being claimed for a change:
   without a bulk Handled action, separate Pin and Unpin actions for mixed
   selections, and sync/pending/busy blocking of the entire submission. The
   exact Electron random-ciphertext record-version plus HMAC receipt token
-  representation is still approximated by in-memory semantic fingerprints,
-  selection submission order follows canonical sorted key order rather than
-  click insertion order, bulk mutations remain optimistic locally instead of
-  waiting for canonical reload, refresh-failure outcome copy has no separate
-  Rust reload-failure signal, non-read actions still use individual backend
-  commands rather than one batch transaction, snooze/trash confirmation chrome
-  is not yet the exact Electron dialog form, and IMAP success confirmation is
-  limited by the protocol crate's command result surface.
+  representation is still approximated by in-memory semantic fingerprints.
+  Selection submission preserves click insertion order. Bulk Snooze/Trash use
+  the centered Electron dialog forms, and archive/inbox/snooze/pin/unpin/trash
+  carry explicit action identity into backend execution: pin/unpin/snooze are
+  local-only, repeated archive operations still reach the provider, Trash uses
+  the provider trash operation and removes the cached row, and row Trash quick
+  actions open the single-message confirmation dialog. Remaining bulk gaps are
+  optimistic local mutation before canonical reload, no separate Rust
+  refresh-failure outcome signal, and IMAP success confirmation limited by the
+  protocol crate's command result surface.
 - MCP is loopback-only on the original fixed `127.0.0.1:32145/mcp` endpoint
   and off by default. The legacy/master token has no account access. Agent
   grants enforce exact account/tool scope, proposal digests and current

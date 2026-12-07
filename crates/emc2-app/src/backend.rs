@@ -36,7 +36,7 @@ use tokio::sync::{Semaphore, mpsc as tokio_mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::state::{
-    AgentGrantSummary, AiSortStatus, AppState, BackendCommand, BackupPreviewState,
+    AgentGrantSummary, AiSortStatus, AppState, BackendCommand, BackupPreviewState, BulkMailAction,
     OAuthClientInput, ToastKind,
 };
 
@@ -1856,6 +1856,135 @@ impl BackendWorker {
         result
     }
 
+    async fn save_bulk_mail_with_event(
+        &self,
+        mail: Mail,
+        action: BulkMailAction,
+    ) -> Result<(), BackendError> {
+        let mail_id = mail.id.clone();
+        let account_id = mail.account_id.clone();
+        let mut provider_attempted = false;
+        let result = self
+            .save_bulk_mail_action(mail, action, &mut provider_attempted)
+            .await;
+        self.emit_mail_save_completion(mail_id, account_id, &result, provider_attempted);
+        result
+    }
+
+    async fn save_bulk_mail_action(
+        &self,
+        requested: Mail,
+        action: BulkMailAction,
+        provider_attempted: &mut bool,
+    ) -> Result<(), BackendError> {
+        let before = self
+            .store
+            .get_mail(&requested.id)?
+            .ok_or_else(|| BackendError("Message not found.".into()))?;
+        if before.account_id != requested.account_id {
+            return Err(BackendError("Message account changed.".into()));
+        }
+        if before.archived && action == BulkMailAction::Snooze {
+            return Err(BackendError(
+                "Archived mail cannot be snoozed. Move it to Inbox first.".into(),
+            ));
+        }
+        if before.direction == Some(MailDirection::Sent)
+            && !matches!(
+                action,
+                BulkMailAction::Pin | BulkMailAction::Unpin | BulkMailAction::Trash
+            )
+        {
+            return Err(BackendError(
+                "This action is unavailable for Sent mail.".into(),
+            ));
+        }
+
+        match action {
+            BulkMailAction::Pin | BulkMailAction::Unpin => {
+                let mut updated = before;
+                updated.pinned = (action == BulkMailAction::Pin).then_some(true);
+                self.store.save_mail(&updated)?;
+                Ok(())
+            }
+            BulkMailAction::Snooze => {
+                let until = requested.snoozed_until.ok_or_else(|| {
+                    BackendError("Choose a snooze time within the next year.".into())
+                })?;
+                let now = now_ms();
+                if until < now || until > now + 366 * DAY_MS {
+                    return Err(BackendError(
+                        "Choose a snooze time within the next year.".into(),
+                    ));
+                }
+                let mut updated = before;
+                updated.snoozed_until = Some(until);
+                self.store.save_mail(&updated)?;
+                Ok(())
+            }
+            BulkMailAction::Archive | BulkMailAction::Inbox => {
+                let account = self
+                    .store
+                    .get_account(&before.account_id)?
+                    .ok_or_else(|| BackendError("Account not found.".into()))?;
+                *provider_attempted = true;
+                let identity = if action == BulkMailAction::Archive {
+                    self.service
+                        .transport()
+                        .archive_remote(&account, &before)
+                        .await?
+                } else {
+                    self.service
+                        .transport()
+                        .restore_remote(&account, &before)
+                        .await?
+                };
+                let mut updated = self.store.get_mail(&requested.id)?.ok_or_else(|| {
+                    BackendError("Message changed or disappeared after the provider update.".into())
+                })?;
+                if action == BulkMailAction::Archive {
+                    updated.archived = true;
+                    if let Some(labels) = updated.label_ids.as_mut() {
+                        labels.retain(|label| label != "INBOX");
+                    }
+                    if let Some(remote_id) = identity.remote_id {
+                        updated.remote_id = remote_id;
+                    }
+                    if let Some(mailbox) = identity.mailbox {
+                        updated.mailbox = Some(mailbox);
+                    }
+                } else {
+                    updated.archived = false;
+                    updated.mailbox = None;
+                    let mut labels = updated.label_ids.unwrap_or_default();
+                    if !labels.iter().any(|label| label == "INBOX") {
+                        labels.push("INBOX".into());
+                        labels.sort();
+                    }
+                    updated.label_ids = Some(labels);
+                }
+                self.store.save_mail(&updated)?;
+                Ok(())
+            }
+            BulkMailAction::Trash => {
+                let account = self
+                    .store
+                    .get_account(&before.account_id)?
+                    .ok_or_else(|| BackendError("Account not found.".into()))?;
+                *provider_attempted = true;
+                self.service
+                    .transport()
+                    .trash_remote(&account, &before)
+                    .await?;
+                self.store.delete_mail(&before.id)?;
+                Ok(())
+            }
+            BulkMailAction::Read | BulkMailAction::Unread => Err(BackendError(
+                "Batch read state must use the read batch path.".into(),
+            )),
+        }
+    }
+
     fn commit_read_batch_local(&self, before: &Mail, unread: bool) -> Result<(), BackendError> {
         let mut updated = self.store.get_mail(&before.id)?.ok_or_else(|| {
             BackendError("Message changed or disappeared after the provider update.".into())
@@ -2058,6 +2187,9 @@ impl BackendWorker {
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
             BackendCommand::SaveMail(mail) => self.save_mail_with_event(mail).await,
+            BackendCommand::SaveMailBulkAction { mail, action } => {
+                self.save_bulk_mail_with_event(mail, action).await
+            }
             BackendCommand::SaveMailReadBatch(mails) => {
                 self.save_read_batch_with_events(mails).await
             }
@@ -8953,6 +9085,130 @@ mod tests {
         assert!(
             transport.calls().is_empty(),
             "invalid batch must not reach the provider"
+        );
+    }
+
+    #[test]
+    fn bulk_archive_action_repeats_provider_for_an_already_archived_row() {
+        let (store, dir) = synthetic_store("bulk-archive-repeat");
+        let transport = Arc::new(MockTransport::new());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| !mail.archived)
+            .expect("inbox mail");
+        mail.archived = true;
+        store.save_mail(&mail).expect("archive seed mail");
+        bridge
+            .send(BackendCommand::SaveMailBulkAction {
+                mail: mail.clone(),
+                action: BulkMailAction::Archive,
+            })
+            .expect("bulk action accepted");
+        wait_until(
+            || {
+                transport
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, emc2_mail::MockCall::Archive { mail_id } if *mail_id == mail.id))
+            },
+            "archive action did not reach the provider",
+        );
+        assert!(
+            store
+                .get_mail(&mail.id)
+                .expect("read mail")
+                .is_some_and(|current| current.archived)
+        );
+    }
+
+    #[test]
+    fn bulk_trash_action_uses_trash_provider_and_removes_local_cache() {
+        let (store, dir) = synthetic_store("bulk-trash-action");
+        let transport = Arc::new(MockTransport::new());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| !mail.archived)
+            .expect("inbox mail");
+        bridge
+            .send(BackendCommand::SaveMailBulkAction {
+                mail: mail.clone(),
+                action: BulkMailAction::Trash,
+            })
+            .expect("bulk action accepted");
+        wait_until(
+            || store.get_mail(&mail.id).expect("read mail").is_none(),
+            "trash action did not remove the cached row",
+        );
+        let calls = transport.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| matches!(call, emc2_mail::MockCall::Trash { mail_id } if *mail_id == mail.id))
+                .count(),
+            1,
+            "expected exactly one trash provider call: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, emc2_mail::MockCall::Archive { .. })),
+            "trash must not be degraded to archive: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn bulk_pin_and_snooze_actions_are_local_only() {
+        let (store, dir) = synthetic_store("bulk-local-actions");
+        let transport = Arc::new(MockTransport::new());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| !mail.archived)
+            .expect("inbox mail");
+        mail.pinned = Some(true);
+        bridge
+            .send(BackendCommand::SaveMailBulkAction {
+                mail: mail.clone(),
+                action: BulkMailAction::Pin,
+            })
+            .expect("pin action accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mail.id)
+                    .expect("read mail")
+                    .is_some_and(|current| current.pinned == Some(true))
+            },
+            "pin did not commit locally",
+        );
+        mail.pinned = None;
+        bridge
+            .send(BackendCommand::SaveMailBulkAction {
+                mail: mail.clone(),
+                action: BulkMailAction::Unpin,
+            })
+            .expect("unpin action accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mail.id)
+                    .expect("read mail")
+                    .is_some_and(|current| current.pinned.is_none())
+            },
+            "unpin did not clear the local pin",
+        );
+        assert!(
+            transport.calls().is_empty(),
+            "pin/unpin are local actions: {:?}",
+            transport.calls()
         );
     }
 
