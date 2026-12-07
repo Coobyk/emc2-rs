@@ -280,6 +280,7 @@ pub enum OfferTimesOutcome {
 pub enum BackendEvent {
     ScopedActionFinished {
         scope: crate::state::ActionScope,
+        ok: bool,
     },
     ConnectAccountFinished {
         error: Option<String>,
@@ -1124,6 +1125,7 @@ impl BackendBridge {
                         transport,
                     ));
                     let mut worker = BackendWorker {
+                        last_command_failed: false,
                         store: worker_store,
                         service,
                         sink,
@@ -1894,6 +1896,7 @@ fn publish_state_snapshot(store: &Arc<MailStore>, snapshots: &Arc<Mutex<Option<S
 }
 
 struct BackendWorker {
+    last_command_failed: bool,
     store: Arc<MailStore>,
     service: Arc<MailService>,
     sink: EventSink,
@@ -2359,7 +2362,13 @@ impl BackendWorker {
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
             BackendCommand::FinishActionScope(scope) => {
-                self.sink.emit(BackendEvent::ScopedActionFinished { scope });
+                // The marker is queued immediately after its scoped command and
+                // the worker is strictly sequential, so the last command outcome
+                // always belongs to this scope.
+                let ok = !self.last_command_failed;
+                self.last_command_failed = false;
+                self.sink
+                    .emit(BackendEvent::ScopedActionFinished { scope, ok });
                 return;
             }
             // Mail mutations report through their completion events. The UI
@@ -3022,6 +3031,7 @@ impl BackendWorker {
                 return;
             }
         };
+        self.last_command_failed = result.is_err();
         if let Err(error) = result {
             self.sink.error(error);
         }

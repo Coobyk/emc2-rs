@@ -96,7 +96,7 @@ fn save_connection_settings(s: &mut AppState) {
     let client_secret = nonempty(&s.connection_client_secret.text);
     let provider = selected_provider(s);
     let api_key = nonempty(&s.ai_sort_api_key.text);
-    s.perform_scoped(
+    s.perform_scoped_with_copy(
         crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Connection),
         BackendCommand::SaveConnectionSettings {
             client_id,
@@ -104,6 +104,7 @@ fn save_connection_settings(s: &mut AppState) {
             provider,
             api_key,
         },
+        "Connection settings saved.",
     );
     s.connection_client_id.replace_text("");
     s.connection_client_secret.replace_text("");

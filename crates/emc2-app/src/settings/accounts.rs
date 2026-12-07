@@ -195,12 +195,13 @@ fn account_row(
                                         Some(value.clone())
                                     };
                                 }
-                                s.perform_scoped(
+                                s.perform_scoped_with_copy(
                                     crate::state::ActionScope::Account(save_id.clone()),
                                     BackendCommand::RenameAccount {
                                         account_id: save_id.clone(),
                                         name: if value.is_empty() { None } else { Some(value) },
                                     },
+                                    "Account name saved.",
                                 );
                                 s.connect_form.name.replace_text("");
                                 s.connect_form.error = None;

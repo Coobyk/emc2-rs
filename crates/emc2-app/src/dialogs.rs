@@ -4901,9 +4901,10 @@ fn disconnect_dialog(account_id: &str, state: &AppState, theme: &Emc2Theme, kit:
                     kit,
                     ButtonVariant::Neutral,
                     move |s: &mut AppState| {
-                        s.perform_scoped(
+                        s.perform_scoped_with_copy(
                             crate::state::ActionScope::Account(remove_id.clone()),
                             BackendCommand::RemoveAccount(remove_id.clone()),
+                            "Account disconnected.",
                         );
                         close_dialog(s);
                     },

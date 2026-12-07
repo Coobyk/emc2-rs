@@ -675,6 +675,7 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
         let demo_changed = state.finish_demo_pending_sends() | state.finish_demo_mail_mutations();
         let scopes_released = !state.active_action_scopes.is_empty();
         state.active_action_scopes.clear();
+        state.pending_scope_success.clear();
         return shell_changed || demo_changed || scopes_released;
     };
 
@@ -746,8 +747,12 @@ fn outbox_cancel_completion_copy(completion: OutboxCancelCompletion) -> (&'stati
 
 fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
     match event {
-        BackendEvent::ScopedActionFinished { scope } => {
+        BackendEvent::ScopedActionFinished { scope, ok } => {
             state.finish_scoped_action(&scope);
+            let copy = state.pending_scope_success.remove(&scope);
+            if ok && let Some(copy) = copy {
+                push_backend_toast(state, ToastKind::Success, copy);
+            }
         }
         BackendEvent::ConnectAccountFinished { error } => {
             state.connect_form.pending = false;
@@ -1957,6 +1962,46 @@ mod tests {
         form.title.replace_text("Changed");
         form.title.replace_text("");
         assert!(!state.close_guarded_unsaved_work());
+    }
+
+    #[test]
+    fn scoped_success_copy_follows_the_scoped_outcome() {
+        let mut state = AppState::demo();
+        let scope =
+            crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Sorting);
+        state.active_action_scopes.insert(scope.clone());
+        state
+            .pending_scope_success
+            .insert(scope.clone(), "Inbox autopilot saved.".into());
+        apply_backend_event(
+            &mut state,
+            BackendEvent::ScopedActionFinished {
+                scope: scope.clone(),
+                ok: false,
+            },
+        );
+        assert!(
+            state
+                .toasts
+                .iter()
+                .all(|toast| toast.message != "Inbox autopilot saved."),
+            "a failed scoped operation surfaces no success copy"
+        );
+        state.active_action_scopes.insert(scope.clone());
+        state
+            .pending_scope_success
+            .insert(scope.clone(), "Inbox autopilot saved.".into());
+        apply_backend_event(
+            &mut state,
+            BackendEvent::ScopedActionFinished { scope, ok: true },
+        );
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|toast| toast.message == "Inbox autopilot saved."
+                    && toast.kind == ToastKind::Success)
+        );
     }
 
     #[test]

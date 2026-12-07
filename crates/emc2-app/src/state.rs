@@ -2182,6 +2182,7 @@ pub struct AppState {
     pub pending_mail_undo_specs: BTreeMap<(String, String), PendingUndoCompletion>,
     pub pending_mail_error_styles: BTreeMap<(String, String), MailErrorStyle>,
     pub active_action_scopes: BTreeSet<ActionScope>,
+    pub pending_scope_success: BTreeMap<ActionScope, String>,
     pub forward_preparation: Option<PendingForwardPreparation>,
     pub compose_generation: u64,
     pub(crate) bulk_mail_batch: Option<ActiveBulkMailBatch>,
@@ -2431,6 +2432,7 @@ impl AppState {
             pending_mail_undo_specs: BTreeMap::new(),
             pending_mail_error_styles: BTreeMap::new(),
             active_action_scopes: BTreeSet::new(),
+            pending_scope_success: BTreeMap::new(),
             forward_preparation: None,
             compose_generation: 0,
             bulk_mail_batch: None,
@@ -3867,6 +3869,20 @@ impl AppState {
         true
     }
 
+    pub fn perform_scoped_with_copy(
+        &mut self,
+        scope: ActionScope,
+        command: BackendCommand,
+        success_copy: &str,
+    ) -> bool {
+        if !self.perform_scoped(scope.clone(), command) {
+            return false;
+        }
+        self.pending_scope_success
+            .insert(scope, success_copy.to_string());
+        true
+    }
+
     pub fn finish_scoped_action(&mut self, scope: &ActionScope) {
         self.active_action_scopes.remove(scope);
     }
@@ -4061,13 +4077,22 @@ impl AppState {
     }
 
     pub fn move_to_trash(&mut self, id: &str) {
-        if self.mail_mutation_busy(id) {
+        if self.mail_mutation_busy(id) || self.syncing {
             return;
         }
         let Some(index) = selection_key_index(&self.messages, id) else {
             return;
         };
         if is_trash(&self.messages[index]) {
+            return;
+        }
+        let mail = &self.messages[index];
+        let provider = self
+            .accounts
+            .iter()
+            .find(|account| account.id == mail.account_id)
+            .map(|account| account.provider);
+        if mail.archived && provider != Some(Provider::Gmail) && mail.message_id.is_none() {
             return;
         }
         self.submit_explicit_mail_action(
@@ -8140,6 +8165,51 @@ mod tests {
             .clone();
         assert_eq!(toast.message, "Email archived.");
         assert!(toast.undo_action.is_none());
+    }
+
+    #[test]
+    fn trash_refuses_syncing_and_message_id_less_archived_non_gmail() {
+        let mut state = AppState::demo();
+        let id = state.messages[0].id.clone();
+        let account_id = state.messages[0].account_id.clone();
+        state
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+            .expect("account")
+            .provider = Provider::Imap;
+        {
+            let mail = &mut state.messages[0];
+            mail.archived = true;
+            mail.message_id = None;
+        }
+        let commands = state.pending_commands.len();
+        state.move_to_trash(&id);
+        assert_eq!(state.pending_commands.len(), commands);
+
+        state
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+            .expect("account")
+            .provider = Provider::Gmail;
+        state.move_to_trash(&id);
+        assert!(state.pending_commands.len() > commands);
+        state.finish_demo_mail_mutations();
+        state.pending_commands.clear();
+
+        state
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+            .expect("account")
+            .provider = Provider::Imap;
+        state.messages[0].message_id = Some("<m@example.org>".into());
+        state.messages[0].archived = false;
+        state.syncing = true;
+        let commands = state.pending_commands.len();
+        state.move_to_trash(&id);
+        assert_eq!(state.pending_commands.len(), commands);
     }
 
     #[test]

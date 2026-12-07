@@ -42,9 +42,10 @@ fn save_inbox_autopilot(s: &mut AppState, settings: emc2_core::InboxAutopilotSet
         return;
     }
     s.inbox_autopilot = settings.clone();
-    s.perform_scoped(
+    s.perform_scoped_with_copy(
         crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Sorting),
         BackendCommand::SaveInboxAutopilotSettings(settings),
+        "Inbox autopilot saved.",
     );
 }
 
@@ -197,11 +198,12 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
                         .control_size(ControlSize::Small)
                         .disabled(state.settings_scope_busy(SettingsScopeSection::Sorting))
                         .on_press(move |s: &mut AppState| {
-                            s.perform_scoped(
+                            s.perform_scoped_with_copy(
                                 crate::state::ActionScope::Settings(
                                     crate::state::SettingsScopeSection::Sorting,
                                 ),
                                 BackendCommand::DeleteRule(id.clone()),
+                                "Rule removed. Local sorting reapplied.",
                             );
                         })
                         .build(kit)
