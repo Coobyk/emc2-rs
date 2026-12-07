@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Settings forms now disable their scoped controls while their background action scope is busy, matching the Electron `pending(section) = busy || scopeBusy(...)` wiring: connection inputs and save, backup export/preview/import, inbox-autopilot category switches and rule removal, privacy word editing, MCP enable/sending/token controls, compose signature/template actions, and the branding logo scan all inert during conflicting scoped work.
+
 - Local pin, unpin, snooze, unsnooze, handle and unhandle actions are no longer optimistic: they submit the desired row state, apply it only after the store write completes, and build their Undo receipt from the backend-issued post-write row fingerprint, matching the Electron server receipt semantics. Undo itself is validated against the current row fingerprint, restores through the same confirmed round trip, consumes its receipt one-shot, stays available while conflicting work is pending, and uses the exact conflict copy "Undo unavailable: the email changed or this action is no longer current." wrapped in "Undo was not confirmed and was not retried. Refresh mail before acting again."; confirmed undos toast "Local action undone." Success toasts are suppressed when notification confirmations are disabled, matching the Electron toast gate.
 
 - Bulk mail actions no longer mutate rows optimistically: archive, inbox, trash, pin, snooze and read/unread batches keep the cached rows unchanged until backend completion, matching the Electron lock-then-confirm flow, with demo completion applying the same post-confirmation results.

@@ -5,7 +5,7 @@ use rune::{El, FileDialogOptions, TextStyle, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::{card, plain_row, setting_row, settings_details_summary, settings_ui, settings_ui_mut};
-use crate::state::{AppState, BackendCommand, BackupPreviewState};
+use crate::state::{AppState, BackendCommand, BackupPreviewState, SettingsScopeSection};
 use crate::theme::Emc2Theme;
 
 const BACKUP_PASSPHRASE_MIN: usize = 12;
@@ -328,7 +328,10 @@ fn backup_preview_summary(
                     })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .disabled(state.backup_busy)
+                    .disabled(
+                        state.backup_busy
+                            || state.settings_scope_busy(SettingsScopeSection::Backup),
+                    )
                     .on_press(confirm_backup_import)
                     .build(kit)
                     .key("confirm-import-backup-button"),
@@ -337,7 +340,10 @@ fn backup_preview_summary(
                     Button::new("Cancel preview")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .disabled(state.backup_busy)
+                        .disabled(
+                            state.backup_busy
+                                || state.settings_scope_busy(SettingsScopeSection::Backup),
+                        )
                         .on_press(cancel_backup_preview)
                         .build(kit)
                         .key("cancel-backup-preview-button"),
@@ -446,7 +452,11 @@ fn export_card(state: &AppState, theme: &Emc2Theme, kit: &Kit, revealed: bool) -
                 })
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .disabled(state.backup_busy || export_validation.is_err())
+                .disabled(
+                    state.backup_busy
+                        || state.settings_scope_busy(SettingsScopeSection::Backup)
+                        || export_validation.is_err(),
+                )
                 .on_press_tx(start_backup_export)
                 .build(kit)
                 .key("export-backup-button"),
@@ -503,7 +513,10 @@ fn import_card(state: &AppState, theme: &Emc2Theme, kit: &Kit, revealed: bool) -
                     Button::new("Choose backup file")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .disabled(state.backup_busy)
+                        .disabled(
+                            state.backup_busy
+                                || state.settings_scope_busy(SettingsScopeSection::Backup),
+                        )
                         .on_press_tx(choose_backup_file)
                         .build(kit)
                         .key("choose-backup-file-button"),
@@ -549,7 +562,11 @@ fn import_card(state: &AppState, theme: &Emc2Theme, kit: &Kit, revealed: bool) -
             })
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .disabled(state.backup_busy || import_validation.is_err())
+            .disabled(
+                state.backup_busy
+                    || state.settings_scope_busy(SettingsScopeSection::Backup)
+                    || import_validation.is_err(),
+            )
             .on_press(queue_backup_preview)
             .build(kit)
             .key("preview-backup-button"),

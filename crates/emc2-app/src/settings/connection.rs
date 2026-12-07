@@ -3,7 +3,7 @@ use rune::{El, TextStyle, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::{card, segmented, settings_ui, settings_ui_mut};
-use crate::state::{AppState, BackendCommand};
+use crate::state::{AppState, BackendCommand, SettingsScopeSection};
 use crate::theme::Emc2Theme;
 
 const AI_PROVIDER_ITEMS: &[&str] = &["TypeSafe", "Vercel", "OpenRouter"];
@@ -132,6 +132,7 @@ pub(crate) fn connection_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         })
         .label("Google OAuth client ID")
         .width(None)
+        .disabled(state.settings_scope_busy(SettingsScopeSection::Connection))
         .on_edit(|s: &mut AppState| &mut s.connection_client_id);
     let secret_input = TextInput::new(&state.connection_client_secret)
         .placeholder(if state.google_configured {
@@ -142,6 +143,7 @@ pub(crate) fn connection_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         .label("Google OAuth client secret")
         .width(None)
         .secure()
+        .disabled(state.settings_scope_busy(SettingsScopeSection::Connection))
         .on_edit(|s: &mut AppState| &mut s.connection_client_secret);
     let key_input = TextInput::new(&state.ai_sort_api_key)
         .placeholder(if state.ai_sort.key_present && !provider_changed {
@@ -152,6 +154,7 @@ pub(crate) fn connection_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
         .label(format!("{} API key", metadata.name))
         .width(None)
         .secure()
+        .disabled(state.settings_scope_busy(SettingsScopeSection::Connection))
         .on_edit(|s: &mut AppState| &mut s.ai_sort_api_key);
 
     let mut rows = vec![
@@ -284,6 +287,7 @@ pub(crate) fn connection_section(state: &AppState, theme: &Emc2Theme, kit: &Kit)
                 Button::new("Save settings")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Regular)
+                    .disabled(state.settings_scope_busy(SettingsScopeSection::Connection))
                     .on_press(save_connection_settings)
                     .build(kit)
                     .key("connection-save-button"),

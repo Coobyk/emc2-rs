@@ -6,7 +6,7 @@ use super::{
     card, description_text, integration_note, label_text, setting_row, settings_ui,
     settings_ui_mut, switch_control, switch_control_disabled,
 };
-use crate::state::{AppState, BackendCommand};
+use crate::state::{AppState, BackendCommand, SettingsScopeSection};
 use crate::theme::Emc2Theme;
 
 fn tab_label(tab: InboxTab) -> &'static str {
@@ -132,8 +132,9 @@ fn inbox_autopilot_card(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     ));
     for tab in INBOX_AUTOPILOT_TABS {
         let selected = state.inbox_autopilot.tabs.contains(&tab);
-        let disabled =
-            !state.inbox_autopilot.enabled || (selected && state.inbox_autopilot.tabs.len() == 1);
+        let disabled = state.settings_scope_busy(SettingsScopeSection::Sorting)
+            || !state.inbox_autopilot.enabled
+            || (selected && state.inbox_autopilot.tabs.len() == 1);
         rows.push(setting_row(
             autopilot_row_key(tab),
             theme,
@@ -194,6 +195,7 @@ pub(crate) fn sorting_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
                     Button::new("Remove")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
+                        .disabled(state.settings_scope_busy(SettingsScopeSection::Sorting))
                         .on_press(move |s: &mut AppState| {
                             s.perform_scoped(
                                 crate::state::ActionScope::Settings(

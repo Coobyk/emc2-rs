@@ -3,9 +3,10 @@ use rune::{El, col, row};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
 
 use super::{
-    card, description_text, integration_note, label_text, plain_row, setting_row, switch_control,
+    card, description_text, integration_note, label_text, plain_row, setting_row,
+    switch_control_disabled,
 };
-use crate::state::{AppState, BackendCommand};
+use crate::state::{AppState, BackendCommand, SettingsScopeSection};
 use crate::theme::Emc2Theme;
 
 fn update_mcp(s: &mut AppState, update: impl FnOnce(&mut McpSettings)) {
@@ -64,7 +65,9 @@ pub(crate) fn mcp_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El 
             Button::new("Copy token")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(!token_actions_enabled)
+                .disabled(
+                    !token_actions_enabled || state.settings_scope_busy(SettingsScopeSection::Mcp),
+                )
                 .help(token_help)
                 .on_press(|s: &mut AppState| copy_mcp_token(s))
                 .build(kit)
@@ -74,7 +77,9 @@ pub(crate) fn mcp_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El 
             Button::new("Regenerate token")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(!token_actions_enabled)
+                .disabled(
+                    !token_actions_enabled || state.settings_scope_busy(SettingsScopeSection::Mcp),
+                )
                 .help(token_help)
                 .on_press(regenerate_mcp_token)
                 .build(kit)
@@ -82,8 +87,8 @@ pub(crate) fn mcp_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El 
         );
     col().key("settings-mcp-local").w_full().gap(14.0)
         .child(card("mcp-access-card", theme, "Local MCP", "MCP is loopback-only and remains off unless explicitly enabled.", vec![
-            setting_row("mcp-enabled-row", theme, "Enable local loopback MCP", "Off by default. Enables local tools over 127.0.0.1 only.", switch_control(kit, "mcp-enabled-switch", "Enable local loopback MCP", state.mcp.enabled, |s| update_mcp(s, |mcp| mcp.enabled = !mcp.enabled))),
-            setting_row("mcp-send-row", theme, "Allow sending replies", "Separate opt-in, disabled while MCP itself is off. Approved replies still open in Drafts for review.", Switch::new(state.mcp.allow_sending).label("Allow sending replies").hide_label().disabled(!state.mcp.enabled)
+            setting_row("mcp-enabled-row", theme, "Enable local loopback MCP", "Off by default. Enables local tools over 127.0.0.1 only.", switch_control_disabled(kit, "mcp-enabled-switch", "Enable local loopback MCP", state.mcp.enabled, state.settings_scope_busy(SettingsScopeSection::Mcp), |s| update_mcp(s, |mcp| mcp.enabled = !mcp.enabled))),
+            setting_row("mcp-send-row", theme, "Allow sending replies", "Separate opt-in, disabled while MCP itself is off. Approved replies still open in Drafts for review.", Switch::new(state.mcp.allow_sending).label("Allow sending replies").hide_label().disabled(!state.mcp.enabled || state.settings_scope_busy(SettingsScopeSection::Mcp))
                 .on_toggle(|s: &mut AppState| update_mcp(s, |mcp| mcp.allow_sending = !mcp.allow_sending)).build(kit).key("mcp-allow-sending-switch")),
             plain_row("mcp-endpoint-row", theme, "Loopback endpoint", endpoint),
             setting_row("mcp-token-row", theme, "Bearer token", "Generated and held by the backend; never displayed. Clipboard copies expire after 90 seconds.", token_controls),

@@ -3801,6 +3801,10 @@ impl AppState {
         );
     }
 
+    pub fn settings_scope_busy(&self, section: SettingsScopeSection) -> bool {
+        self.scope_busy(&ActionScope::Settings(section))
+    }
+
     pub fn background_scope_blocked(&self, scope: &ActionScope) -> bool {
         self.active_action_scopes
             .iter()

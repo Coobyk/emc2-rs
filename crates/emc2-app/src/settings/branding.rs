@@ -2,7 +2,7 @@ use rune::{El, col};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::{card, setting_row};
-use crate::state::{AppState, BackendCommand};
+use crate::state::{AppState, BackendCommand, SettingsScopeSection};
 use crate::theme::Emc2Theme;
 
 pub(crate) fn branding_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -31,7 +31,7 @@ pub(crate) fn branding_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) -
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(state.logo_scan_busy)
+                .disabled(state.logo_scan_busy || state.settings_scope_busy(SettingsScopeSection::Branding))
                 .on_press(|s: &mut AppState| {
                     if !s.logo_scan_busy {
                         s.logo_scan_busy = true;

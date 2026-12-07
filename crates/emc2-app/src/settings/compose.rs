@@ -6,7 +6,7 @@ use super::{
     card, description_text, error_text, integration_note, plain_row, segmented, setting_row,
     settings_ui, settings_ui_mut, warning_text,
 };
-use crate::state::{AppState, BackendCommand};
+use crate::state::{AppState, BackendCommand, SettingsScopeSection};
 use crate::theme::Emc2Theme;
 
 const TEMPLATE_COUNT_MAX: usize = 50;
@@ -402,6 +402,7 @@ pub(crate) fn compose_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
             "Validate and apply the editor text to the selected account.",
             Button::new("Apply signature")
                 .variant(ButtonVariant::Submit)
+                .disabled(state.settings_scope_busy(SettingsScopeSection::Compose))
                 .control_size(ControlSize::Small)
                 .disabled(state.accounts.is_empty())
                 .on_press(apply_signature_edit)
@@ -435,6 +436,7 @@ pub(crate) fn compose_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
             "Create a plain-text template; at most 50 templates are allowed.",
             Button::new("New template")
                 .variant(ButtonVariant::Outline)
+                .disabled(state.settings_scope_busy(SettingsScopeSection::Compose))
                 .control_size(ControlSize::Small)
                 .disabled(state.compose_prefs.templates.len() >= TEMPLATE_COUNT_MAX)
                 .on_press(add_template)
@@ -496,6 +498,7 @@ pub(crate) fn compose_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
                 .child(
                     Button::new("Apply template edits")
                         .variant(ButtonVariant::Submit)
+                        .disabled(state.settings_scope_busy(SettingsScopeSection::Compose))
                         .control_size(ControlSize::Small)
                         .disabled(selected_template.is_none())
                         .on_press(apply_template_edit)
@@ -505,6 +508,7 @@ pub(crate) fn compose_section(state: &AppState, theme: &Emc2Theme, kit: &Kit) ->
                 .child(
                     Button::new("Delete template")
                         .variant(ButtonVariant::Danger)
+                        .disabled(state.settings_scope_busy(SettingsScopeSection::Compose))
                         .control_size(ControlSize::Small)
                         .disabled(selected_template_for_delete.is_none())
                         .on_press(move |s: &mut AppState| {

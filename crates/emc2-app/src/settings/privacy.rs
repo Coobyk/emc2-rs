@@ -9,7 +9,7 @@ use super::{
     card, description_text, error_text, integration_note, setting_row, settings_ui,
     settings_ui_mut, switch_control, warning_text,
 };
-use crate::state::{AppState, BackendCommand};
+use crate::state::{AppState, BackendCommand, SettingsScopeSection};
 use crate::theme::Emc2Theme;
 
 pub(crate) fn normalize_privacy_word(raw: &str) -> Result<String, String> {
@@ -122,6 +122,7 @@ fn word_rows(
                 .child(
                     Button::new("Remove")
                         .variant(ButtonVariant::Ghost)
+                        .disabled(state.settings_scope_busy(SettingsScopeSection::Privacy))
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             if hidden {
