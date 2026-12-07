@@ -1172,6 +1172,14 @@ impl BackendBridge {
                     let mut maintenance_probe = tokio::time::interval(Duration::from_secs(5 * 60));
                     maintenance_probe
                         .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    // The desktop original keeps a main-process timer syncing
+                    // every account every five minutes, independent of window
+                    // visibility; the event-driven watches only layer on top.
+                    let mut periodic_sync = tokio::time::interval_at(
+                        tokio::time::Instant::now() + Duration::from_secs(5 * 60),
+                        Duration::from_secs(5 * 60),
+                    );
+                    periodic_sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         tokio::select! {
                             command = command_rx.recv() => {
@@ -1188,6 +1196,10 @@ impl BackendBridge {
                             }
                             _ = maintenance_probe.tick() => {
                                 worker.probe_storage_maintenance(command_rx.len());
+                            }
+                            _ = periodic_sync.tick() => {
+                                worker.reconcile_imap_watches();
+                                worker.sync_all().await;
                             }
                         }
                     }

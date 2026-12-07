@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Mail now stays current through the desktop original's five-minute periodic full sync, independent of window visibility; the event-driven IMAP IDLE and Gmail revision watches layer on top rather than replace it.
+
 - Backup exports now write atomically: a unique sibling temporary file is fsynced and renamed over the target, so interrupted exports never leave a partial backup and exporting over an existing backup succeeds like the desktop original.
 
 - Automatic storage maintenance now runs like Electron: a five-minute probe while the backend is idle, orphan attachment/upload inventory cleanup every 24 hours, VACUUM only when the freelist exceeds both 16 MiB and a 20% share, a six-hour success cooldown and doubling failure backoff from thirty minutes.
