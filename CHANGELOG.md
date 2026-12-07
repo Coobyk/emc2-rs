@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Comfortable-density card rows in the split mail list now match the original 100px three-line structure with separate subject and preview lines instead of a compressed combined row; compact density keeps the single-line 48px form.
+
 - Mail actions are no longer blocked while a send is in flight, matching the Electron `mailBusy` contract exactly: busy covers scopes, bulk batches, mutations, pending reads and draft admission, but never sending itself. Undo guards drop the same incorrect send coupling.
 
 - Undo is globally single-flight like the Electron undo lock: while an inverse restoration is being confirmed, other undo receipts stay available instead of submitting concurrently, and the lock releases only when that inverse completes.

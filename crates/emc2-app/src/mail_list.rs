@@ -1723,20 +1723,56 @@ fn card_mail_row(
     );
     first_line = first_line.child(rune::spacer()).child(trailing);
 
-    let second_line = subject_preview(
-        state,
-        theme,
-        mail,
-        SubjectPreviewStyle {
+    let comfortable = theme.density != crate::theme::Density::Compact;
+    let mut subject = state.display_text(&mail.subject, Some(mail));
+    if subject.is_empty() {
+        subject = "(no subject)".to_string();
+    }
+    let subject_line = text(subject)
+        .font(TextStyle::new(
             font_size,
-            preview_size: theme.scaled(13.0),
-            include_preview: theme.density != crate::theme::Density::Compact,
-            no_subject_fallback: true,
-            unread_preview_color: theme.row_read_preview,
-        },
-    )
-    .w_full()
-    .min_w(0.0);
+            if mail.unread { 500.0 } else { 400.0 },
+        ))
+        .color(theme.text)
+        .truncate()
+        .w_full()
+        .min_w(0.0);
+    let preview_text = if comfortable {
+        state.display_text(&stored_or_legacy_preview(mail), Some(mail))
+    } else {
+        String::new()
+    };
+    let preview_line = text(preview_text)
+        .font(TextStyle::new(theme.scaled(13.0), 400.0))
+        .color(theme.row_read_preview)
+        .truncate()
+        .w_full()
+        .min_w(0.0);
+    let second_line = if comfortable {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(theme.scaled(1.0))
+            .child(subject_line)
+            .child(preview_line)
+    } else {
+        col().w_full().min_w(0.0).child(
+            subject_preview(
+                state,
+                theme,
+                mail,
+                SubjectPreviewStyle {
+                    font_size,
+                    preview_size: theme.scaled(13.0),
+                    include_preview: false,
+                    no_subject_fallback: true,
+                    unread_preview_color: theme.row_read_preview,
+                },
+            )
+            .w_full()
+            .min_w(0.0),
+        )
+    };
 
     let content = row()
         .key(row_element_key(&key))

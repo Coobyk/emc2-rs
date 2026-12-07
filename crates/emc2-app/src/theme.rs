@@ -276,7 +276,9 @@ impl Density {
 
     pub fn card_height(self) -> f32 {
         match self {
-            Self::Comfortable => 54.0,
+            // Comfortable cards are three lines (sender/time, subject, preview)
+            // like the original 100px row; compact drops the preview.
+            Self::Comfortable => 100.0,
             Self::Compact => 48.0,
         }
     }
@@ -2030,9 +2032,9 @@ mod tests {
         assert_eq!(adjust_text_scale(1.3, TextScaleAdjustment::Reset), 1.0);
 
         for (scale, body, body_lh, full, compact, card, compact_card) in [
-            (1.0, 15.0, 24.0, 40.0, 32.0, 54.0, 48.0),
-            (1.2, 18.0, 28.8, 48.0, 38.4, 64.8, 57.6),
-            (1.5, 22.5, 36.0, 60.0, 48.0, 81.0, 72.0),
+            (1.0, 15.0, 24.0, 40.0, 32.0, 100.0, 48.0),
+            (1.2, 18.0, 28.8, 48.0, 38.4, 120.0, 57.6),
+            (1.5, 22.5, 36.0, 60.0, 48.0, 150.0, 72.0),
         ] {
             let theme = Emc2Theme::resolve(
                 &ThemeConfig {
