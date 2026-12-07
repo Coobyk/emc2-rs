@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- The loopback IMAP harness now answers `(UID ENVELOPE)` fetches, so inbox restoration is verified end-to-end: envelope Message-ID validation before mutation, atomic MOVE back to INBOX, and COPYUID identity rebinding.
+
 - The loopback IMAP harness now also covers atomic MOVE trash targeting and fail-closed mutation behavior when the server rejects a STORE command.
 
 - Fixed a live IMAP mutation bug: copy/move mailbox rebinding never took effect because the protocol crate strips tagged completion lines, making the COPYUID response code invisible to the identity parser. Copy/move identity is now recovered from a capture tee on the transport stream, so archive, trash and inbox-restore correctly rebind rows to their new UIDs.

@@ -6048,6 +6048,14 @@ pub(crate) mod test_imap {
                                 &format!("{tag} OK [COPYUID 4242 {uid} 77] {sub} completed"),
                             );
                         }
+                        "FETCH" => {
+                            let uid = rest.split_whitespace().nth(1).unwrap_or("0");
+                            let envelope = format!(
+                                "* 1 FETCH (UID {uid} ENVELOPE (\"Mon, 1 Jan 2024 00:00:00 +0000\" \"Subject\" ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Sender\" NIL \"sender\" \"example.org\")) ((\"Owner\" NIL \"owner\" \"example.com\")) NIL NIL NIL \"<harness-message-id@example.org>\"))"
+                            );
+                            write_line(&mut writer, &envelope);
+                            write_line(&mut writer, &format!("{tag} OK FETCH completed"));
+                        }
                         _ => {
                             write_line(&mut writer, &format!("{tag} OK UID completed"));
                         }
@@ -7258,6 +7266,53 @@ mod tests {
         assert!(
             result.is_err(),
             "a rejected STORE must surface as a mutation failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn imap_restore_validates_envelope_and_moves_to_inbox_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[
+            ("\\HasNoChildren", "INBOX"),
+            ("\\HasNoChildren \\Archive", "Archive"),
+        ]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        let mut mail = imap_bound_mail("one", 11);
+        mail.archived = true;
+        mail.message_id = Some("harness-message-id@example.org".into());
+        mail.mailbox = Some(emc2_core::MailMailbox {
+            path: "Archive".into(),
+            uid_validity: "4242".into(),
+            uid: 11,
+        });
+        let identity = transport
+            .restore_remote(&account, &mail)
+            .await
+            .expect("loopback restore succeeds");
+        let commands = harness.commands();
+        assert!(
+            commands
+                .iter()
+                .any(|line| line.to_ascii_uppercase().contains("UID FETCH 11")),
+            "identity is validated before mutation: {commands:?}"
+        );
+        let mv = commands
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID MOVE"))
+            .expect("atomic MOVE reached the server");
+        assert!(
+            mv.contains("UID MOVE 11") && mv.contains("INBOX"),
+            "restore targets the inbox: {mv}"
+        );
+        let rebound = identity
+            .remote_id
+            .or_else(|| identity.mailbox.map(|mailbox| format!("{}:{}", mailbox.uid_validity, mailbox.uid)))
+            .expect("restore rebinds identity");
+        assert!(
+            rebound.ends_with(":77"),
+            "COPYUID target uid rebinds the row: {rebound}"
         );
     }
 
