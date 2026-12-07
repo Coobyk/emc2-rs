@@ -8,8 +8,8 @@ use emc2_core::{
     renders_formatted,
 };
 use rune::{
-    Align, Color, El, Link, ScrollSpec, Span, SurfaceFit, TextStyle, col, el, hairline, icon, rich,
-    row, text,
+    Align, Color, El, Key, Link, ScrollSpec, Span, SurfaceFit, TextStyle, Tx, col, el, hairline,
+    icon, rich, row, text,
 };
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, TextInput};
 
@@ -726,6 +726,7 @@ fn reader_scroll(
         .unwrap_or(if full_width { 900.0 } else { 640.0 });
     let indent_content = reader_width >= THREAD_INDENT_MIN_WIDTH;
     let collapsible = conversation.len() > 1;
+    let conversation_ids: Vec<String> = conversation.iter().map(|mail| mail.id.clone()).collect();
     let mut measure = col()
         .key("reader-measure")
         .w_full()
@@ -740,7 +741,7 @@ fn reader_scroll(
     if let Some(summary) = conversation_summary(state, theme, open_mail, &conversation) {
         measure = measure.child(summary);
     }
-    for mail in &conversation {
+    for (conversation_index, mail) in conversation.iter().enumerate() {
         let selected = mail.id == open_mail.id;
         let expanded = conversation.len() == 1
             || state.expanded_thread_ids.contains(&mail.id)
@@ -754,9 +755,18 @@ fn reader_scroll(
                 selected,
                 collapsible,
                 indent_content,
+                conversation_ids.clone(),
+                conversation_index,
             )
         } else {
-            collapsed_message(state, theme, mail, selected)
+            collapsed_message(
+                state,
+                theme,
+                mail,
+                selected,
+                conversation_ids.clone(),
+                conversation_index,
+            )
         });
     }
 
@@ -874,7 +884,107 @@ fn unsubscribe_banner(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> Optio
     )
 }
 
-fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected: bool) -> El {
+fn conversation_item_expanded(state: &AppState, id: &str) -> bool {
+    state.expanded_thread_ids.contains(id)
+        || (state.open_mail_id.as_deref() == Some(id) && !state.collapsed_thread_ids.contains(id))
+}
+
+fn conversation_item_key(state: &AppState, id: &str) -> String {
+    if conversation_item_expanded(state, id) {
+        format!("thread-collapse-{id}")
+    } else {
+        format!("thread-collapsed-{id}")
+    }
+}
+
+fn set_conversation_item_expanded(state: &mut AppState, id: &str, expanded: bool) {
+    if expanded {
+        state.collapsed_thread_ids.remove(id);
+        state.expanded_thread_ids.insert(id.to_string());
+    } else {
+        state.expanded_thread_ids.remove(id);
+        state.expanded_quote_ids.remove(id);
+        if state.open_mail_id.as_deref() == Some(id) {
+            state.collapsed_thread_ids.insert(id.to_string());
+        }
+    }
+}
+
+fn conversation_item_key_handler(
+    state: &mut AppState,
+    event: &rune::KeyEvent,
+    tx: &mut Tx,
+    ids: &[String],
+    index: usize,
+) -> bool {
+    if event.mods.ctrl || event.mods.cmd || event.mods.alt || event.mods.shift || event.mods.logo {
+        return false;
+    }
+    let Some(id) = ids.get(index).cloned() else {
+        return false;
+    };
+    match event.key {
+        Key::Enter => {
+            let expanded = conversation_item_expanded(state, &id);
+            set_conversation_item_expanded(state, &id, !expanded);
+        }
+        Key::Right => set_conversation_item_expanded(state, &id, true),
+        Key::Left => set_conversation_item_expanded(state, &id, false),
+        Key::Up | Key::Down | Key::Home | Key::End => {
+            let target = match event.key {
+                Key::Up => index.saturating_sub(1),
+                Key::Down => (index + 1).min(ids.len().saturating_sub(1)),
+                Key::Home => 0,
+                Key::End => ids.len().saturating_sub(1),
+                _ => index,
+            };
+            if let Some(target_id) = ids.get(target) {
+                let key = conversation_item_key(state, target_id);
+                tx.focus(key.clone(), true);
+                tx.scroll_into_view_in("reader-scroll", key);
+            }
+            return true;
+        }
+        _ => return false,
+    }
+    let key = conversation_item_key(state, &id);
+    tx.focus(key.clone(), true);
+    tx.scroll_into_view_in("reader-scroll", key);
+    true
+}
+
+fn reader_compose_busy(state: &AppState) -> bool {
+    state.syncing || state.compose.is_some() || !state.pending_sends.is_empty()
+}
+
+fn select_for_actions(state: &AppState, theme: &Emc2Theme, mail: &Mail) -> El {
+    let busy = reader_compose_busy(state);
+    let id = mail.id.clone();
+    text("Select for actions")
+        .key(format!("conversation-select-{id}"))
+        .role("button")
+        .label(format!(
+            "Select message from {} for actions",
+            state.display_text(&mail.sender, Some(mail))
+        ))
+        .focusable(!busy)
+        .font(TextStyle::new(12.0, 500.0))
+        .color(if busy { theme.text_muted } else { theme.link })
+        .on_press(move |s: &mut AppState| {
+            if !busy {
+                s.select_conversation_mail(&id);
+            }
+        })
+}
+
+fn collapsed_message(
+    state: &AppState,
+    theme: &Emc2Theme,
+    mail: &Mail,
+    selected: bool,
+    conversation_ids: Vec<String>,
+    conversation_index: usize,
+) -> El {
     let id = mail.id.clone();
     let unread_marker = if mail.unread {
         el().size(8.0, 8.0)
@@ -894,24 +1004,30 @@ fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected:
             .color(theme.text_faint),
     );
 
-    row()
+    let expand_id = id.clone();
+    let key_ids = conversation_ids.clone();
+    let menu_id = id.clone();
+    let menu_return = format!("thread-collapsed-{id}");
+    let toggle = row()
         .key(format!("thread-collapsed-{id}"))
         .role("button")
         .label(format!(
             "Show message from {}",
             state.display_text(&mail.sender, Some(mail))
         ))
-        .w_full()
-        .h(38.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .gap(THREAD_COLUMN_GAP)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
-        .border_layout()
         .focusable(true)
         .hover(theme.hover)
         .on_press(move |s: &mut AppState| {
-            s.collapsed_thread_ids.remove(&id);
-            s.expanded_thread_ids.insert(id.clone());
+            s.collapsed_thread_ids.remove(&expand_id);
+            s.expanded_thread_ids.insert(expand_id.clone());
+        })
+        .on_key(move |s: &mut AppState, event, tx| {
+            conversation_item_key_handler(s, event, tx, &key_ids, conversation_index)
         })
         .child(
             el().size(THREAD_CHEVRON_WIDTH, 24.0).center().child(
@@ -942,7 +1058,58 @@ fn collapsed_message(state: &AppState, theme: &Emc2Theme, mail: &Mail, selected:
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(timestamp)
+        .child(timestamp);
+
+    let row_shell = row()
+        .key(format!("thread-row-{id}"))
+        .w_full()
+        .h(38.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.line_subtle)
+        .border_layout()
+        .on_secondary_press(move |s: &mut AppState, point, _tx| {
+            s.open_reader_menu(
+                &menu_id,
+                crate::state::MenuAnchor::Pointer {
+                    x: point.x,
+                    y: point.y,
+                    return_key: menu_return.clone(),
+                },
+            );
+        })
+        .child(toggle);
+    if selected {
+        row_shell
+    } else {
+        row_shell.child(select_for_actions(state, theme, mail))
+    }
+}
+
+fn conversation_gap_notes(
+    state: &AppState,
+    open_mail: &Mail,
+    conversation: &[&Mail],
+) -> Vec<String> {
+    let mut gaps = conversation_gaps(conversation);
+    let coverage = state
+        .sent_coverage
+        .iter()
+        .find(|coverage| coverage.account_id == open_mail.account_id);
+    if coverage.is_none() {
+        gaps.push("Sent evidence has not been imported.".into());
+    }
+    if let Some(coverage) = coverage {
+        if let Some(error) = &coverage.error {
+            gaps.push(error.clone());
+        }
+        if coverage.truncated {
+            gaps.push(format!(
+                "Sent evidence is limited to {} messages.",
+                coverage.bound
+            ));
+        }
+    }
+    gaps
 }
 
 fn conversation_summary(
@@ -975,8 +1142,9 @@ fn conversation_summary(
             .find(|account| account.id == open_mail.account_id)
             .is_some_and(|account| account.provider == Provider::Gmail);
     let error = state.conversation_expansion_errors.get(&open_mail.id);
-    let gaps = conversation_gaps(conversation);
-    if !multiple && !can_expand && error.is_none() && gaps.is_empty() {
+    let gaps = conversation_gap_notes(state, open_mail, conversation);
+    let coverage_notes = !gaps.is_empty() || !can_expand;
+    if !multiple && !can_expand && error.is_none() && !coverage_notes {
         return None;
     }
 
@@ -1068,14 +1236,68 @@ fn conversation_summary(
                 .wrap(),
         );
     }
-    for gap in gaps.into_iter().take(4) {
-        block = block.child(
-            text(state.display_text(&gap, Some(open_mail)))
-                .font(TextStyle::new(11.5, 400.0))
-                .color(theme.text_muted)
-                .wrap()
-                .pl(THREAD_CHEVRON_WIDTH),
+    if coverage_notes {
+        let notes_key = open_mail.id.clone();
+        let notes_open = state.conversation_notes_open.contains(&open_mail.id);
+        let mut disclosure = col().key("conversation-coverage").w_full().gap(3.0).child(
+            row()
+                .key("conversation-coverage-toggle")
+                .role("button")
+                .label("Why some messages may be missing")
+                .focusable(true)
+                .center_y()
+                .gap(4.0)
+                .on_press(move |s: &mut AppState| {
+                    if !s.conversation_notes_open.remove(&notes_key) {
+                        s.conversation_notes_open.insert(notes_key.clone());
+                    }
+                })
+                .child(
+                    icon(
+                        if notes_open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        11.0,
+                    )
+                    .color(theme.text_muted)
+                    .a11y_hidden(),
+                )
+                .child(
+                    text("Why some messages may be missing")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(theme.text_muted),
+                ),
         );
+        if notes_open {
+            for line in [
+                "Older or Sent messages may be missing. Local Inbox and bounded Sent history do not prove completeness.",
+                "IMAP history uses cached Message-ID references only. Remote thread expansion is unavailable.",
+            ]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, line)| (index == 0 || !can_expand).then_some(line))
+            {
+                disclosure = disclosure.child(
+                    text(format!("• {line}"))
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_muted)
+                        .wrap()
+                        .pl(THREAD_CHEVRON_WIDTH),
+                );
+            }
+            for gap in &gaps {
+                disclosure = disclosure.child(
+                    text(format!("• {}", state.display_text(gap, Some(open_mail))))
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_muted)
+                        .wrap()
+                        .pl(THREAD_CHEVRON_WIDTH),
+                );
+            }
+        }
+        block = block.child(disclosure);
     }
     Some(block)
 }
@@ -1105,6 +1327,7 @@ fn reader_paper_theme(theme: &Emc2Theme) -> Emc2Theme {
     paper
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expanded_message(
     state: &AppState,
     theme: &Emc2Theme,
@@ -1113,6 +1336,8 @@ fn expanded_message(
     selected: bool,
     collapsible: bool,
     indent_content: bool,
+    conversation_ids: Vec<String>,
+    conversation_index: usize,
 ) -> El {
     let mut article = col()
         .key(format!("thread-message-{}", mail.id))
@@ -1121,7 +1346,15 @@ fn expanded_message(
         .py(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.line)
         .border_layout();
-    article = article.child(message_header(state, theme, mail, selected, collapsible));
+    article = article.child(message_header(
+        state,
+        theme,
+        mail,
+        selected,
+        collapsible,
+        conversation_ids,
+        conversation_index,
+    ));
 
     let mut details = col().w_full().gap(12.0);
     if let Some(notices) = mail_notices(state, theme, mail, selected) {
@@ -1177,7 +1410,20 @@ fn expanded_message(
     } else {
         details = details.child(reply_strip(state, theme, kit, mail));
     }
-    article.child(indented_message_content(details, indent_content))
+    let menu_id = mail.id.clone();
+    let menu_return = format!("thread-collapse-{}", mail.id);
+    article
+        .on_secondary_press(move |s: &mut AppState, point, _tx| {
+            s.open_reader_menu(
+                &menu_id,
+                crate::state::MenuAnchor::Pointer {
+                    x: point.x,
+                    y: point.y,
+                    return_key: menu_return.clone(),
+                },
+            );
+        })
+        .child(indented_message_content(details, indent_content))
 }
 
 fn offer_coverage_lines(
@@ -2593,6 +2839,8 @@ fn message_header(
     mail: &Mail,
     selected: bool,
     collapsible: bool,
+    conversation_ids: Vec<String>,
+    conversation_index: usize,
 ) -> El {
     let id = mail.id.clone();
     let sender = state.display_text(&mail.sender, Some(mail));
@@ -2606,6 +2854,7 @@ fn message_header(
 
     let chevron: El = if collapsible {
         let toggle_id = id.clone();
+        let key_ids = conversation_ids.clone();
         row()
             .key(format!("thread-collapse-{id}"))
             .role("button")
@@ -2623,6 +2872,9 @@ fn message_header(
                 if selected {
                     s.collapsed_thread_ids.insert(toggle_id.clone());
                 }
+            })
+            .on_key(move |s: &mut AppState, event, tx| {
+                conversation_item_key_handler(s, event, tx, &key_ids, conversation_index)
             })
             .child(
                 icon(&icons::CHEVRON_DOWN, 14.0)
@@ -2644,6 +2896,8 @@ fn message_header(
     let mut timestamp = row().gap(6.0).center_y();
     if selected {
         timestamp = timestamp.child(selected_for_actions(theme));
+    } else {
+        timestamp = timestamp.child(select_for_actions(state, theme, mail));
     }
     timestamp = timestamp.child(
         text(short_date(mail.date, state.now_ms()))
@@ -5543,14 +5797,14 @@ mod tests {
         for key in [
             "footer-reply-work-001",
             "footer-forward-work-001",
-            "footer-reply-work-003",
-            "footer-forward-work-003",
-            "thread-collapse-work-003",
+            "thread-collapsed-work-002",
+            "thread-collapsed-work-003",
             "conversation-expand-toggle",
             "reader-message-more-work-001",
         ] {
             assert!(runtime.find(key).is_some(), "missing {key}");
         }
+        assert!(runtime.find("thread-collapse-work-003").is_none());
         assert!(runtime.find("reader-teach-work-001").is_none());
         let text = visible_text(&runtime);
         assert!(text.contains("Selected for actions"), "{text}");
@@ -5643,6 +5897,188 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("thread-collapse-work-001").is_some());
         assert!(!runtime.state.collapsed_thread_ids.contains("work-001"));
+    }
+
+    #[test]
+    fn nonselected_conversation_message_can_be_selected_for_actions() {
+        let mut runtime = runtime_with("work-001");
+        let (x, y) = runtime
+            .find("conversation-select-work-002")
+            .expect("non-selected conversation message exposes selection");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.open_mail_id.as_deref(), Some("work-002"));
+        assert_eq!(runtime.state.route, NavRoute::Mail(MailView::Sent));
+        assert!(runtime.state.search_applied.is_empty());
+        assert!(runtime.state.account_filter.is_none());
+        assert!(runtime.find("conversation-select-work-001").is_some());
+        let text = visible_text(&runtime);
+        assert!(text.contains("Selected for actions"), "{text}");
+    }
+
+    #[test]
+    fn conversation_rows_support_exact_expansion_and_navigation_keys() {
+        let mut runtime = runtime_with("work-001");
+        runtime.update(|_, tx| tx.focus("thread-collapsed-work-002", true));
+        runtime.frame(1.0 / 60.0);
+        runtime.key(rune::KeyEvent {
+            key: Key::Right,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.expanded_thread_ids.contains("work-002"));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("thread-collapse-work-002")
+        );
+
+        runtime.key(rune::KeyEvent {
+            key: Key::Down,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("thread-collapsed-work-003")
+        );
+
+        runtime.key(rune::KeyEvent {
+            key: Key::Right,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.expanded_thread_ids.contains("work-003"));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("thread-collapse-work-003")
+        );
+
+        runtime.key(rune::KeyEvent {
+            key: Key::Left,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.expanded_thread_ids.contains("work-003"));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("thread-collapsed-work-003")
+        );
+
+        runtime.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.expanded_thread_ids.contains("work-003"));
+    }
+
+    #[test]
+    fn conversation_coverage_disclosure_uses_exact_notes_without_local_caveat() {
+        let mut state = AppState::demo();
+        {
+            let mail = state
+                .messages
+                .iter_mut()
+                .find(|mail| mail.id == "work-003")
+                .expect("fixture mail");
+            mail.references
+                .as_mut()
+                .expect("fixture references")
+                .push("<missing@example.org>".into());
+        }
+        if let Some(coverage) = state
+            .sent_coverage
+            .iter_mut()
+            .find(|coverage| coverage.account_id == "acct-work")
+        {
+            coverage.truncated = true;
+        }
+        state.open_mail("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("conversation-coverage-toggle").is_some());
+        let closed = visible_text(&runtime);
+        assert!(
+            closed.contains("Why some messages may be missing"),
+            "{closed}"
+        );
+        assert!(
+            !closed.contains("Referenced message unavailable"),
+            "{closed}"
+        );
+
+        let (x, y) = runtime
+            .find("conversation-coverage-toggle")
+            .expect("coverage disclosure");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        let text = visible_text(&runtime);
+        assert!(
+            text.contains(
+                "Older or Sent messages may be missing. Local Inbox and bounded Sent history do not prove completeness."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Referenced message unavailable: <missing@example.org>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Sent evidence is limited to 500 messages."),
+            "{text}"
+        );
+        assert!(
+            !text.contains(
+                "Local evidence only. Inbox and bounded Sent imports do not prove conversation completeness."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("IMAP history uses cached"), "{text}");
+    }
+
+    #[test]
+    fn collapsed_conversation_row_secondary_click_scopes_menu_to_that_message() {
+        let mut runtime = runtime_with("work-001");
+        let (x, y) = runtime
+            .find("thread-collapsed-work-002")
+            .expect("collapsed row");
+        runtime.secondary_down(x, y);
+        runtime.secondary_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.menu_anchor.is_some());
+        let menu = runtime.state.dialog.as_ref().expect("reader menu dialog");
+        assert!(
+            matches!(menu, DialogKind::ReaderMoreMenu(mail_id) if mail_id == "work-002"),
+            "wrong menu target: {menu:?}"
+        );
+    }
+
+    #[test]
+    fn closing_or_changing_reader_resets_conversation_local_ui_state() {
+        let mut state = AppState::demo();
+        state.open_mail("work-001");
+        state.expanded_thread_ids.insert("work-002".into());
+        state.collapsed_thread_ids.insert("work-001".into());
+        state.expanded_quote_ids.insert("work-001".into());
+        state.conversation_notes_open.insert("work-001".into());
+        state
+            .conversation_expansion_errors
+            .insert("work-001".into(), "error".into());
+        state.close_reader();
+        assert!(state.expanded_thread_ids.is_empty());
+        assert!(state.collapsed_thread_ids.is_empty());
+        assert!(state.expanded_quote_ids.is_empty());
+        assert!(state.conversation_notes_open.is_empty());
+        assert!(state.conversation_expansion_errors.is_empty());
+
+        state.open_mail("work-001");
+        state.expanded_thread_ids.insert("work-002".into());
+        state.conversation_notes_open.insert("work-001".into());
+        state.open_mail("work-003");
+        assert!(!state.expanded_thread_ids.contains("work-002"));
+        assert!(state.conversation_notes_open.is_empty());
     }
 
     #[test]

@@ -1248,6 +1248,7 @@ fn apply_snapshot(state: &mut AppState, snapshot: StateSnapshot) {
     state.commitments = snapshot.commitments;
     state.projects = snapshot.projects;
     state.decisions = snapshot.decisions;
+    state.sent_coverage = snapshot.sent_coverage;
     state.calendar_events = snapshot.calendar_events;
     state.availability_settings = snapshot.availability_settings;
     state.calendar_offers = snapshot.calendar_offers;

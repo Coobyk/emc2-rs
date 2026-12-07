@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Conversation interaction now matches the Electron reader more closely: opening a conversation expands only the selected message by default, every other message exposes Select for actions and a message-scoped context menu, conversation rows support Enter/Left/Right/Up/Down/Home/End expand/collapse/focus behavior, and missing-message coverage is hidden behind the original disclosure with exact older/Sent, IMAP-reference and sent-import limitation notes.
+
 - Gmail conversations can now load their full provider thread from the reader. Expansion uses the bounded Gmail thread/message identity checks, preserves local category/relevance/reason/archive/snooze/pin/handled state, stores returned messages and cached attachments encrypted, and keeps cached mail available with the original inline failure notice when provider expansion cannot complete.
 
 - Draft attachment validation now matches the Electron schema: safe filename/MIME metadata, canonical inline base64 up to 512 KiB per file and 1 MiB total, hyphenated UUID stored references, per-file 25 MiB stored size, 20 attachments and 25 MiB total. Forward preparation covers both encrypted cached inline bytes and completed stored upload references.

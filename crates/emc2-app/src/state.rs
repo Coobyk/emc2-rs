@@ -10,10 +10,11 @@ use emc2_core::{
     MailHandled, MailHandledBy, MailMailbox, MailPrivacyInput, McpSettings, OutboxState,
     OutboxStatus, PrivacyAccount, PrivacyWords, Project, ProjectDecision, Provider,
     RecentRecipient, Rule, RuleCondition, SavedContact, SavedView, SavedViewDefinition,
-    SavedViewKind, SavedViewSort, SyntheticDataset, apply_privacy_words, blank_event_fields,
-    collect_mail_private_names, compile_mail_search, compose_markup, embedded_attachment,
-    event_fields, event_input, image_source, inbox_tab, learned_owner_names, meeting_fields,
-    move_event_start, parse_mail_content, redact_private_text, scoped_message_names,
+    SavedViewKind, SavedViewSort, SentCoverage, SyntheticDataset, apply_privacy_words,
+    blank_event_fields, collect_mail_private_names, compile_mail_search, compose_markup,
+    embedded_attachment, event_fields, event_input, image_source, inbox_tab, learned_owner_names,
+    meeting_fields, move_event_start, parse_mail_content, redact_private_text,
+    scoped_message_names,
 };
 use rune::{Image, ImageCache, Key, Mods, TextEdit};
 
@@ -1983,6 +1984,8 @@ pub struct AppState {
     pub commitments: Vec<Commitment>,
     pub projects: Vec<Project>,
     pub decisions: Vec<ProjectDecision>,
+    pub sent_coverage: Vec<SentCoverage>,
+    pub conversation_notes_open: BTreeSet<String>,
     pub calendar_events: Vec<CalendarEvent>,
     pub availability_settings: Option<emc2_core::AvailabilitySettings>,
     pub calendar_offers: Vec<emc2_core::CalendarOffer>,
@@ -2156,6 +2159,7 @@ impl AppState {
         state.commitments = dataset.workspace.commitments;
         state.projects = dataset.workspace.projects;
         state.decisions = dataset.workspace.decisions;
+        state.sent_coverage = dataset.workspace.coverage;
         state.proposals = dataset.workspace.proposals;
         state.calendar_events = dataset.calendar_events;
         state.contacts = dataset.contacts;
@@ -2217,6 +2221,8 @@ impl AppState {
             commitments: Vec::new(),
             projects: Vec::new(),
             decisions: Vec::new(),
+            sent_coverage: Vec::new(),
+            conversation_notes_open: BTreeSet::new(),
             calendar_events: Vec::new(),
             availability_settings: None,
             calendar_offers: Vec::new(),
@@ -4240,10 +4246,14 @@ impl AppState {
         let opened_id = self.messages[index].id.clone();
         let conversation_ids: BTreeSet<String> =
             conversation.iter().map(|mail| mail.id.clone()).collect();
-        let latest_id = conversation
-            .last()
-            .map(|mail| mail.id.clone())
-            .unwrap_or_else(|| opened_id.clone());
+        let changing_reader = self.open_mail_id.as_deref() != Some(opened_id.as_str());
+        if changing_reader {
+            self.expanded_thread_ids.clear();
+            self.collapsed_thread_ids.clear();
+            self.expanded_quote_ids.clear();
+            self.conversation_notes_open.clear();
+            self.conversation_expansion_errors.clear();
+        }
         let mutation_busy = self.mail_mutation_busy(id);
         let mut marked_read = false;
         if self.messages[index].unread && !mutation_busy {
@@ -4257,10 +4267,41 @@ impl AppState {
         self.cursor_mail_id = Some(id.to_string());
         self.expanded_thread_ids
             .retain(|expanded| !conversation_ids.contains(expanded));
-        self.expanded_thread_ids.insert(latest_id);
         self.collapsed_thread_ids
             .retain(|collapsed| !conversation_ids.contains(collapsed));
         self.request_open_remote_images();
+    }
+
+    pub fn select_conversation_mail(&mut self, id: &str) {
+        let Some(mail) = self.messages.iter().find(|mail| mail.id == id).cloned() else {
+            return;
+        };
+        self.route = NavRoute::Mail(if mail.direction == Some(MailDirection::Sent) {
+            MailView::Sent
+        } else if mail.archived {
+            MailView::Archive
+        } else if mail
+            .snoozed_until
+            .is_some_and(|until| until > self.now_ms())
+        {
+            MailView::Snoozed
+        } else if mail.handled.is_some() {
+            MailView::Handled
+        } else {
+            MailView::Inbox
+        });
+        self.inbox_tab = inbox_tab(&mail, &self.rules);
+        self.account_filter = None;
+        self.label_filter = None;
+        self.read_filter = ReadFilter::All;
+        self.relevance_filter = RelevanceFilter::All;
+        self.search_applied.clear();
+        self.search_seen_text.clear();
+        self.search_edit.replace_text("");
+        self.search_invalid = None;
+        self.search_typos = false;
+        self.search_pending = false;
+        self.open_mail(id);
     }
 
     pub fn toggle_reader_paper(&mut self, mail_id: &str) {
@@ -4273,6 +4314,11 @@ impl AppState {
 
     pub fn close_reader(&mut self) {
         self.open_mail_id = None;
+        self.expanded_thread_ids.clear();
+        self.collapsed_thread_ids.clear();
+        self.expanded_quote_ids.clear();
+        self.conversation_notes_open.clear();
+        self.conversation_expansion_errors.clear();
     }
 
     pub fn select_next_mail(&mut self) {
