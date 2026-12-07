@@ -3779,7 +3779,13 @@ fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme,
 }
 
 fn finish_context_menu_action(s: &mut AppState, mail_id: &str) {
-    if matches!(&s.dialog, Some(DialogKind::ReaderMoreMenu(current)) if current == mail_id) {
+    let same_menu = matches!(
+        &s.dialog,
+        Some(DialogKind::ReaderMoreMenu(current))
+            if current == mail_id
+                || current.strip_suffix("\u{1f}overflow") == Some(mail_id)
+    );
+    if same_menu {
         close_dialog(s);
     } else if !matches!(s.dialog, Some(DialogKind::Snooze(_))) {
         s.clear_menu_state();
@@ -3929,6 +3935,193 @@ fn canonical_menu_rows(
     (rows, item_keys)
 }
 
+fn reader_overflow_action(
+    label: String,
+    glyph: &'static rune::Icon,
+    key: String,
+    disabled_reason: Option<String>,
+    state: &AppState,
+    style: (&Emc2Theme, &Kit),
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let (theme, kit) = style;
+    let disabled = disabled_reason.is_some();
+    let focus_key = key.clone();
+    let hover_key = key.clone();
+    let hovered = !disabled && state.menu_hover_key.as_deref() == Some(key.as_str());
+    let label_color = if disabled {
+        theme.text_faint
+    } else {
+        theme.text
+    };
+    let mut item = row()
+        .key(key)
+        .role("menuitem")
+        .label(label.clone())
+        .focusable(!disabled)
+        .disabled(disabled)
+        .hit()
+        .w_full()
+        .h(32.0)
+        .px(8.0)
+        .center_y()
+        .gap(10.0)
+        .radius(RADIUS_CONTROL)
+        .fill(if hovered {
+            theme.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(rune::icon(glyph, 20.0).color(label_color).a11y_hidden())
+        .child(
+            text(label)
+                .font(TextStyle::new(theme.scaled(13.0), kit.ty.ui.weight))
+                .color(label_color)
+                .grow(1.0)
+                .shrink(),
+        );
+    if let Some(reason) = disabled_reason {
+        item = item.description(reason);
+    }
+    item.on_hover_change(move |s: &mut AppState, inside, _| {
+        if inside {
+            s.menu_hover_key = Some(hover_key.clone());
+        } else if s.menu_hover_key.as_deref() == Some(hover_key.as_str()) {
+            s.menu_hover_key = None;
+        }
+    })
+    .on_focus_change(move |s: &mut AppState, focused, _| {
+        if focused {
+            s.menu_focus_key = Some(focus_key.clone());
+        }
+    })
+    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        if disabled {
+            return;
+        }
+        let return_key = match &s.menu_anchor {
+            Some(MenuAnchor::Trigger(key)) => Some(key.clone()),
+            Some(MenuAnchor::Pointer { return_key, .. }) => Some(return_key.clone()),
+            None => None,
+        };
+        action(s);
+        if s.dialog.is_none()
+            && let Some(key) = return_key
+        {
+            tx.return_focus(key, false);
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ReaderOverflowAction {
+    Mail(MailActionKind),
+    Paper,
+}
+
+fn reader_overflow_rows(
+    mail_id: &str,
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+) -> (Vec<El>, Vec<String>) {
+    let mail = state
+        .messages
+        .iter()
+        .find(|mail| mail.id == mail_id)
+        .cloned();
+    let pinned = mail.as_ref().and_then(|mail| mail.pinned).unwrap_or(false);
+    let mut entries: Vec<(ReaderOverflowAction, String)> = vec![
+        (
+            ReaderOverflowAction::Mail(MailActionKind::Read),
+            "Mark as read".into(),
+        ),
+        (
+            ReaderOverflowAction::Mail(MailActionKind::Unread),
+            "Mark as unread".into(),
+        ),
+        (
+            ReaderOverflowAction::Mail(MailActionKind::Pin),
+            if pinned { "Unpin email" } else { "Pin email" }.into(),
+        ),
+        (
+            ReaderOverflowAction::Mail(MailActionKind::Track),
+            "Track work".into(),
+        ),
+        (
+            ReaderOverflowAction::Mail(MailActionKind::Meeting),
+            "Schedule meeting".into(),
+        ),
+    ];
+    if theme.is_dark {
+        entries.push((ReaderOverflowAction::Paper, "Light background".into()));
+    }
+
+    let mut rows = Vec::new();
+    let mut item_keys = Vec::new();
+    let mut previous_group = 0usize;
+    for (overflow_action, label) in entries {
+        let group = match overflow_action {
+            ReaderOverflowAction::Mail(MailActionKind::Read)
+            | ReaderOverflowAction::Mail(MailActionKind::Unread)
+            | ReaderOverflowAction::Mail(MailActionKind::Pin) => 0,
+            ReaderOverflowAction::Mail(MailActionKind::Track)
+            | ReaderOverflowAction::Mail(MailActionKind::Meeting) => 1,
+            ReaderOverflowAction::Paper => 2,
+            ReaderOverflowAction::Mail(_) => 1,
+        };
+        if !rows.is_empty() && group != previous_group {
+            rows.push(
+                col()
+                    .key(format!("reader-overflow-separator-{group}"))
+                    .w_full()
+                    .h(5.0)
+                    .pt(4.0)
+                    .child(el().w_full().h(1.0).fill(theme.line)),
+            );
+        }
+        previous_group = group;
+        let (kind, item_key) = match overflow_action {
+            ReaderOverflowAction::Mail(kind) => (Some(kind), format!("menu-{}", kind.id())),
+            ReaderOverflowAction::Paper => (None, "menu-paper".to_string()),
+        };
+        let reason = kind.and_then(|kind| action_disabled(state, mail.as_ref(), kind));
+        let enabled = reason.is_none();
+        let id = mail_id.to_string();
+        let glyph = match overflow_action {
+            ReaderOverflowAction::Mail(MailActionKind::Read) => &icons::CHECK,
+            ReaderOverflowAction::Mail(MailActionKind::Unread) => &icons::MAIL,
+            ReaderOverflowAction::Mail(MailActionKind::Pin) => &icons::PIN,
+            ReaderOverflowAction::Mail(MailActionKind::Track) => &icons::TASK_SQUARE,
+            ReaderOverflowAction::Mail(MailActionKind::Meeting) => &icons::CALENDAR,
+            ReaderOverflowAction::Paper => &icons::SUN,
+            ReaderOverflowAction::Mail(_) => &icons::MORE,
+        };
+        rows.push(reader_overflow_action(
+            label,
+            glyph,
+            item_key.clone(),
+            reason,
+            state,
+            (theme, kit),
+            move |s: &mut AppState| match overflow_action {
+                ReaderOverflowAction::Mail(kind) => {
+                    execute_mail_action(s, kind, &id);
+                    finish_context_menu_action(s, &id);
+                }
+                ReaderOverflowAction::Paper => {
+                    s.toggle_reader_paper(&id);
+                    close_dialog(s);
+                }
+            },
+        ));
+        if enabled {
+            item_keys.push(item_key);
+        }
+    }
+    (rows, item_keys)
+}
+
 fn reader_more_menu(
     raw_target: &str,
     state: &AppState,
@@ -3939,11 +4132,25 @@ fn reader_more_menu(
     if let Some(mail_id) = raw_target.strip_suffix("\u{1f}trash-confirm") {
         return trash_confirmation_dialog(mail_id, state, theme, kit);
     }
-    let (rows, item_keys) = canonical_menu_rows(raw_target, state, theme, kit);
+    let overflow_target = raw_target.strip_suffix("\u{1f}overflow");
+    let mail_id = overflow_target.unwrap_or(raw_target);
+    let overflow = overflow_target.is_some();
+    let (rows, item_keys) = if overflow {
+        reader_overflow_rows(mail_id, state, theme, kit)
+    } else {
+        canonical_menu_rows(mail_id, state, theme, kit)
+    };
+    let row_count = rows.len();
     let body = col().key("reader-more-menu-body").w_full().children(rows);
-    let estimated_height = ((item_keys.len() as f32 * 36.0) + 10.0)
+    let row_height = if overflow { 32.0 } else { 36.0 };
+    let estimated_height = ((row_count as f32 * row_height) + 10.0)
         .min(viewport_size.1 - 16.0)
         .max(46.0);
+    let width = if overflow {
+        208.0
+    } else {
+        (viewport_size.0 - 16.0).clamp(200.0, 300.0)
+    };
     context_menu_frame(
         "reader-more-menu",
         "Email actions",
@@ -3951,16 +4158,10 @@ fn reader_more_menu(
         state,
         body,
         item_keys,
-        (
-            (
-                (viewport_size.0 - 16.0).clamp(200.0, 300.0),
-                estimated_height,
-            ),
-            viewport_size,
-        ),
+        ((width, estimated_height), viewport_size),
     )
 }
-fn track_as_commitment(s: &mut AppState, mail_id: &str) {
+pub(crate) fn track_as_commitment(s: &mut AppState, mail_id: &str) {
     let Some(mail) = s.messages.iter().find(|mail| mail.id == mail_id).cloned() else {
         return;
     };
@@ -5443,6 +5644,70 @@ mod tests {
         ] {
             assert!(has_key(&rt, key), "missing {key}");
         }
+    }
+
+    #[test]
+    fn reader_overflow_contains_only_secondary_actions_and_dark_paper_toggle() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+            "{mail_id}\u{1f}overflow"
+        )));
+        let rt = runtime(state);
+        for key in [
+            "menu-read",
+            "menu-unread",
+            "menu-pin",
+            "menu-track",
+            "menu-meeting",
+            "menu-paper",
+        ] {
+            assert!(has_key(&rt, key), "missing {key}");
+        }
+        for key in ["menu-open", "menu-reply", "menu-archive", "menu-teach"] {
+            assert!(!has_key(&rt, key), "unexpected {key}");
+        }
+    }
+
+    #[test]
+    fn reader_overflow_action_closes_after_applying_pin() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+            "{mail_id}\u{1f}overflow"
+        )));
+        let mut rt = runtime(state);
+        click(&mut rt, "menu-pin");
+        assert!(rt.state.dialog.is_none());
+        assert_eq!(
+            rt.state
+                .messages
+                .iter()
+                .find(|mail| mail.id == mail_id)
+                .and_then(|mail| mail.pinned),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn reader_overflow_paper_toggle_closes_and_is_dark_scheme_only() {
+        let mut state = AppState::demo();
+        let mail_id = state.messages[0].id.clone();
+        state.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+            "{mail_id}\u{1f}overflow"
+        )));
+        let mut rt = runtime(state);
+        click(&mut rt, "menu-paper");
+        assert!(rt.state.dialog.is_none());
+        assert_eq!(rt.state.reader_paper_for.as_deref(), Some(mail_id.as_str()));
+
+        let mut state = AppState::demo();
+        state.theme.appearance = AppearanceMode::Light;
+        state.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+            "{mail_id}\u{1f}overflow"
+        )));
+        let rt = runtime(state);
+        assert!(!has_key(&rt, "menu-paper"));
     }
 
     #[test]

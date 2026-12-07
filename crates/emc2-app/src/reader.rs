@@ -14,11 +14,12 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, TextInput};
 
 use crate::compose;
+use crate::dialogs::track_as_commitment;
 use crate::icons;
 use crate::state::{
     AppState, BackendCommand, DialogKind, MailView, NavRoute, ReaderToolbarMode, embedded_image_key,
 };
-use crate::theme::{Emc2Theme, RADIUS_CONTROL, READER_MEASURE};
+use crate::theme::{Emc2Theme, RADIUS_CONTROL, READER_MEASURE, hex, mix_srgb};
 
 const THREAD_CHEVRON_WIDTH: f32 = 24.0;
 const THREAD_AVATAR_WIDTH: f32 = 36.0;
@@ -242,81 +243,141 @@ fn reader_action_groups(
     labelled: bool,
 ) -> (El, El) {
     let id = mail.id.clone();
-    let mut left = row().center_y().gap(3.0);
+    let sent = mail.direction == Some(MailDirection::Sent);
+    let mutation_busy = state
+        .pending_commands
+        .iter()
+        .any(|command| matches!(command, BackendCommand::SaveMail(saved) if saved.id == mail.id));
+    let syncing = state.syncing;
+    let compose_busy = state.pending_commands.iter().any(|command| {
+        matches!(
+            command,
+            BackendCommand::SaveDraft(_)
+                | BackendCommand::SaveDraftChecked { .. }
+                | BackendCommand::DeleteDraft(_)
+                | BackendCommand::DeleteDraftChecked { .. }
+                | BackendCommand::SendMail { .. }
+        )
+    });
+    let snoozed = mail
+        .snoozed_until
+        .is_some_and(|until| until > state.now_ms());
 
+    let mut leading = Vec::new();
+    leading.push(
+        toolbar_button_control(
+            theme,
+            &icons::ARROW_LEFT,
+            "reader-back",
+            "Back",
+            ToolbarButtonStyle {
+                labelled,
+                disabled: false,
+                pressed: false,
+            },
+            |s: &mut AppState| s.close_reader(),
+        )
+        .mr(6.0),
+    );
+
+    let mut triage = Vec::new();
     if mail.archived {
         let action_id = id.clone();
-        left = left.child(toolbar_button(
+        triage.push(toolbar_button_control(
             theme,
             &icons::INBOX,
             "reader-inbox",
             "Move to Inbox",
-            labelled,
+            ToolbarButtonStyle {
+                labelled,
+                disabled: mutation_busy || syncing || sent,
+                pressed: false,
+            },
             move |s: &mut AppState| s.restore_mail_to_inbox(&action_id),
         ));
     } else {
         let action_id = id.clone();
-        left = left.child(toolbar_caption_button(
+        triage.push(toolbar_button_control(
             theme,
             &icons::ARCHIVE,
             "reader-archive",
             "Archive",
+            ToolbarButtonStyle {
+                labelled,
+                disabled: mutation_busy || syncing || sent,
+                pressed: false,
+            },
             move |s: &mut AppState| s.archive_mail(&action_id),
         ));
     }
-
     if mail.handled.is_some() {
         let action_id = id.clone();
-        left = left.child(toolbar_button(
+        triage.push(toolbar_button_control(
             theme,
             &icons::INBOX,
             "reader-handled",
             "Return to inbox",
-            labelled,
+            ToolbarButtonStyle {
+                labelled,
+                disabled: mutation_busy,
+                pressed: false,
+            },
             move |s: &mut AppState| unhandle_mail(s, &action_id),
         ));
     } else {
         let action_id = id.clone();
-        left = left.child(toolbar_caption_button(
+        triage.push(toolbar_button_control(
             theme,
             &icons::HANDLED,
             "reader-handled",
-            "Done",
+            "Mark handled",
+            ToolbarButtonStyle {
+                labelled,
+                disabled: mutation_busy || mail.archived || sent,
+                pressed: false,
+            },
             move |s: &mut AppState| s.mark_handled(&action_id),
         ));
     }
-
     let trash_id = id.clone();
-    left = left.child(toolbar_button(
+    triage.push(toolbar_button_control(
         theme,
         &icons::TRASH,
         "reader-trash",
-        "Trash",
-        labelled,
+        "Move to Trash",
+        ToolbarButtonStyle {
+            labelled,
+            disabled: mutation_busy || syncing,
+            pressed: false,
+        },
         move |s: &mut AppState| s.move_to_trash(&trash_id),
     ));
-
-    if mail
-        .snoozed_until
-        .is_some_and(|until| until > state.now_ms())
-    {
+    if snoozed {
         let action_id = id.clone();
-        left = left.child(toolbar_button(
+        triage.push(toolbar_button_control(
             theme,
             &icons::INBOX,
             "reader-snooze",
             "Return to inbox",
-            labelled,
+            ToolbarButtonStyle {
+                labelled,
+                disabled: mutation_busy || syncing,
+                pressed: false,
+            },
             move |s: &mut AppState| unsnooze_mail(s, &action_id),
         ));
     } else {
         let action_id = id.clone();
-        left = left.child(toolbar_button(
+        triage.push(toolbar_button_control(
             theme,
             &icons::SNOOZED,
             "reader-snooze",
             "Snooze",
-            labelled,
+            ToolbarButtonStyle {
+                labelled,
+                disabled: mutation_busy || syncing || mail.archived || sent,
+                pressed: false,
+            },
             move |s: &mut AppState| {
                 s.open_snooze_menu(
                     &action_id,
@@ -325,146 +386,311 @@ fn reader_action_groups(
             },
         ));
     }
-
-    let read_id = id.clone();
-    let unread = mail.unread;
-    let read_label = if unread {
-        "Mark as read"
-    } else {
-        "Mark as unread"
-    };
-    left = left.child(toolbar_caption_button(
+    leading.push(reader_tool_group(
         theme,
-        &icons::UNREAD,
-        "reader-read-toggle",
-        read_label,
-        move |s: &mut AppState| s.set_mail_unread(&read_id, !unread),
+        "reader-triage-group",
+        triage,
+        false,
     ));
 
     let reply_id = id.clone();
-    left = left.child(toolbar_button(
+    leading.push(reader_tool_group(
         theme,
-        &icons::REPLY,
-        "reader-reply",
-        "Reply",
-        labelled,
-        move |s: &mut AppState| s.open_reply(&reply_id, false, true),
-    ));
-    let more_id = id.clone();
-    left = left.child(toolbar_button(
-        theme,
-        &icons::MORE,
-        "reader-more",
-        "More email actions",
-        labelled,
-        move |s: &mut AppState| {
-            s.open_reader_menu(
-                &more_id,
-                crate::state::MenuAnchor::Trigger("reader-more".into()),
-            )
-        },
+        "reader-reply-group",
+        vec![toolbar_button_control(
+            theme,
+            &icons::REPLY,
+            "reader-reply",
+            "Reply",
+            ToolbarButtonStyle {
+                labelled,
+                disabled: compose_busy,
+                pressed: false,
+            },
+            move |s: &mut AppState| s.open_reply(&reply_id, false, true),
+        )],
+        true,
     ));
 
+    if labelled {
+        let read_id = id.clone();
+        let unread_id = id.clone();
+        let pin_id = id.clone();
+        leading.push(reader_tool_group(
+            theme,
+            "reader-read-group",
+            vec![
+                toolbar_button_control(
+                    theme,
+                    &icons::CHECK,
+                    "reader-read",
+                    "Mark as read",
+                    ToolbarButtonStyle {
+                        labelled,
+                        disabled: mutation_busy || sent || !mail.unread,
+                        pressed: false,
+                    },
+                    move |s: &mut AppState| s.set_mail_unread(&read_id, false),
+                ),
+                toolbar_button_control(
+                    theme,
+                    &icons::MAIL,
+                    "reader-unread",
+                    "Mark as unread",
+                    ToolbarButtonStyle {
+                        labelled,
+                        disabled: mutation_busy || syncing || sent || mail.unread,
+                        pressed: false,
+                    },
+                    move |s: &mut AppState| s.set_mail_unread(&unread_id, true),
+                ),
+                toolbar_button_control(
+                    theme,
+                    &icons::PIN,
+                    "reader-pin",
+                    if mail.pinned.unwrap_or(false) {
+                        "Unpin email"
+                    } else {
+                        "Pin email"
+                    },
+                    ToolbarButtonStyle {
+                        labelled,
+                        disabled: mutation_busy,
+                        pressed: false,
+                    },
+                    move |s: &mut AppState| s.toggle_pin(&pin_id),
+                ),
+            ],
+            true,
+        ));
+        let track_id = id.clone();
+        let meeting_id = id.clone();
+        leading.push(reader_tool_group(
+            theme,
+            "reader-work-group",
+            vec![
+                toolbar_button_control(
+                    theme,
+                    &icons::TASK_SQUARE,
+                    "reader-track",
+                    "Track work",
+                    ToolbarButtonStyle {
+                        labelled,
+                        disabled: compose_busy,
+                        pressed: false,
+                    },
+                    move |s: &mut AppState| track_as_commitment(s, &track_id),
+                ),
+                toolbar_button_control(
+                    theme,
+                    &icons::CALENDAR,
+                    "reader-meeting",
+                    "Schedule meeting",
+                    ToolbarButtonStyle {
+                        labelled,
+                        disabled: compose_busy,
+                        pressed: false,
+                    },
+                    move |s: &mut AppState| s.open_meeting_dialog(&meeting_id),
+                ),
+            ],
+            true,
+        ));
+        if theme.is_dark {
+            let paper_id = id.clone();
+            let paper = state.reader_paper_for.as_deref() == Some(id.as_str());
+            leading.push(reader_tool_group(
+                theme,
+                "reader-paper-group",
+                vec![toolbar_button_control(
+                    theme,
+                    &icons::SUN,
+                    "reader-paper",
+                    "Light background",
+                    ToolbarButtonStyle {
+                        labelled,
+                        disabled: false,
+                        pressed: paper,
+                    },
+                    move |s: &mut AppState| s.toggle_reader_paper(&paper_id),
+                )],
+                true,
+            ));
+        }
+    } else {
+        let more_id = id.clone();
+        let more_open = matches!(
+            &state.dialog,
+            Some(DialogKind::ReaderMoreMenu(current))
+                if current == &id || current == &format!("{id}\u{1f}overflow")
+        );
+        leading.push(toolbar_button_control(
+            theme,
+            &icons::MORE,
+            "reader-more",
+            "More email actions",
+            ToolbarButtonStyle {
+                labelled,
+                disabled: false,
+                pressed: more_open,
+            },
+            move |s: &mut AppState| {
+                s.dialog = Some(DialogKind::ReaderMoreMenu(format!(
+                    "{more_id}\u{1f}overflow"
+                )));
+                s.menu_anchor = Some(crate::state::MenuAnchor::Trigger("reader-more".into()));
+                s.menu_focus_key = None;
+                s.menu_hover_key = None;
+                s.menu_viewport_size = None;
+                s.menu_panel_size = None;
+                s.menu_anchor_point = None;
+            },
+        ));
+    }
+
+    let left = row()
+        .key("reader-action-groups")
+        .center_y()
+        .gap(2.0)
+        .children(leading);
+
     let mut right = row().center_y().gap(3.0);
-    right = right.child(toolbar_button(
+    right = right.child(reader_tool_group(
         theme,
-        &icons::CHEVRON_UP,
-        "reader-previous",
-        "Previous",
+        "reader-navigation",
+        vec![
+            toolbar_button_control(
+                theme,
+                &icons::CHEVRON_UP,
+                "reader-previous",
+                "Previous email",
+                ToolbarButtonStyle {
+                    labelled: false,
+                    disabled: false,
+                    pressed: false,
+                },
+                {
+                    let id = id.clone();
+                    move |s: &mut AppState| open_adjacent(s, &id, false)
+                },
+            ),
+            toolbar_button_control(
+                theme,
+                &icons::CHEVRON_DOWN,
+                "reader-next",
+                "Next email",
+                ToolbarButtonStyle {
+                    labelled: false,
+                    disabled: false,
+                    pressed: false,
+                },
+                {
+                    let id = id.clone();
+                    move |s: &mut AppState| open_adjacent(s, &id, true)
+                },
+            ),
+        ],
         false,
-        {
-            let id = id.clone();
-            move |s: &mut AppState| open_adjacent(s, &id, false)
-        },
     ));
-    right = right.child(toolbar_button(
-        theme,
-        &icons::CHEVRON_DOWN,
-        "reader-next",
-        "Next",
-        false,
-        {
-            let id = id.clone();
-            move |s: &mut AppState| open_adjacent(s, &id, true)
-        },
-    ));
-    right = right.child(toolbar_button(
-        theme,
-        &icons::CLOSE,
-        "reader-close",
-        "Close",
-        false,
-        |s: &mut AppState| s.close_reader(),
-    ));
+    right = right.child(reader_close_hint(theme));
     (left, right)
 }
 
-fn toolbar_button(
+fn reader_tool_group(
     theme: &Emc2Theme,
-    glyph: &'static rune::Icon,
     key: &'static str,
-    label: &'static str,
-    labelled: bool,
-    action: impl Fn(&mut AppState) + 'static,
+    children: Vec<El>,
+    separated: bool,
 ) -> El {
-    if labelled {
-        return row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .h(30.0)
-            .px(7.0)
-            .gap(0.0)
-            .center_y()
-            .radius(RADIUS_CONTROL)
-            .hover(theme.hover)
-            .on_press(action)
-            .child(icon(glyph, 20.0).color(theme.text_secondary).a11y_hidden())
-            .child(
-                text(label)
-                    .font(TextStyle::new(theme.scaled(11.0), 400.0))
-                    .color(theme.text_secondary)
-                    .a11y_hidden(),
-            );
+    let group = row().key(key).center_y().gap(2.0).children(children);
+    if separated {
+        group
+            .ml(8.0)
+            .pl(8.0)
+            .border_sides([0.0, 0.0, 0.0, 1.0], theme.line)
+            .border_layout()
+    } else {
+        group
     }
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .size(30.0, 30.0)
-        .center()
-        .radius(RADIUS_CONTROL)
-        .hover(theme.hover)
-        .on_press(action)
-        .child(icon(glyph, 20.0).color(theme.text_secondary).a11y_hidden())
 }
 
-fn toolbar_caption_button(
+#[derive(Clone, Copy, Default)]
+struct ToolbarButtonStyle {
+    labelled: bool,
+    disabled: bool,
+    pressed: bool,
+}
+
+fn toolbar_button_control(
     theme: &Emc2Theme,
     glyph: &'static rune::Icon,
     key: &'static str,
     label: &'static str,
+    style: ToolbarButtonStyle,
     action: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    row()
+    let labelled = style.labelled;
+    let disabled = style.disabled;
+    let pressed = style.pressed;
+    let ink = if disabled {
+        theme.disabled_ink
+    } else if pressed {
+        theme.text
+    } else {
+        theme.text_secondary
+    };
+    let mut button = row()
         .key(key)
         .role("button")
         .label(label)
+        .focusable(!disabled)
+        .disabled(disabled)
+        .center_y()
+        .radius(RADIUS_CONTROL);
+    button = if labelled {
+        button.h(32.0).px(7.0).gap(0.0)
+    } else {
+        button.size(32.0, 32.0).center()
+    };
+    if pressed {
+        button = button.fill(theme.selected);
+    }
+    if !disabled {
+        button = button.hover(theme.hover).on_press(action);
+    }
+    button = button.child(icon(glyph, 20.0).color(ink).a11y_hidden());
+    if labelled {
+        button = button.child(
+            text(label)
+                .font(TextStyle::new(theme.scaled(11.0), 400.0))
+                .color(ink)
+                .a11y_hidden(),
+        );
+    }
+    button
+}
+
+fn reader_close_hint(theme: &Emc2Theme) -> El {
+    row()
+        .key("reader-close")
+        .role("button")
+        .label("Close email")
         .focusable(true)
         .h(32.0)
-        .px(8.0)
-        .gap(5.0)
+        .px(6.0)
+        .gap(6.0)
         .center_y()
         .radius(RADIUS_CONTROL)
         .hover(theme.hover)
-        .on_press(action)
-        .child(icon(glyph, 20.0).color(theme.text_secondary).a11y_hidden())
+        .on_press(|s: &mut AppState| s.close_reader())
         .child(
-            text(label)
-                .font(TextStyle::new(theme.scaled(11.0), 400.0))
-                .color(theme.text_secondary)
+            text("Esc")
+                .font(TextStyle::new(theme.scaled(12.0), 400.0))
+                .color(theme.text_muted),
+        )
+        .child(
+            icon(&icons::CLOSE, 16.0)
+                .color(theme.text_muted)
                 .a11y_hidden(),
         )
 }
@@ -821,6 +1047,31 @@ fn conversation_summary(
     block
 }
 
+fn reader_paper_theme(theme: &Emc2Theme) -> Emc2Theme {
+    let mut paper = *theme;
+    paper.surface = hex("#f4f4f5");
+    paper.raised = hex("#ffffff");
+    paper.text = hex("#111113");
+    paper.text_body = hex("#26262b");
+    paper.text_secondary = hex("#4a4a52");
+    paper.text_muted = hex("#5c5c64");
+    paper.text_faint = hex("#696972");
+    paper.hover = Color::BLACK.alpha(0.04);
+    paper.selected = Color::BLACK.alpha(0.06);
+    paper.line = Color::BLACK.alpha(0.08);
+    paper.line_2 = Color::BLACK.alpha(0.13);
+    paper.line_3 = Color::BLACK.alpha(0.22);
+    paper.veil = hex("#e8e8eb");
+    paper.veil_hover = hex("#dedee2");
+    paper.accent = theme.accent_light;
+    paper.link = mix_srgb(paper.accent, Color::BLACK, 0.88);
+    paper.code_ink = mix_srgb(paper.accent, paper.text, 0.70);
+    paper.accent_soft = mix_srgb(paper.accent, paper.surface, 0.16);
+    paper.accent_ink = mix_srgb(paper.accent, paper.text, 0.70);
+    paper.control_edge = mix_srgb(paper.text_faint, paper.surface, 0.80);
+    paper
+}
+
 fn expanded_message(
     state: &AppState,
     theme: &Emc2Theme,
@@ -859,7 +1110,25 @@ fn expanded_message(
                 ),
         );
     }
-    details = details.child(mail_body(state, theme, mail));
+    let paper = theme.is_dark && state.reader_paper_for.as_deref() == state.open_mail_id.as_deref();
+    let body_theme = if paper {
+        reader_paper_theme(theme)
+    } else {
+        *theme
+    };
+    let body = mail_body(state, &body_theme, mail);
+    details = details.child(if paper {
+        col()
+            .key(format!("paper-body-{}", mail.id))
+            .w_full()
+            .px(20.0)
+            .py(16.0)
+            .radius(RADIUS_CONTROL)
+            .fill(body_theme.surface)
+            .child(body)
+    } else {
+        body
+    });
     if let Some(invitation) = invitation_panel(state, theme, mail) {
         details = details.child(invitation);
     }
@@ -5540,12 +5809,41 @@ mod tests {
     }
 
     #[test]
-    fn reader_toolbar_exposes_done_archive_and_read_state_captions() {
+    fn reader_toolbar_exposes_exact_compact_triage_and_more_structure() {
         let runtime = runtime_with("work-001");
-        assert!(runtime.find("reader-read-toggle").is_some());
+        for key in [
+            "reader-back",
+            "reader-archive",
+            "reader-handled",
+            "reader-trash",
+            "reader-snooze",
+            "reader-reply",
+            "reader-more",
+        ] {
+            assert!(runtime.find(key).is_some(), "missing {key}");
+        }
+        assert!(runtime.find("reader-read-toggle").is_none());
         let text = visible_text(&runtime);
         assert!(text.contains("Archive"), "{text}");
-        assert!(text.contains("Done"), "{text}");
-        assert!(text.contains("Mark as unread"), "{text}");
+        assert!(text.contains("Mark handled"), "{text}");
+        assert!(text.contains("More email actions"), "{text}");
+    }
+
+    #[test]
+    fn light_background_papers_only_the_selected_dark_scheme_message() {
+        let mut state = AppState::demo();
+        state.open_mail("work-001");
+        state.toggle_reader_paper("work-001");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("paper-body-work-001").is_some());
+
+        let mut state = AppState::demo();
+        state.open_mail("work-001");
+        state.toggle_reader_paper("work-001");
+        state.open_mail("work-002");
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("paper-body-work-002").is_none());
     }
 }

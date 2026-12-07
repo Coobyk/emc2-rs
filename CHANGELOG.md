@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Reader toolbars now follow the Electron triage/Reply/secondary-action structure: Back, grouped Archive/Handled/Trash/Snooze controls, icon-only compact overflow with only Read/Unread/Pin/Track/Meeting, inline secondary controls in labelled layouts, sent/pending disabled states, exact Pin/Back/Track/Sun glyphs, 32 px tools, group separators and the dark-scheme per-message Light background paper surface that resets when another message opens.
+
 - Mail actions now preserve snooze as an independent local flag through provider archive/restore operations, split Move to Inbox from Return to inbox/unsnooze, enforce the original one-year future snooze bound in the shared service and block read/archive/snooze/handled/inbox mutations for sent mail like the Electron controls.
 
 - The Teach dialog now follows the Electron structure and rule contract: exact title/copy/select order, conditional literal input, reviewed compiled-rule preview, privacy-safe examples, account-scoped rules without an automatic tab override, the original default reason, same-rule replacement, future-only cached-message exclusions by default and optional reclassification of existing matches.

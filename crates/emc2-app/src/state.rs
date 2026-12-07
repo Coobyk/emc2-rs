@@ -1871,6 +1871,7 @@ pub struct AppState {
     pub mail_sort: MailSort,
     pub cursor_mail_id: Option<String>,
     pub open_mail_id: Option<String>,
+    pub reader_paper_for: Option<String>,
     pub selected_mail_ids: BTreeSet<String>,
     pub expanded_thread_ids: BTreeSet<String>,
     pub invitation_reviewed: BTreeSet<String>,
@@ -2097,6 +2098,7 @@ impl AppState {
             mail_sort: MailSort::Newest,
             cursor_mail_id: None,
             open_mail_id: None,
+            reader_paper_for: None,
             selected_mail_ids: BTreeSet::new(),
             expanded_thread_ids: BTreeSet::new(),
             invitation_reviewed: BTreeSet::new(),
@@ -3684,6 +3686,14 @@ impl AppState {
         self.collapsed_thread_ids
             .retain(|collapsed| !conversation_ids.contains(collapsed));
         self.request_open_remote_images();
+    }
+
+    pub fn toggle_reader_paper(&mut self, mail_id: &str) {
+        if self.reader_paper_for.as_deref() == Some(mail_id) {
+            self.reader_paper_for = None;
+        } else {
+            self.reader_paper_for = Some(mail_id.to_string());
+        }
     }
 
     pub fn close_reader(&mut self) {
