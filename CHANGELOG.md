@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- In-app toast notifications now use the original width/padding/radius/shadow, typed icon wells, title/detail typography, direction-aware entrance and exit motion, exact link/dismiss controls, collapsed overflow with Expand/Dismiss all behavior, newest-edge stacking and hover/focus-paused dismissal timers.
+
 - Dialog form actions now use the original separated button layout, top border/spacing, 38 px neutral browser-button metrics, standard 540 px dialog width, 40 px form inputs and dialog form gaps/copy typography.
 
 - Generic native dialogs now use the original 24 px padding, borderless 17 px title row and close-button metrics; the command palette uses the original 540 px width, instant opening, viewport-bounded results, grouped row ordering/metrics, hover selection, shortcuts and listbox semantics. Dialog panels also clamp to the original viewport width and 90dvh maximum height.

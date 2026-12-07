@@ -6,8 +6,8 @@ use emc2_core::{
     unsubscribe_url,
 };
 use rune::{
-    Align, Anim, Beat, Color, Curve, Easing, El, Key, Link, ScrollSpec, Sequence, Side, Span,
-    TextStyle, Transition, Tx, col, el, rich, row, spacer, text,
+    Align, Anim, Beat, Color, Curve, Easing, El, Key, Link, ScrollSpec, Sequence, Shadow, Side,
+    Span, TextStyle, Transition, Tx, col, el, rich, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Select,
@@ -3745,9 +3745,9 @@ fn track_as_commitment(s: &mut AppState, mail_id: &str) {
 
 fn toast_stack(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let bottom_clearance = if state.compose.is_some() {
-        FOOTER_HEIGHT + 18.0
+        FOOTER_HEIGHT + 20.0
     } else {
-        16.0
+        20.0
     };
     el().key("toast-stack-overlay")
         .absolute(0.0, 0.0)
@@ -3762,7 +3762,7 @@ fn toast_stack(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .gap(8.0);
             stack = match state.notifications.position {
                 emc2_core::NotificationPosition::BottomRight => stack
-                    .pr(16.0)
+                    .pr(20.0)
                     .pb(bottom_clearance)
                     .items_end()
                     .justify_end(),
@@ -3770,16 +3770,194 @@ fn toast_stack(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                     stack.pb(bottom_clearance).items_center().justify_end()
                 }
                 emc2_core::NotificationPosition::TopRight => {
-                    stack.pr(16.0).pt(16.0).items_end().justify_start()
+                    stack.pr(20.0).pt(44.0).items_end().justify_start()
                 }
             };
-            stack.children(
-                state
-                    .toasts
-                    .iter()
-                    .map(|toast| toast_view(toast, theme, kit, state.notifications.open_mail)),
-            )
+            let recent = state
+                .toasts
+                .iter()
+                .rev()
+                .take(3)
+                .map(|toast| toast.id)
+                .collect::<std::collections::BTreeSet<_>>();
+            let visible = state
+                .toasts
+                .iter()
+                .filter(|toast| {
+                    state.toast_overflow_expanded
+                        || recent.contains(&toast.id)
+                        || toast.kind == ToastKind::Error
+                })
+                .collect::<Vec<_>>();
+            let hidden = state.toasts.len().saturating_sub(visible.len());
+            let overflow = if state.toast_overflow_expanded {
+                state.toasts.len() > 3
+            } else {
+                hidden > 0
+            };
+            let mut children = visible
+                .into_iter()
+                .map(|toast| {
+                    toast_view(
+                        toast,
+                        theme,
+                        kit,
+                        state.notifications.open_mail,
+                        state.notifications.position,
+                        state.privacy_mode,
+                    )
+                })
+                .collect::<Vec<_>>();
+            if overflow {
+                children.push(toast_overflow_bar(
+                    state.toasts.len(),
+                    hidden,
+                    state.toast_overflow_expanded,
+                    theme,
+                    kit,
+                ));
+            }
+            if state.notifications.position == emc2_core::NotificationPosition::TopRight {
+                children.reverse();
+            }
+            stack.children(children)
         })
+}
+
+fn toast_link_button(
+    label: &'static str,
+    key: impl Into<String>,
+    chevron: bool,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let mut content = row().center_y().gap(2.0).child(
+        text(label)
+            .font(TextStyle {
+                size: theme.scaled(11.0),
+                weight: 650.0,
+                line_height: theme.scaled(14.85),
+                ..kit.ty.text_xsmall
+            })
+            .color(theme.accent),
+    );
+    if chevron {
+        content = content.child(rune::icon(&icons::CHEVRON_RIGHT, 13.0).color(theme.accent));
+    }
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .hit()
+        .min_h(28.0)
+        .px(4.0)
+        .py(3.0)
+        .center_y()
+        .child(content)
+        .on_press(action)
+}
+
+fn toast_dismiss_button(
+    key: impl Into<String>,
+    theme: &Emc2Theme,
+    action: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label("Dismiss notification")
+        .focusable(true)
+        .hit()
+        .size(25.0, 25.0)
+        .radius(6.0)
+        .center()
+        .hover(theme.selected)
+        .child(rune::icon(&icons::CLOSE, 14.0).color(theme.text_faint))
+        .on_press(action)
+}
+
+fn toast_overflow_bar(
+    total: usize,
+    hidden: usize,
+    expanded: bool,
+    theme: &Emc2Theme,
+    kit: &Kit,
+) -> El {
+    let viewport = DIALOG_VIEWPORT.with(Cell::get);
+    let width = (viewport.0 - 40.0).clamp(0.0, 390.0);
+    let status = if expanded {
+        format!("Showing all {total} individual notifications")
+    } else {
+        format!(
+            "{hidden} more individual {}",
+            if hidden == 1 {
+                "notification"
+            } else {
+                "notifications"
+            }
+        )
+    };
+    let toggle_label = if expanded { "Collapse" } else { "Expand" };
+    let mut bar = row()
+        .key("toast-overflow-bar")
+        .w(width)
+        .max_w(width)
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .gap(10.0)
+        .radius(9.0)
+        .fill(theme.surface)
+        .border(1.0, theme.line_2)
+        .box_shadow(Shadow {
+            y: 12.0,
+            blur: 32.0,
+            color: Color::BLACK.alpha(if theme.is_dark { 0.5 } else { 0.12 }),
+            ..Shadow::default()
+        })
+        .child(
+            text(status)
+                .key("toast-overflow-status")
+                .role("status")
+                .font(TextStyle {
+                    size: theme.scaled(10.5),
+                    ..kit.ty.text_xsmall
+                })
+                .color(theme.text_faint)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(text_button(
+            toggle_label,
+            "toast-overflow-expand",
+            kit,
+            ButtonVariant::Ghost,
+            |s: &mut AppState| {
+                s.toast_overflow_expanded = !s.toast_overflow_expanded;
+            },
+        ))
+        .child(text_button(
+            "Dismiss all",
+            "toast-overflow-dismiss-all",
+            kit,
+            ButtonVariant::GhostMuted,
+            |s: &mut AppState| {
+                s.toasts.clear();
+                s.toast_overflow_expanded = false;
+            },
+        ));
+    if !theme.is_dark {
+        bar = bar.box_shadow(Shadow {
+            spread: 0.5,
+            color: Color::BLACK.alpha(0.04),
+            ..Shadow::default()
+        });
+    }
+    bar
 }
 
 fn toast_view(
@@ -3787,71 +3965,204 @@ fn toast_view(
     theme: &Emc2Theme,
     kit: &Kit,
     open_mail_enabled: bool,
+    position: emc2_core::NotificationPosition,
+    privacy_mode: bool,
 ) -> El {
-    let tone = match toast.kind {
-        ToastKind::Info => theme.accent,
-        ToastKind::Success => theme.success,
-        ToastKind::Warning => theme.warning,
-        ToastKind::Error => theme.danger,
-    };
     let id = toast.id;
-    let mut actions = row().key("toast-actions").center_y().gap(4.0);
+    let mut actions = row().key("toast-actions").center_y();
     if toast.undo_action.is_some() {
-        actions = actions.child(text_button(
+        actions = actions.child(toast_link_button(
             "Undo",
             format!("toast-undo-{id}"),
+            false,
+            theme,
             kit,
-            ButtonVariant::Ghost,
             move |s: &mut AppState| s.undo_toast(id),
         ));
     }
     if open_mail_enabled && let Some(mail_id) = toast.mail_id.clone() {
-        actions = actions.child(text_button(
+        actions = actions.child(toast_link_button(
             "Open",
             format!("toast-open-{id}"),
+            true,
+            theme,
             kit,
-            ButtonVariant::Ghost,
             move |s: &mut AppState| {
                 s.open_mail(&mail_id);
                 s.toasts.retain(|toast| toast.id != id);
             },
         ));
     }
-    actions = actions.child(text_button(
-        "×",
+    let dismiss = toast_dismiss_button(
         format!("toast-dismiss-{id}"),
-        kit,
-        ButtonVariant::GhostMuted,
-        move |s: &mut AppState| s.toasts.retain(|toast| toast.id != id),
-    ));
+        theme,
+        move |s: &mut AppState| {
+            s.toasts.retain(|toast| toast.id != id);
+        },
+    );
 
-    row()
-        .key(format!("toast-{id}"))
-        .w(380.0)
-        .max_w(380.0)
-        .padding(10.0)
-        .center_y()
-        .gap(9.0)
-        .radius(RADIUS_CONTROL)
-        .fill(theme.raised)
-        .border(1.0, theme.control_border)
-        .shadow(
-            6.0,
-            18.0,
-            Color::BLACK.alpha(if theme.is_dark { 0.35 } else { 0.14 }),
+    let viewport = DIALOG_VIEWPORT.with(Cell::get);
+    let width = (viewport.0 - 40.0).clamp(0.0, 390.0);
+    let is_mail = toast.mail_id.is_some();
+    let icon = match toast.kind {
+        ToastKind::Error => &icons::INFO,
+        ToastKind::Success => &icons::CHECK,
+        ToastKind::Info if is_mail => &icons::MAIL,
+        ToastKind::Info => &icons::BELL,
+        ToastKind::Warning => &icons::INFO,
+    };
+    let icon_ink = if toast.kind == ToastKind::Error {
+        theme.danger
+    } else {
+        theme.accent
+    };
+    let icon_fill = if toast.kind == ToastKind::Error {
+        theme.danger.alpha(0.12)
+    } else {
+        theme.accent.alpha(0.10)
+    };
+    let lines = toast
+        .message
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let count_only = is_mail && {
+        let mut parts = toast.message.trim_end_matches('.').split_whitespace();
+        matches!(
+            (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next()
+            ),
+            (Some(number), Some("new"), Some("unread"), Some("email" | "emails"), None)
+                if number.chars().all(|ch| ch.is_ascii_digit()) && !number.is_empty()
         )
-        .child(el().key("toast-tone").size(8.0, 8.0).radius(4.0).fill(tone))
+    };
+    let title = if is_mail {
+        if count_only {
+            toast.message.trim_end_matches('.').to_string()
+        } else if privacy_mode || lines.is_empty() {
+            "1 new unread email".to_string()
+        } else if lines.len() == 1 {
+            lines[0].to_string()
+        } else {
+            lines[..2].join(" · ")
+        }
+    } else {
+        match toast.kind {
+            ToastKind::Error => "Needs attention".to_string(),
+            ToastKind::Success => "Done".to_string(),
+            ToastKind::Info | ToastKind::Warning => "Update".to_string(),
+        }
+    };
+    let detail = if is_mail {
+        if !count_only && lines.len() > 2 {
+            lines[2..].join(" ")
+        } else {
+            String::new()
+        }
+    } else {
+        toast.message.clone()
+    };
+    let show_title = !(toast.kind == ToastKind::Success && !is_mail);
+    let enter_y = if position == emc2_core::NotificationPosition::TopRight {
+        -8.0
+    } else {
+        8.0
+    };
+    let mut panel = row()
+        .key(format!("toast-{id}"))
+        .w(width)
+        .max_w(width)
+        .min_h(52.0)
+        .pl(9.0)
+        .pr(7.0)
+        .py(6.0)
+        .center_y()
+        .gap(8.0)
+        .radius(10.0)
+        .fill(theme.surface)
+        .border(1.0, theme.line_2)
+        .box_shadow(Shadow {
+            y: 12.0,
+            blur: 32.0,
+            color: Color::BLACK.alpha(if theme.is_dark { 0.5 } else { 0.12 }),
+            ..Shadow::default()
+        })
+        .transition(Transition::asymmetric(
+            Transition::offset(0.0, enter_y).combined(Transition::scale(0.98)),
+            Transition::scale(0.96),
+        ))
+        .transition_motion(
+            Curve::tween(0.2, Easing::cubic(0.22, 1.0, 0.36, 1.0)),
+            Curve::tween(0.16, Easing::cubic(0.22, 1.0, 0.36, 1.0)),
+        )
         .child(
-            text(toast.message.clone())
-                .key("toast-message")
-                .font(kit.ty.ui)
-                .color(theme.text)
-                .wrap()
+            el().key("toast-icon")
+                .size(27.0, 27.0)
+                .radius(7.0)
+                .fill(icon_fill)
+                .center()
+                .child(rune::icon(icon, 17.0).color(icon_ink).a11y_hidden()),
+        )
+        .child({
+            let mut body = col()
+                .key("toast-body")
+                .role(if toast.kind == ToastKind::Error {
+                    "alert"
+                } else {
+                    "status"
+                })
                 .grow(1.0)
                 .shrink()
-                .min_w(0.0),
-        )
+                .min_w(0.0);
+            if show_title {
+                body = body.child(
+                    text(title)
+                        .key("toast-title")
+                        .font(TextStyle {
+                            size: theme.scaled(11.5),
+                            weight: 650.0,
+                            line_height: theme.scaled(15.525),
+                            ..kit.ty.small_medium
+                        })
+                        .color(theme.text)
+                        .truncate(),
+                );
+            }
+            if !detail.is_empty() {
+                body = body.child(
+                    text(detail)
+                        .key("toast-message")
+                        .font(TextStyle {
+                            size: theme.scaled(11.0),
+                            line_height: theme.scaled(14.85),
+                            ..kit.ty.small
+                        })
+                        .color(theme.text_secondary)
+                        .wrap(),
+                );
+            }
+            body
+        })
         .child(actions)
+        .child(dismiss);
+    if !theme.is_dark {
+        panel = panel.box_shadow(Shadow {
+            spread: 0.5,
+            color: Color::BLACK.alpha(0.04),
+            ..Shadow::default()
+        });
+    }
+    panel
+        .on_hover_change(move |s: &mut AppState, hovered, _tx| {
+            s.set_toast_hover_pause(id, hovered);
+        })
+        .on_focus_within_change(move |s: &mut AppState, focused, _tx| {
+            s.set_toast_focus_pause(id, focused);
+        })
 }
 
 fn disconnect_dialog(account_id: &str, state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
@@ -4484,6 +4795,50 @@ mod tests {
             BackendCommand::RemoveAccount(command_id) if command_id == &id
         )));
         assert!(rt.state.dialog.is_none());
+    }
+
+    fn overflow_test_toast(id: u64) -> crate::state::AppToast {
+        crate::state::AppToast {
+            id,
+            message: format!("Toast {id}"),
+            kind: ToastKind::Info,
+            undo_action: None,
+            mail_id: None,
+            created_ms: 0,
+            duration_ms: 0,
+        }
+    }
+
+    #[test]
+    fn toast_overflow_hides_older_notices_and_expands_or_dismisses_all() {
+        let mut state = AppState::demo();
+        state.toasts = (1..=5).map(overflow_test_toast).collect();
+        let mut rt = runtime(state);
+        assert!(!has_key(&rt, "toast-1"));
+        assert!(!has_key(&rt, "toast-2"));
+        assert!(has_key(&rt, "toast-3"));
+        assert!(has_key(&rt, "toast-4"));
+        assert!(has_key(&rt, "toast-5"));
+        assert!(has_key(&rt, "toast-overflow-bar"));
+
+        click(&mut rt, "toast-overflow-expand");
+        assert!(rt.state.toast_overflow_expanded);
+        assert!(has_key(&rt, "toast-1"));
+        assert!(has_key(&rt, "toast-2"));
+        click(&mut rt, "toast-overflow-dismiss-all");
+        assert!(rt.state.toasts.is_empty());
+        assert!(!rt.state.toast_overflow_expanded);
+    }
+
+    #[test]
+    fn error_toasts_stay_visible_when_overflow_is_collapsed() {
+        let mut state = AppState::demo();
+        state.toasts = (1..=5).map(overflow_test_toast).collect();
+        state.toasts[0].kind = ToastKind::Error;
+        let rt = runtime(state);
+        assert!(has_key(&rt, "toast-1"));
+        assert!(!has_key(&rt, "toast-2"));
+        assert!(has_key(&rt, "toast-overflow-bar"));
     }
 
     #[test]

@@ -139,7 +139,11 @@ still require current test receipts before being claimed for a change:
   sanitized and truncated. Desktop posting uses `rune-notify` for fresh unread
   non-archived mail after the first import, click-to-open selects locally
   cached mail when enabled, and newly missed held schedules emit one grouped
-  content-free desktop notice per missed occurrence batch.
+  content-free desktop notice per missed occurrence batch. In-app notices now
+  use the original surface metrics, typed icon wells, title/detail structure,
+  direction-aware entrance/exit motion, collapsed overflow behavior and
+  hover/focus-paused dismissal timers; timer-expiry exits caused by background
+  polling still lack the browser's guaranteed animated fold-out.
   Custom notification audio accepts WAV, MP3 or Ogg files up to 2 MiB,
   stores one private copy per profile, replaces the platform sound, plays once
   per arrival batch and stops after 30 seconds; removal and notification-reset

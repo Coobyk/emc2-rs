@@ -364,6 +364,7 @@ mod tests {
         &CLOCK,
         &ATTACH,
         &CHECK,
+        &BELL,
         &CLOSE,
         &PLUS,
         &CHEVRON_LEFT,
@@ -383,7 +384,7 @@ mod tests {
 
     #[test]
     fn every_requested_icon_is_defined_with_valid_viewbox() {
-        assert_eq!(ALL_ICONS.len(), 57);
+        assert_eq!(ALL_ICONS.len(), 58);
         let mut names = std::collections::HashSet::new();
         for icon in ALL_ICONS {
             assert!(names.insert(icon.name), "duplicate icon name {}", icon.name);
@@ -448,6 +449,11 @@ stroke_icon!(
     PALETTE,
     "emc2-palette",
     r#"<path d="M12 22a10 10 0 1 1 10-10c0 2.5-1.5 4-4 4h-2a2 2 0 0 0-1.5 3.3c.5.6.5 1.7-.5 2.7z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10.5" cy="7.5" r="1"/><circle cx="15.5" cy="7.5" r="1"/><circle cx="17.5" cy="11.5" r="1"/>"#
+);
+stroke_icon!(
+    BELL,
+    "emc2-bell",
+    r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15ZM10 20.5a2 2 0 0 0 4 0"/>"#
 );
 stroke_icon!(
     INFO,

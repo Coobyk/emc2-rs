@@ -1902,6 +1902,10 @@ pub struct AppState {
     pub selected_calendar_day: String,
     pub calendar_month_year: (i32, u32),
     pub toasts: Vec<AppToast>,
+    pub toast_overflow_expanded: bool,
+    pub hovered_toast_ids: BTreeSet<u64>,
+    pub focused_toast_ids: BTreeSet<u64>,
+    pub toast_pause_remaining_ms: BTreeMap<u64, u32>,
     pub syncing: bool,
     pub last_sync: Option<i64>,
     pub status_note: Option<String>,
@@ -2122,6 +2126,10 @@ impl AppState {
             selected_calendar_day,
             calendar_month_year,
             toasts: Vec::new(),
+            toast_overflow_expanded: false,
+            hovered_toast_ids: BTreeSet::new(),
+            focused_toast_ids: BTreeSet::new(),
+            toast_pause_remaining_ms: BTreeMap::new(),
             syncing: false,
             last_sync: None,
             status_note: None,
@@ -2785,12 +2793,65 @@ impl AppState {
         self.toasts.retain(|toast| {
             toast.kind == ToastKind::Error
                 || toast.duration_ms == 0
+                || self.toast_pause_remaining_ms.contains_key(&toast.id)
                 || wall_now_ms.saturating_sub(toast.created_ms) < i64::from(toast.duration_ms)
         });
+        self.hovered_toast_ids
+            .retain(|id| self.toasts.iter().any(|toast| toast.id == *id));
+        self.focused_toast_ids
+            .retain(|id| self.toasts.iter().any(|toast| toast.id == *id));
+        self.toast_pause_remaining_ms
+            .retain(|id, _| self.toasts.iter().any(|toast| toast.id == *id));
         changed |= self.toasts.len() != toast_count;
+        if self.toasts.len() <= 3 && self.toast_overflow_expanded {
+            self.toast_overflow_expanded = false;
+            changed = true;
+        }
         let before = self.navigation_location();
         self.sync_external_navigation();
         changed || self.navigation_location() != before
+    }
+
+    pub fn set_toast_hover_pause(&mut self, id: u64, paused: bool) {
+        self.set_toast_pause_source(id, paused, true);
+    }
+
+    pub fn set_toast_focus_pause(&mut self, id: u64, paused: bool) {
+        self.set_toast_pause_source(id, paused, false);
+    }
+
+    fn set_toast_pause_source(&mut self, id: u64, active: bool, hover: bool) {
+        let was_paused =
+            self.hovered_toast_ids.contains(&id) || self.focused_toast_ids.contains(&id);
+        if active {
+            if hover {
+                self.hovered_toast_ids.insert(id);
+            } else {
+                self.focused_toast_ids.insert(id);
+            }
+        } else if hover {
+            self.hovered_toast_ids.remove(&id);
+        } else {
+            self.focused_toast_ids.remove(&id);
+        }
+        let paused = self.hovered_toast_ids.contains(&id) || self.focused_toast_ids.contains(&id);
+        let now = self.now_ms();
+        if paused && !was_paused {
+            if let Some(toast) = self.toasts.iter().find(|toast| toast.id == id) {
+                let elapsed = now
+                    .saturating_sub(toast.created_ms)
+                    .clamp(0, i64::from(toast.duration_ms)) as u32;
+                self.toast_pause_remaining_ms
+                    .insert(id, toast.duration_ms.saturating_sub(elapsed));
+            }
+        } else if !paused
+            && was_paused
+            && let Some(remaining) = self.toast_pause_remaining_ms.remove(&id)
+            && let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id)
+        {
+            toast.duration_ms = remaining;
+            toast.created_ms = now;
+        }
     }
 
     pub fn visible_inbox_count(&self) -> usize {
@@ -7383,6 +7444,34 @@ mod tests {
         let rendered = format!("{input:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("client-secret-value"));
+    }
+
+    #[test]
+    fn hovered_toasts_pause_and_resume_their_dismissal_timer() {
+        let mut state = AppState::demo();
+        let start = state.now_ms();
+        state.toasts.push(AppToast {
+            id: 99,
+            message: "Paused".into(),
+            kind: ToastKind::Info,
+            undo_action: None,
+            mail_id: None,
+            created_ms: start - 1_000,
+            duration_ms: 2_000,
+        });
+        state.set_toast_hover_pause(99, true);
+        state.fixed_now_ms = Some(start + 1_500);
+        state.poll_shell(0.0);
+        assert_eq!(state.toasts.len(), 1, "hovering pauses expiry");
+
+        state.set_toast_hover_pause(99, false);
+        assert_eq!(state.toasts[0].duration_ms, 1_000);
+        state.fixed_now_ms = Some(start + 2_499);
+        state.poll_shell(0.0);
+        assert_eq!(state.toasts.len(), 1);
+        state.fixed_now_ms = Some(start + 2_500);
+        state.poll_shell(0.0);
+        assert!(state.toasts.is_empty());
     }
 
     #[test]
