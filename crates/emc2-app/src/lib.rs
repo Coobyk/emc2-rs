@@ -672,7 +672,7 @@ fn poll_backend(state: &mut AppState, time: f64, tx: &mut Tx) -> bool {
         // Demo and headless scenes intentionally have no backend worker. Complete
         // their synthetic sends through the same acknowledgement path instead of
         // leaving a frozen composer pending forever.
-        let demo_changed = state.finish_demo_pending_sends();
+        let demo_changed = state.finish_demo_pending_sends() | state.finish_demo_mail_mutations();
         return shell_changed || demo_changed;
     };
 

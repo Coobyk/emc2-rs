@@ -3450,7 +3450,23 @@ impl AppState {
         );
     }
 
+    pub fn mail_mutation_busy(&self, id: &str) -> bool {
+        if !self.pending_sends.is_empty() {
+            return true;
+        }
+        self.messages
+            .iter()
+            .find(|mail| mail.id == id)
+            .is_some_and(|mail| {
+                self.mail_mutations
+                    .contains(&(mail.id.clone(), mail.account_id.clone()))
+            })
+    }
+
     pub fn archive_mail(&mut self, id: &str) {
+        if self.mail_mutation_busy(id) {
+            return;
+        }
         let mut was_archived = false;
         let mut changed = false;
         let mut account_id = String::new();
@@ -3483,6 +3499,9 @@ impl AppState {
     }
 
     pub fn mark_handled(&mut self, id: &str) {
+        if self.mail_mutation_busy(id) {
+            return;
+        }
         let now = self.now_ms();
         let mut previous = None;
         let mut changed = false;
@@ -3524,6 +3543,9 @@ impl AppState {
     }
 
     pub fn unhandle_mail(&mut self, id: &str) {
+        if self.mail_mutation_busy(id) {
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
             && mail.handled.take().is_some()
@@ -3536,6 +3558,9 @@ impl AppState {
     }
 
     pub fn toggle_unread(&mut self, id: &str) {
+        if self.mail_mutation_busy(id) {
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
             && !is_sent(mail)
@@ -3549,6 +3574,9 @@ impl AppState {
     }
 
     pub fn toggle_pin(&mut self, id: &str) {
+        if self.mail_mutation_busy(id) {
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id) {
             mail.pinned = Some(!mail.pinned.unwrap_or(false));
@@ -3560,6 +3588,9 @@ impl AppState {
     }
 
     pub fn snooze_mail(&mut self, id: &str, until_ms: i64) {
+        if self.mail_mutation_busy(id) {
+            return;
+        }
         let mut previous = None;
         let mut changed = false;
         let mut account_id = String::new();
@@ -3597,6 +3628,9 @@ impl AppState {
     }
 
     pub fn move_to_trash(&mut self, id: &str) {
+        if self.mail_mutation_busy(id) {
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
             && !is_trash(mail)
@@ -3623,8 +3657,10 @@ impl AppState {
     pub fn bulk_archive(&mut self) {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         for id in &ids {
+            let mutation_busy = self.mail_mutation_busy(id);
             let mut changed = false;
             if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+                && !mutation_busy
                 && !mail.archived
                 && !is_sent(mail)
             {
@@ -3642,8 +3678,10 @@ impl AppState {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         let now = self.now_ms();
         for id in &ids {
+            let mutation_busy = self.mail_mutation_busy(id);
             let mut changed = false;
             if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+                && !mutation_busy
                 && mail.handled.is_none()
                 && !mail.archived
                 && !is_sent(mail)
@@ -3667,8 +3705,10 @@ impl AppState {
     pub fn bulk_mark_read(&mut self, unread: bool) {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         for id in &ids {
+            let mutation_busy = self.mail_mutation_busy(id);
             let mut changed = false;
             if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+                && !mutation_busy
                 && !is_sent(mail)
                 && mail.unread != unread
             {
@@ -3691,8 +3731,11 @@ impl AppState {
                 .is_some_and(|mail| mail.pinned.unwrap_or(false))
         });
         for id in &ids {
+            let mutation_busy = self.mail_mutation_busy(id);
             let mut changed = false;
-            if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id) {
+            if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+                && !mutation_busy
+            {
                 mail.pinned = Some(!all_pinned);
                 changed = true;
             }
@@ -3733,9 +3776,11 @@ impl AppState {
             .last()
             .map(|mail| mail.id.clone())
             .unwrap_or_else(|| id.to_string());
+        let mutation_busy = self.mail_mutation_busy(id);
         let mut marked_read = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == id)
             && mail.unread
+            && !mutation_busy
         {
             mail.unread = false;
             marked_read = true;
@@ -5777,6 +5822,9 @@ impl AppState {
     }
 
     pub fn set_mail_unread(&mut self, mail_id: &str, unread: bool) {
+        if self.mail_mutation_busy(mail_id) {
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
             && !is_sent(mail)
@@ -5791,6 +5839,9 @@ impl AppState {
     }
 
     pub fn restore_mail_to_inbox(&mut self, mail_id: &str) {
+        if self.mail_mutation_busy(mail_id) {
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
             && !is_sent(mail)
@@ -5810,6 +5861,9 @@ impl AppState {
     }
 
     pub fn unsnooze_mail(&mut self, mail_id: &str) {
+        if self.mail_mutation_busy(mail_id) {
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
             && mail.snoozed_until.take().is_some()
@@ -6512,6 +6566,16 @@ impl AppState {
         });
     }
 
+    pub fn finish_demo_mail_mutations(&mut self) -> bool {
+        if !self.demo_mode || self.mail_mutations.is_empty() {
+            return false;
+        }
+        self.mail_mutations.clear();
+        self.pending_commands
+            .retain(|command| !matches!(command, BackendCommand::SaveMail(_)));
+        true
+    }
+
     fn push_toast(
         &mut self,
         message: impl Into<String>,
@@ -7041,6 +7105,33 @@ mod tests {
     }
 
     #[test]
+    fn mutation_busy_blocks_a_second_action_until_completion() {
+        let mut state = AppState::demo();
+        state.route = NavRoute::Mail(MailView::Inbox);
+        state.inbox_tab = InboxTab::Primary;
+        let id = first_visible_id(&state);
+        state.open_mail(&id);
+        state.archive_mail(&id);
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == id)
+                .is_some_and(|mail| !mail.archived),
+            "the pending provider read keeps the archive action blocked"
+        );
+        state.finish_demo_mail_mutations();
+        state.archive_mail(&id);
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == id)
+                .is_some_and(|mail| mail.archived)
+        );
+    }
+
+    #[test]
     fn inbox_restore_and_unsnooze_change_independent_flags() {
         let mut state = AppState::demo();
         let id = state.messages[0].id.clone();
@@ -7067,6 +7158,7 @@ mod tests {
         assert!(!mail.archived);
         assert_eq!(mail.snoozed_until, Some(snoozed_until));
         assert!(mail.handled.is_some());
+        state.finish_demo_mail_mutations();
         state.unsnooze_mail(&id);
         let mail = state
             .messages
@@ -7515,6 +7607,7 @@ mod tests {
                 .find(|mail| mail.id == first)
                 .is_some_and(|mail| !mail.unread)
         );
+        state.finish_demo_mail_mutations();
 
         assert!(state.handle_key_shortcut(key_text("e"), Mods::default()));
         assert!(

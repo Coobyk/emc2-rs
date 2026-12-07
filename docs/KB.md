@@ -170,7 +170,10 @@ still require current test receipts before being claimed for a change:
   the original mutation/sync/modal work is pending, stay available while busy
   and are consumed without reverting after an intervening write. Backend
   completion events now keep per-mail mutation busy state active until
-  provider/local persistence finishes; the exact Electron random-ciphertext
+  provider/local persistence finishes. Opening a message is not blocked by a
+  pending mutation, but its read update and other archive/snooze/handled/pin/
+  trash/inbox/read mutations wait for that mail action or active send enqueue;
+  bulk operations skip busy messages. The exact Electron random-ciphertext
   record-version plus HMAC receipt token representation is still approximated
   by in-memory semantic fingerprints.
 - MCP is loopback-only on the original fixed `127.0.0.1:32145/mcp` endpoint

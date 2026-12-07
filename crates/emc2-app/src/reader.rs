@@ -5181,6 +5181,7 @@ mod tests {
         let mut state = AppState::demo();
         state.privacy_mode = true;
         state.open_mail("work-001");
+        state.finish_demo_mail_mutations();
         let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let joined = visible_text(&runtime);
@@ -5218,6 +5219,7 @@ mod tests {
             mail.to = "one@example.com; two@example.com".into();
         }
         state.open_mail("work-001");
+        state.finish_demo_mail_mutations();
         let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(visible_text(&runtime).contains("Reply all"));
@@ -5336,6 +5338,7 @@ mod tests {
             mail.snoozed_until = Some(now + 3_600_000);
         }
         state.open_mail("work-001");
+        state.finish_demo_mail_mutations();
         let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let text = visible_text(&runtime);
