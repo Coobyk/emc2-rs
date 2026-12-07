@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Backup exports now write atomically: a unique sibling temporary file is fsynced and renamed over the target, so interrupted exports never leave a partial backup and exporting over an existing backup succeeds like the desktop original.
+
 - Automatic storage maintenance now runs like Electron: a five-minute probe while the backend is idle, orphan attachment/upload inventory cleanup every 24 hours, VACUUM only when the freelist exceeds both 16 MiB and a 20% share, a six-hour success cooldown and doubling failure backoff from thirty minutes.
 
 - IMAP inboxes now sync event-driven: each eligible account holds an IDLE watch connection that only examines INBOX, debounces change wakeups for 100ms and retries broken connections with the Electron backoff schedule (1s doubling, capped at 30s, five retries with bounded recovery through reconcile).

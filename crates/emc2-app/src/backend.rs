@@ -1729,17 +1729,35 @@ fn read_backup_file(path: &std::path::Path) -> Result<String, BackendError> {
 
 fn write_backup_file(path: &std::path::Path, contents: &str) -> Result<(), BackendError> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    // The desktop original writes a uniquely named sibling temporary file,
+    // fsyncs it and renames it over the target, so an interrupted export never
+    // leaves a partial backup and an existing backup is replaced atomically.
+    let temporary = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "workspace.emc2-backup".into()),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| -> Result<(), BackendError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
     }
-    let mut file = options.open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+    result
 }
 
 async fn check_updates() -> emc2_core::updates::UpdateCheckStatus {
