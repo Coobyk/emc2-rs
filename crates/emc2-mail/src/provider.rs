@@ -1025,15 +1025,82 @@ fn spawn_imap_cancel_watcher(cancel: Arc<AtomicBool>, tcp: TcpStream, finished: 
     });
 }
 
+/// Type-erased IMAP transport. Production sessions always use the TLS
+/// variant; the plaintext variant exists only for the loopback protocol
+/// harness and requires both a loopback host and the explicit
+/// `EMC2_IMAP_LOOPBACK_PLAINTEXT` opt-in. It is never a fallback for a
+/// remote server.
+pub(crate) enum ImapStream {
+    Tls(native_tls::TlsStream<std::net::TcpStream>, ImapCapture),
+    Plain(std::net::TcpStream, ImapCapture),
+}
+
+/// Shared log of every byte the server sends. The `imap` crate strips tagged
+/// completion lines from command responses, but RFC 4315 COPYUID only travels
+/// in the tagged line, so copy/move identity is recovered from this tee.
+pub(crate) type ImapCapture = Arc<std::sync::Mutex<Vec<u8>>>;
+
+impl std::io::Read for ImapStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let (result, capture) = match self {
+            Self::Tls(stream, capture) => (stream.read(buf), capture),
+            Self::Plain(stream, capture) => (stream.read(buf), capture),
+        };
+        if let Ok(read) = result
+            && read > 0
+            && let Ok(mut log) = capture.lock()
+        {
+            log.extend_from_slice(&buf[..read]);
+        }
+        result
+    }
+}
+
+impl std::io::Write for ImapStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tls(stream, _) => stream.write(buf),
+            Self::Plain(stream, _) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tls(stream, _) => stream.flush(),
+            Self::Plain(stream, _) => stream.flush(),
+        }
+    }
+}
+
+// Loopback plaintext exists only for the in-process protocol harness. It is
+// armed either by the explicit environment opt-in or, in tests, through the
+// crate-private static; it can never apply to a remote host.
+#[cfg(test)]
+pub(crate) static IMAP_LOOPBACK_PLAINTEXT_TEST: AtomicBool = AtomicBool::new(false);
+
+fn loopback_plaintext_allowed(host: &str) -> bool {
+    let loopback = matches!(host, "127.0.0.1" | "::1" | "localhost");
+    if !loopback {
+        return false;
+    }
+    if std::env::var_os("EMC2_IMAP_LOOPBACK_PLAINTEXT").is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        if IMAP_LOOPBACK_PLAINTEXT_TEST.load(Ordering::SeqCst) {
+            return true;
+        }
+    }
+    false
+}
+
 fn connect_imap_tls_parts(
     host: &str,
     port: u16,
     tls: &TlsConnector,
     cancel: Option<&Arc<AtomicBool>>,
-) -> MailResult<(
-    imap::Client<native_tls::TlsStream<std::net::TcpStream>>,
-    std::net::TcpStream,
-)> {
+) -> MailResult<(imap::Client<ImapStream>, std::net::TcpStream, ImapCapture)> {
     let addresses = (host, port)
         .to_socket_addrs()
         .map_err(MailError::transport)?;
@@ -1060,19 +1127,35 @@ fn connect_imap_tls_parts(
                 cancel_stream.try_clone().map_err(MailError::transport)?,
                 Arc::clone(&connect_finished),
             );
+            let capture: ImapCapture = Arc::new(std::sync::Mutex::new(Vec::new()));
             let connected = (|| {
-                let tls_stream = tls.connect(host, stream).map_err(MailError::transport)?;
-                let mut client = imap::Client::new(tls_stream);
+                let transport = if loopback_plaintext_allowed(host) {
+                    ImapStream::Plain(stream, Arc::clone(&capture))
+                } else {
+                    ImapStream::Tls(
+                        tls.connect(host, stream).map_err(MailError::transport)?,
+                        Arc::clone(&capture),
+                    )
+                };
+                let mut client = imap::Client::new(transport);
                 client.read_greeting().map_err(MailError::transport)?;
                 MailResult::Ok(client)
             })();
             connect_finished.store(true, Ordering::SeqCst);
-            return connected.map(|client| (client, cancel_stream));
+            return connected.map(|client| (client, cancel_stream, capture));
         }
-        let tls_stream = tls.connect(host, stream).map_err(MailError::transport)?;
-        let mut client = imap::Client::new(tls_stream);
+        let capture: ImapCapture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = if loopback_plaintext_allowed(host) {
+            ImapStream::Plain(stream, Arc::clone(&capture))
+        } else {
+            ImapStream::Tls(
+                tls.connect(host, stream).map_err(MailError::transport)?,
+                Arc::clone(&capture),
+            )
+        };
+        let mut client = imap::Client::new(transport);
         client.read_greeting().map_err(MailError::transport)?;
-        return Ok((client, cancel_stream));
+        return Ok((client, cancel_stream, capture));
     }
     Err(MailError::transport(last_error.map_or_else(
         || "no IMAP server address resolved".to_string(),
@@ -1084,10 +1167,7 @@ fn imap_session_parts_cancellable(
     account: &StoredAccount,
     cancel: Option<Arc<AtomicBool>>,
     finished: Arc<AtomicBool>,
-) -> MailResult<(
-    imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
-    std::net::TcpStream,
-)> {
+) -> MailResult<(imap::Session<ImapStream>, std::net::TcpStream, ImapCapture)> {
     let (host, port, _, _) = ProviderPresets::account_settings(account)?;
     let username = account
         .credentials
@@ -1102,7 +1182,7 @@ fn imap_session_parts_cancellable(
     let tls = TlsConnector::builder()
         .build()
         .map_err(MailError::transport)?;
-    let (client, cancel_stream) =
+    let (client, cancel_stream, capture) =
         connect_imap_tls_parts(host.as_str(), port, &tls, cancel.as_ref())?;
     if let Some(cancel) = cancel {
         spawn_imap_cancel_watcher(
@@ -1114,22 +1194,17 @@ fn imap_session_parts_cancellable(
     let session = client
         .login(username, password)
         .map_err(|error| MailError::transport(error.0))?;
-    Ok((session, cancel_stream))
+    Ok((session, cancel_stream, capture))
 }
 
 fn imap_session_parts(
     account: &StoredAccount,
-) -> MailResult<(
-    imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
-    std::net::TcpStream,
-)> {
+) -> MailResult<(imap::Session<ImapStream>, std::net::TcpStream, ImapCapture)> {
     imap_session_parts_cancellable(account, None, Arc::new(AtomicBool::new(false)))
 }
 
-fn imap_session(
-    account: &StoredAccount,
-) -> MailResult<imap::Session<native_tls::TlsStream<std::net::TcpStream>>> {
-    imap_session_parts(account).map(|(session, _)| session)
+fn imap_session(account: &StoredAccount) -> MailResult<(imap::Session<ImapStream>, ImapCapture)> {
+    imap_session_parts(account).map(|(session, _, capture)| (session, capture))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1173,9 +1248,7 @@ fn mailbox_attribute(attribute: &imap::types::NameAttribute<'_>) -> String {
     }
 }
 
-fn mailbox_infos(
-    session: &mut imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
-) -> MailResult<Vec<MailboxInfo>> {
+fn mailbox_infos(session: &mut imap::Session<ImapStream>) -> MailResult<Vec<MailboxInfo>> {
     let names = session
         .list(Some(""), Some("*"))
         .map_err(MailError::transport)?;
@@ -1200,7 +1273,7 @@ fn validate_uid(mailbox: &imap::types::Mailbox, mail: &Mail) -> MailResult<u32> 
 }
 
 fn select_mailbox(
-    session: &mut imap::Session<native_tls::TlsStream<std::net::TcpStream>>,
+    session: &mut imap::Session<ImapStream>,
     mailbox: &str,
 ) -> MailResult<imap::types::Mailbox> {
     session.select(mailbox).map_err(MailError::transport)
@@ -1491,7 +1564,7 @@ fn unique_declared_mailbox(folders: &[MailboxInfo], attribute: &str) -> Option<S
 }
 
 fn append_sent_copy(account: &StoredAccount, raw: &[u8]) -> MailResult<()> {
-    let mut session = imap_session(account)?;
+    let (mut session, _) = imap_session(account)?;
     let folders = mailbox_infos(&mut session)?;
     let folder = match resolve_sent_folder(&folders) {
         SentFolderResolution::Existing(folder) => folder,
@@ -1556,7 +1629,7 @@ fn smtp_transport(account: &StoredAccount) -> MailResult<AsyncSmtpTransport<Toki
         .build())
 }
 
-type TlsSession = imap::Session<native_tls::TlsStream<std::net::TcpStream>>;
+type TlsSession = imap::Session<ImapStream>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ImapCopyIdentity {
@@ -1601,26 +1674,36 @@ fn parse_copyuid(response: &[u8], source_uid: u32) -> MailResult<Option<ImapCopy
 
 fn imap_uid_copy_or_move(
     session: &mut TlsSession,
+    capture: &ImapCapture,
     verb: &str,
     uid: u32,
     target: &str,
 ) -> MailResult<Option<ImapCopyIdentity>> {
-    let response = session
+    let start = capture.lock().map(|log| log.len()).unwrap_or(0);
+    session
         .run_command_and_read_response(format!("UID {verb} {uid} {}", imap_quote(target)))
         .map_err(MailError::transport)?;
-    parse_copyuid(&response, uid)
+    // The crate strips the tagged completion line that carries COPYUID, so
+    // the identity is recovered from the raw capture tee instead of the
+    // command response.
+    let bytes = capture
+        .lock()
+        .map(|log| log.get(start..).unwrap_or(&[]).to_vec())
+        .unwrap_or_default();
+    parse_copyuid(&bytes, uid)
 }
 
 fn imap_copy_or_move(
     session: &mut TlsSession,
+    capture: &ImapCapture,
     uid: u32,
     target: &str,
     atomic_move: bool,
 ) -> MailResult<Option<ImapCopyIdentity>> {
     if atomic_move {
-        imap_uid_copy_or_move(session, "MOVE", uid, target)
+        imap_uid_copy_or_move(session, capture, "MOVE", uid, target)
     } else {
-        imap_uid_copy_or_move(session, "COPY", uid, target)
+        imap_uid_copy_or_move(session, capture, "COPY", uid, target)
     }
 }
 
@@ -1640,7 +1723,12 @@ fn imap_has_uidplus(session: &mut TlsSession) -> bool {
         .unwrap_or(false)
 }
 
-fn imap_move(session: &mut TlsSession, uid: u32, target: &str) -> MailResult<()> {
+fn imap_move(
+    session: &mut TlsSession,
+    capture: &ImapCapture,
+    uid: u32,
+    target: &str,
+) -> MailResult<()> {
     // COPY + \Deleted + EXPUNGE is never a safe fallback: EXPUNGE can remove
     // unrelated messages in the selected mailbox.
     if !imap_has_move(session) {
@@ -1649,7 +1737,7 @@ fn imap_move(session: &mut TlsSession, uid: u32, target: &str) -> MailResult<()>
                 .into(),
         ));
     }
-    imap_copy_or_move(session, uid, target, true).map(|_| ())
+    imap_copy_or_move(session, capture, uid, target, true).map(|_| ())
 }
 
 fn validated_imap_message_id(mail: &Mail) -> MailResult<&str> {
@@ -1844,7 +1932,7 @@ impl MailTransport for ImapSmtpTransport {
         Box::pin(async move {
             let imap_account = account.clone();
             tokio::task::spawn_blocking(move || {
-                let mut session = imap_session(&imap_account)?;
+                let (mut session, _) = imap_session(&imap_account)?;
                 select_mailbox(&mut session, "INBOX")?;
                 let _ = session.logout();
                 Ok::<(), MailError>(())
@@ -1873,7 +1961,7 @@ impl MailTransport for ImapSmtpTransport {
         Box::pin(async move {
             let account = account.clone();
             tokio::task::spawn_blocking(move || {
-                let mut session = imap_session(&account)?;
+                let (mut session, _) = imap_session(&account)?;
                 let mailbox = select_mailbox(&mut session, "INBOX")?;
                 let validity = mailbox
                     .uid_validity
@@ -1978,7 +2066,7 @@ impl MailTransport for ImapSmtpTransport {
             }
             let account = account.clone();
             tokio::task::spawn_blocking(move || {
-                let mut session = imap_session(&account)?;
+                let (mut session, _) = imap_session(&account)?;
                 let result = (|| {
                     let folders = mailbox_infos(&mut session)?;
                     let capabilities = session.capabilities().map_err(MailError::transport)?;
@@ -2093,7 +2181,7 @@ impl MailTransport for ImapSmtpTransport {
             tokio::task::spawn_blocking(move || {
                 let (query, narrowed) = imap_search_query(&plan)?;
                 provider_search_cancelled(&cancel)?;
-                let mut session = imap_session(&account)?;
+                let (mut session, _) = imap_session(&account)?;
                 let result = (|| {
                     let folders = mailbox_infos(&mut session)?;
                     let declared = |attribute: &str| {
@@ -2286,7 +2374,7 @@ impl MailTransport for ImapSmtpTransport {
                     .as_ref()
                     .map(|mailbox| mailbox.path.clone())
                     .unwrap_or_else(|| "INBOX".into());
-                let mut session = imap_session(&account)?;
+                let (mut session, _) = imap_session(&account)?;
                 let result = (|| {
                     let selected = select_mailbox(&mut session, &mailbox_name)?;
                     if selected.uid_validity != Some(validity) {
@@ -2493,7 +2581,7 @@ impl MailTransport for ImapSmtpTransport {
         Box::pin(async move {
             let (account, mail) = (account.clone(), mail.clone());
             tokio::task::spawn_blocking(move || {
-                let mut session = imap_session(&account)?;
+                let (mut session, capture) = imap_session(&account)?;
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
                 let uid = validate_operation_uid(&mut session, &selected, &mail)?;
@@ -2517,7 +2605,7 @@ impl MailTransport for ImapSmtpTransport {
                 if !folders.iter().any(|folder| folder.name == target) {
                     session.create(&target).map_err(MailError::transport)?;
                 }
-                let moved = imap_copy_or_move(&mut session, uid, &target, true)?;
+                let moved = imap_copy_or_move(&mut session, &capture, uid, &target, true)?;
                 let binding = moved.map(|identity| emc2_core::MailMailbox {
                     path: target.clone(),
                     uid_validity: identity.uid_validity.to_string(),
@@ -2542,7 +2630,7 @@ impl MailTransport for ImapSmtpTransport {
         Box::pin(async move {
             let (account, mail) = (account.clone(), mail.clone());
             tokio::task::spawn_blocking(move || {
-                let mut session = imap_session(&account)?;
+                let (mut session, _) = imap_session(&account)?;
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
                 let uid = validate_operation_uid(&mut session, &selected, &mail)?;
@@ -2597,7 +2685,7 @@ impl MailTransport for ImapSmtpTransport {
                     .iter()
                     .map(|(index, _, _)| mails[*index].id.clone())
                     .collect();
-                let mut session = match imap_session(&account) {
+                let (mut session, _) = match imap_session(&account) {
                     Ok(session) => session,
                     Err(error) => {
                         return Err(UnreadBatchFailure {
@@ -2696,7 +2784,7 @@ impl MailTransport for ImapSmtpTransport {
                     ));
                 };
                 let message_id = validated_imap_message_id(&mail)?;
-                let mut session = imap_session(&account)?;
+                let (mut session, capture) = imap_session(&account)?;
                 let uid = validate_bound_imap_message(&mut session, binding, message_id)?;
                 let gmail_copy = account.account.provider == Provider::GmailImap;
                 if (!gmail_copy && !imap_has_move(&mut session)) || !imap_has_uidplus(&mut session) {
@@ -2704,7 +2792,7 @@ impl MailTransport for ImapSmtpTransport {
                         "This server does not support safe Move to Inbox with confirmed identifiers. Move it in your provider.".into(),
                     ));
                 }
-                let moved = imap_copy_or_move(&mut session, uid, "INBOX", !gmail_copy)?;
+                let moved = imap_copy_or_move(&mut session, &capture, uid, "INBOX", !gmail_copy)?;
                 let Some(identity) = moved else {
                     return Err(MailError::Conflict(
                         "Email moved to Inbox, but its new identifiers are unavailable. Sync before changing it again.".into(),
@@ -2728,7 +2816,7 @@ impl MailTransport for ImapSmtpTransport {
         Box::pin(async move {
             let (account, mail) = (account.clone(), mail.clone());
             tokio::task::spawn_blocking(move || {
-                let mut session = imap_session(&account)?;
+                let (mut session, capture) = imap_session(&account)?;
                 let selected =
                     select_mailbox(&mut session, &mailbox_for_operation(&mail, "INBOX"))?;
                 let uid = validate_operation_uid(&mut session, &selected, &mail)?;
@@ -2745,7 +2833,7 @@ impl MailTransport for ImapSmtpTransport {
                         "The Trash folder is unsafe. Move this email in your provider.".into(),
                     ));
                 }
-                imap_move(&mut session, uid, &target)?;
+                imap_move(&mut session, &capture, uid, &target)?;
                 let _ = session.logout();
                 Ok(())
             })
@@ -3573,7 +3661,7 @@ fn validate_imap_attachment_part(
         Some(cancel.clone()),
         Arc::clone(&validation_finished),
     );
-    let (mut session, _cancel_tcp) = match session_result {
+    let (mut session, _cancel_tcp, _capture) = match session_result {
         Ok(parts) => parts,
         Err(error) => {
             validation_finished.store(true, Ordering::SeqCst);
@@ -5805,6 +5893,186 @@ pub(crate) mod test_http {
 }
 
 #[cfg(test)]
+pub(crate) mod test_imap {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+
+    /// Minimal scripted IMAP4rev1 server for the loopback protocol harness.
+    /// It speaks just enough of the protocol for the provider's mutation
+    /// paths and records every client line for exact-shape assertions.
+    pub(crate) struct ImapHarness {
+        pub(crate) port: u16,
+        commands: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ImapHarness {
+        pub(crate) fn start(mailboxes: &[(&str, &str)]) -> Self {
+            Self::start_with_capability(mailboxes, "IMAP4rev1 UIDPLUS MOVE")
+        }
+
+        pub(crate) fn start_with_capability(mailboxes: &[(&str, &str)], capability: &str) -> Self {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .expect("bind loopback IMAP harness");
+            let port = listener.local_addr().expect("harness address").port();
+            let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mailboxes: Vec<(String, String)> = mailboxes
+                .iter()
+                .map(|(attribute, name)| (attribute.to_string(), name.to_string()))
+                .collect();
+            let capability = capability.to_string();
+            let thread_commands = Arc::clone(&commands);
+            let thread_stop = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                while !thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    serve_connection(stream, &mailboxes, &capability, &thread_commands);
+                }
+            });
+            Self {
+                port,
+                commands,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        pub(crate) fn commands(&self) -> Vec<String> {
+            self.commands.lock().expect("commands lock").clone()
+        }
+    }
+
+    impl Drop for ImapHarness {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Nudge the listener so accept() returns and the thread exits.
+            let _ = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn write_line(stream: &mut TcpStream, line: &str) {
+        stream
+            .write_all(format!("{line}\r\n").as_bytes())
+            .expect("write harness response");
+        stream.flush().expect("flush harness response");
+    }
+
+    fn serve_connection(
+        stream: TcpStream,
+        mailboxes: &[(String, String)],
+        capability: &str,
+        commands: &Arc<Mutex<Vec<String>>>,
+    ) {
+        let mut writer = stream.try_clone().expect("clone harness stream");
+        write_line(&mut writer, "* OK IMAP4rev1 harness ready");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line).unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            let trimmed = line.trim_end().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            commands
+                .lock()
+                .expect("commands lock")
+                .push(trimmed.clone());
+            let mut parts = trimmed.splitn(3, ' ');
+            let tag = parts.next().unwrap_or("a0").to_string();
+            let verb = parts.next().unwrap_or_default().to_ascii_uppercase();
+            let rest = parts.next().unwrap_or_default().to_string();
+            match verb.as_str() {
+                "CAPABILITY" => {
+                    write_line(&mut writer, &format!("* CAPABILITY {capability}"));
+                    write_line(&mut writer, &format!("{tag} OK CAPABILITY completed"));
+                }
+                "LOGIN" => {
+                    write_line(&mut writer, &format!("{tag} OK LOGIN completed"));
+                }
+                "SELECT" | "EXAMINE" => {
+                    for line in [
+                        "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)",
+                        "* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Flags permitted",
+                        "* 1 EXISTS",
+                        "* 0 RECENT",
+                        "* OK [UIDVALIDITY 4242] UIDs valid",
+                        "* OK [UIDNEXT 2] Predicted next UID",
+                    ] {
+                        write_line(&mut writer, line);
+                    }
+                    let mode = if verb == "SELECT" {
+                        "READ-WRITE"
+                    } else {
+                        "READ-ONLY"
+                    };
+                    write_line(&mut writer, &format!("{tag} OK [{mode}] {verb} completed"));
+                }
+                "LIST" | "LSUB" => {
+                    for (attribute, name) in mailboxes {
+                        write_line(
+                            &mut writer,
+                            &format!("* LIST ({attribute}) \"/\" \"{name}\""),
+                        );
+                    }
+                    write_line(&mut writer, &format!("{tag} OK {verb} completed"));
+                }
+                "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" => {
+                    write_line(&mut writer, &format!("{tag} OK {verb} completed"));
+                }
+                "UID" => {
+                    let sub = rest
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_uppercase();
+                    match sub.as_str() {
+                        "STORE" => {
+                            write_line(&mut writer, &format!("{tag} OK STORE completed"));
+                        }
+                        "COPY" | "MOVE" => {
+                            let uid = rest.split_whitespace().nth(1).unwrap_or("0");
+                            write_line(
+                                &mut writer,
+                                &format!("{tag} OK [COPYUID 4242 {uid} 77] {sub} completed"),
+                            );
+                        }
+                        _ => {
+                            write_line(&mut writer, &format!("{tag} OK UID completed"));
+                        }
+                    }
+                }
+                "NOOP" => {
+                    write_line(&mut writer, &format!("{tag} OK NOOP completed"));
+                }
+                "LOGOUT" => {
+                    write_line(&mut writer, "* BYE harness logging out");
+                    write_line(&mut writer, &format!("{tag} OK LOGOUT completed"));
+                    return;
+                }
+                _ => {
+                    write_line(
+                        &mut writer,
+                        &format!("{tag} BAD unsupported harness command"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use emc2_core::{Account, AccountCredentials};
@@ -6743,6 +7011,176 @@ mod tests {
                 .as_object()
                 .expect("object")
                 .contains_key("addLabelIds")
+        );
+    }
+
+    fn imap_loopback_account(port: u16) -> StoredAccount {
+        let mut account = account();
+        account.account.provider = Provider::Imap;
+        account.credentials.imap_host = Some("127.0.0.1".into());
+        account.credentials.imap_port = Some(port);
+        account.credentials.username = Some("owner@example.com".into());
+        account.credentials.password = Some("synthetic-password".into());
+        account.credentials.smtp_host = Some("127.0.0.1".into());
+        account.credentials.smtp_port = Some(2525);
+        account
+    }
+
+    fn imap_bound_mail(id: &str, uid: u32) -> Mail {
+        let mut mail = Mail::new(
+            id,
+            "a",
+            format!("4242:{uid}"),
+            "Sender",
+            "sender@example.org",
+            "owner@example.com",
+            "Subject",
+            "Preview",
+            "Body",
+            1,
+        );
+        mail.mailbox = Some(emc2_core::MailMailbox {
+            path: "INBOX".into(),
+            uid_validity: "4242".into(),
+            uid: u64::from(uid),
+        });
+        mail
+    }
+
+    // The plaintext opt-in is process-global; the mutex serializes every
+    // loopback test so it never leaks into another concurrently running test.
+    static IMAP_LOOPBACK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct LoopbackPlaintextGuard;
+
+    impl LoopbackPlaintextGuard {
+        fn arm() -> Self {
+            IMAP_LOOPBACK_PLAINTEXT_TEST.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for LoopbackPlaintextGuard {
+        fn drop(&mut self) {
+            IMAP_LOOPBACK_PLAINTEXT_TEST.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn imap_read_store_uses_exact_non_silent_shape_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[("\\HasNoChildren", "INBOX")]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        transport
+            .set_unread_remote(&account, &imap_bound_mail("one", 11), false)
+            .await
+            .expect("loopback mark-read succeeds");
+        let commands = harness.commands();
+        let store = commands
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID STORE"))
+            .expect("store command reached the server");
+        assert!(
+            store.contains("UID STORE 11 +FLAGS (\\Seen)"),
+            "exact non-silent shape: {store}"
+        );
+        assert!(
+            !store.contains(".SILENT"),
+            "store must stay non-silent like Electron: {store}"
+        );
+        assert!(
+            commands.iter().any(|line| line.contains("SELECT")),
+            "mailbox was selected first"
+        );
+        assert!(
+            commands.iter().any(|line| line.contains("LOGOUT")),
+            "session was closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn imap_unread_batch_joins_uids_in_one_store_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[("\\HasNoChildren", "INBOX")]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        let inbound = |id: &str, uid: u32| {
+            let mut mail = imap_bound_mail(id, uid);
+            // Inbox batch rows carry validity:uid in the remote id only; a
+            // mailbox binding marks already-moved mail, which is ineligible.
+            mail.mailbox = None;
+            mail
+        };
+        let mails = vec![inbound("one", 11), inbound("two", 12)];
+        let outcome = transport
+            .set_unread_remote_batch(&account, &mails, true)
+            .await
+            .expect("loopback mark-unread batch succeeds");
+        assert!(outcome.untouched_mail_ids.is_empty());
+        let commands = harness.commands();
+        let store = commands
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID STORE"))
+            .expect("store command reached the server");
+        assert!(
+            store.contains("UID STORE 11,12 -FLAGS (\\Seen)"),
+            "one joined non-silent store: {store}"
+        );
+    }
+
+    #[tokio::test]
+    async fn imap_archive_moves_to_declared_archive_mailbox_over_loopback() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[
+            ("\\HasNoChildren", "INBOX"),
+            ("\\HasNoChildren \\Archive", "Archive"),
+        ]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        let identity = transport
+            .archive_remote(&account, &imap_bound_mail("one", 11))
+            .await
+            .expect("loopback archive succeeds");
+        let mailbox = identity.mailbox.expect("rebound mailbox identity");
+        assert_eq!(mailbox.path, "Archive");
+        assert_eq!(mailbox.uid, 77, "COPYUID target uid rebinds the row");
+        assert_eq!(mailbox.uid_validity, "4242");
+        let commands = harness.commands();
+        let mv = commands
+            .iter()
+            .find(|line| line.to_ascii_uppercase().contains("UID MOVE"))
+            .expect("atomic MOVE reached the server");
+        assert!(
+            mv.contains("UID MOVE 11"),
+            "move targets the validated uid: {mv}"
+        );
+        assert!(
+            mv.contains("Archive"),
+            "move targets the declared archive mailbox: {mv}"
+        );
+    }
+
+    #[tokio::test]
+    async fn imap_uidvalidity_mismatch_never_reaches_the_server() {
+        let _lock = IMAP_LOOPBACK_ENV_LOCK.lock().await;
+        let _guard = LoopbackPlaintextGuard::arm();
+        let harness = test_imap::ImapHarness::start(&[("\\HasNoChildren", "INBOX")]);
+        let account = imap_loopback_account(harness.port);
+        let transport = ImapSmtpTransport::new();
+        let mut stale = imap_bound_mail("one", 11);
+        stale.remote_id = "9999:11".into();
+        let result = transport.set_unread_remote(&account, &stale, false).await;
+        assert!(matches!(result, Err(MailError::Conflict(_))));
+        let commands = harness.commands();
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line.to_ascii_uppercase().contains("UID STORE")),
+            "stale rows must never be mutated: {commands:?}"
         );
     }
 

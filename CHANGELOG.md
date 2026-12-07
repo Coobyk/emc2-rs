@@ -14,6 +14,9 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Fixed a live IMAP mutation bug: copy/move mailbox rebinding never took effect because the protocol crate strips tagged completion lines, making the COPYUID response code invisible to the identity parser. Copy/move identity is now recovered from a capture tee on the transport stream, so archive, trash and inbox-restore correctly rebind rows to their new UIDs.
+- Added a loopback IMAP protocol harness: a scripted in-process server verifies the exact wire shape of read/unread STORE commands (non-silent, batch-joined), atomic MOVE archive rebinding with COPYUID identity, and the UIDVALIDITY-mismatch guarantee that stale rows never reach the server. Plaintext loopback is gated behind an explicit opt-in and never applies to remote hosts.
+
 - Reader back control now carries the original "Back to mail list" accessible label while keeping the short visible text.
 
 - Time-picker hour columns now use 12-hour AM/PM labels in locales whose browsers show a 12-hour clock (en-US and kin), detected from POSIX locale variables; 24-hour locales keep the zero-padded column.
