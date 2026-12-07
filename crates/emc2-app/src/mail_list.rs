@@ -1495,7 +1495,7 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
                 &icons::SNOOZED
             },
             format!("mail-snooze-{}", row_element_key(&key)),
-            if snoozed { "Return to Inbox" } else { "Snooze" },
+            if snoozed { "Return to inbox" } else { "Snooze" },
             move |state: &mut AppState| {
                 if snoozed {
                     state.unsnooze_mail(&split_mail_key(&snooze_key).1);
@@ -1518,7 +1518,7 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
         theme,
         &icons::TRASH,
         format!("mail-trash-{}", row_element_key(&key)),
-        "Trash",
+        "Move to Trash",
         move |state: &mut AppState| {
             let bare = split_mail_key(&trash_key).1;
             state.open_reader_menu(
@@ -1553,9 +1553,9 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
             },
             format!("mail-read-{}", row_element_key(&key)),
             if mail.unread {
-                "Mark read"
+                "Mark as read"
             } else {
-                "Mark unread"
+                "Mark as unread"
             },
             move |state: &mut AppState| {
                 state.set_mail_unread(&split_mail_key(&read_key).1, !unread);
@@ -1566,9 +1566,9 @@ fn row_quick_actions(theme: &Emc2Theme, mail: &Mail) -> El {
             &icons::PIN,
             format!("mail-pin-action-{}", row_element_key(&key)),
             if mail.pinned.unwrap_or(false) {
-                "Unpin"
+                "Unpin email"
             } else {
-                "Pin"
+                "Pin email"
             },
             move |state: &mut AppState| {
                 state.toggle_pin(&split_mail_key(&pin_key).1);
