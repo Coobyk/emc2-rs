@@ -585,10 +585,12 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
         return Some("Select an email first".into());
     };
     let sent = mail.direction == Some(emc2_core::MailDirection::Sent);
-    let pending = state
-        .mail_mutations
+    let pending = state.mail_mutation_busy(&mail.id);
+    let read_pending = state
+        .pending_reads
         .contains(&(mail.id.clone(), mail.account_id.clone()));
     let pending_reason = || pending.then(|| "An action is pending for this email".into());
+    let reading_reason = || read_pending.then(|| "Update in progress".into());
     let syncing_reason = || state.syncing.then(|| "Mail is syncing".into());
     let compose_reason =
         || (!state.pending_sends.is_empty()).then(|| "Another action is in progress".into());
@@ -609,7 +611,7 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
             } else if !mail.unread {
                 Some("Already read".into())
             } else {
-                pending_reason()
+                reading_reason().or_else(pending_reason)
             }
         }
         MailActionKind::Unread => {
@@ -618,7 +620,9 @@ fn action_disabled(state: &AppState, mail: Option<&Mail>, kind: MailActionKind) 
             } else if mail.unread {
                 Some("Already unread".into())
             } else {
-                pending_reason().or_else(syncing_reason)
+                reading_reason()
+                    .or_else(pending_reason)
+                    .or_else(syncing_reason)
             }
         }
         MailActionKind::Inbox => {
@@ -4009,7 +4013,15 @@ fn canonical_menu_rows(
         (MailActionKind::Open, "Open".into(), Some("Enter"), false),
         (
             MailActionKind::Read,
-            "Mark as read".into(),
+            if mail.as_ref().is_some_and(|mail| {
+                state
+                    .pending_reads
+                    .contains(&(mail.id.clone(), mail.account_id.clone()))
+            }) {
+                "Marking as read…".into()
+            } else {
+                "Mark as read".into()
+            },
             Some("r"),
             false,
         ),
@@ -4226,7 +4238,15 @@ fn reader_overflow_rows(
     let mut entries: Vec<(ReaderOverflowAction, String)> = vec![
         (
             ReaderOverflowAction::Mail(MailActionKind::Read),
-            "Mark as read".into(),
+            if mail.as_ref().is_some_and(|mail| {
+                state
+                    .pending_reads
+                    .contains(&(mail.id.clone(), mail.account_id.clone()))
+            }) {
+                "Marking as read…".into()
+            } else {
+                "Mark as read".into()
+            },
         ),
         (
             ReaderOverflowAction::Mail(MailActionKind::Unread),

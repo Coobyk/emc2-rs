@@ -244,8 +244,9 @@ fn reader_action_groups(
 ) -> (El, El) {
     let id = mail.id.clone();
     let sent = mail.direction == Some(MailDirection::Sent);
-    let mutation_busy = state
-        .mail_mutations
+    let mutation_busy = state.mail_mutation_busy(&mail.id);
+    let read_pending = state
+        .pending_reads
         .contains(&(mail.id.clone(), mail.account_id.clone()));
     let syncing = state.syncing;
     let compose_busy = !state.pending_sends.is_empty();
@@ -414,10 +415,14 @@ fn reader_action_groups(
                     theme,
                     &icons::CHECK,
                     "reader-read",
-                    "Mark as read",
+                    if read_pending {
+                        "Marking as read…"
+                    } else {
+                        "Mark as read"
+                    },
                     ToolbarButtonStyle {
                         labelled,
-                        disabled: mutation_busy || sent || !mail.unread,
+                        disabled: mutation_busy || sent || !mail.unread || read_pending,
                         pressed: false,
                     },
                     move |s: &mut AppState| s.set_mail_unread(&read_id, false),
@@ -429,7 +434,7 @@ fn reader_action_groups(
                     "Mark as unread",
                     ToolbarButtonStyle {
                         labelled,
-                        disabled: mutation_busy || syncing || sent || mail.unread,
+                        disabled: mutation_busy || syncing || sent || mail.unread || read_pending,
                         pressed: false,
                     },
                     move |s: &mut AppState| s.set_mail_unread(&unread_id, true),
@@ -538,11 +543,28 @@ fn reader_action_groups(
         ));
     }
 
-    let left = row()
+    let mut left = row()
         .key("reader-action-groups")
         .center_y()
         .gap(2.0)
         .children(leading);
+    let status_text = if read_pending {
+        Some("Read update pending.")
+    } else if mutation_busy {
+        Some("Updating email…")
+    } else {
+        None
+    };
+    if let Some(status_text) = status_text {
+        left = left.child(
+            text(status_text)
+                .key("reader-action-status")
+                .role("status")
+                .ml(6.0)
+                .font(TextStyle::new(theme.scaled(12.5), 400.0))
+                .color(theme.text_secondary),
+        );
+    }
 
     let mut right = row().center_y().gap(3.0);
     right = right.child(reader_tool_group(
@@ -6334,6 +6356,24 @@ mod tests {
                             && input.google[0].calendar_ids == vec!["primary".to_string()]
                 ))
         );
+    }
+
+    #[test]
+    fn pending_read_shows_exact_toolbar_status_without_optimistic_read_state() {
+        let mut state = AppState::demo();
+        state.open_mail("work-001");
+        assert!(state.pending_reads.iter().any(|(id, _)| id == "work-001"));
+        let mut runtime = Runtime::new(state, reader_view, (900.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let text = visible_text(&runtime);
+        assert!(text.contains("Read update pending."), "{text}");
+        let mail = runtime
+            .state
+            .messages
+            .iter()
+            .find(|mail| mail.id == "work-001")
+            .expect("fixture mail");
+        assert!(mail.unread);
     }
 
     #[test]

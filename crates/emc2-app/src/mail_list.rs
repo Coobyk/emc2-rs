@@ -2929,6 +2929,21 @@ mod tests {
         let key = mail_key(&state.messages[1]);
         open_mail_exact(&mut state, &key);
         assert!(state.messages[0].unread);
+        assert!(
+            state.messages[1].unread,
+            "read-on-open waits for provider confirmation"
+        );
+        assert_eq!(
+            state.pending_reads.iter().collect::<Vec<_>>(),
+            vec![&(
+                state.messages[1].id.clone(),
+                state.messages[1].account_id.clone()
+            )]
+        );
+        let remote_id = state.messages[1].remote_id.clone();
+        let account_id = state.messages[1].account_id.clone();
+        state.finish_opened_mail_read("same", &account_id, &remote_id, Ok(()));
+        assert!(state.messages[0].unread);
         assert!(!state.messages[1].unread);
         assert_eq!(state.open_mail_id.as_deref(), Some("same"));
         assert_eq!(state.cursor_mail_id.as_deref(), Some(key.as_str()));

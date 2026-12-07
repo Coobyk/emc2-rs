@@ -1585,6 +1585,7 @@ pub enum BackendCommand {
         action: BulkMailAction,
     },
     SaveMailReadBatch(Vec<Mail>),
+    MarkOpenedMailRead(Mail),
     ExpandConversation {
         mail_id: String,
         account_id: String,
@@ -2105,6 +2106,7 @@ pub struct AppState {
     pub linux_local_key_fallback: bool,
     pub pending_commands: Vec<BackendCommand>,
     pub mail_mutations: BTreeSet<(String, String)>,
+    pub pending_reads: BTreeSet<(String, String)>,
     pub forward_preparation: Option<PendingForwardPreparation>,
     pub compose_generation: u64,
     pub(crate) bulk_mail_batch: Option<ActiveBulkMailBatch>,
@@ -2348,6 +2350,7 @@ impl AppState {
             linux_local_key_fallback: false,
             pending_commands: Vec::new(),
             mail_mutations: BTreeSet::new(),
+            pending_reads: BTreeSet::new(),
             forward_preparation: None,
             compose_generation: 0,
             bulk_mail_batch: None,
@@ -3721,6 +3724,10 @@ impl AppState {
         self.mail_mutations
             .iter()
             .any(|(_, account)| account == account_id)
+            || self
+                .pending_reads
+                .iter()
+                .any(|(_, account)| account == account_id)
             || self.bulk_mail_batch.as_ref().is_some_and(|batch| {
                 batch
                     .pending
@@ -3737,6 +3744,9 @@ impl AppState {
             let mail = &self.messages[index];
             self.bulk_batch_has_index(index)
                 || self.sent_sync_accounts.contains(&mail.account_id)
+                || self
+                    .pending_reads
+                    .contains(&(mail.id.clone(), mail.account_id.clone()))
                 || self
                     .mail_mutations
                     .contains(&(mail.id.clone(), mail.account_id.clone()))
@@ -4260,6 +4270,26 @@ impl AppState {
         }
     }
 
+    fn submit_read_if_actionable(&mut self, index: usize) {
+        let identity = (
+            self.messages[index].id.clone(),
+            self.messages[index].account_id.clone(),
+        );
+        let read_submit_blocked = self.messages[index].direction == Some(MailDirection::Sent)
+            || self.bulk_batch_has_index(index)
+            || self.mail_mutations.contains(&identity);
+        if self.messages[index].unread
+            && !read_submit_blocked
+            && !self.pending_reads.contains(&identity)
+        {
+            self.pending_reads.insert(identity);
+            self.pending_commands
+                .push(BackendCommand::MarkOpenedMailRead(
+                    self.messages[index].clone(),
+                ));
+        }
+    }
+
     pub fn open_mail(&mut self, id: &str) {
         let conversation = self.conversation_for(id);
         if conversation.is_empty() {
@@ -4279,15 +4309,7 @@ impl AppState {
             self.conversation_notes_open.clear();
             self.conversation_expansion_errors.clear();
         }
-        let mutation_busy = self.mail_mutation_busy(id);
-        let mut marked_read = false;
-        if self.messages[index].unread && !mutation_busy {
-            self.messages[index].unread = false;
-            marked_read = true;
-        }
-        if marked_read {
-            self.save_mail_command(id);
-        }
+        self.submit_read_if_actionable(index);
         self.open_mail_id = Some(opened_id);
         self.cursor_mail_id = Some(id.to_string());
         self.expanded_thread_ids
@@ -6432,6 +6454,12 @@ impl AppState {
         if self.mail_mutation_busy(mail_id) {
             return;
         }
+        if !unread {
+            if let Some(index) = selection_key_index(&self.messages, mail_id) {
+                self.submit_read_if_actionable(index);
+            }
+            return;
+        }
         let mut changed = false;
         if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == mail_id)
             && !is_sent(mail)
@@ -7181,6 +7209,38 @@ impl AppState {
         }
     }
 
+    pub fn finish_opened_mail_read(
+        &mut self,
+        mail_id: &str,
+        account_id: &str,
+        remote_id: &str,
+        result: Result<(), String>,
+    ) {
+        self.pending_reads
+            .remove(&(mail_id.to_string(), account_id.to_string()));
+        match result {
+            Ok(()) => {
+                if let Some(index) = self.messages.iter().position(|mail| {
+                    mail.id == mail_id
+                        && mail.account_id == account_id
+                        && mail.remote_id == remote_id
+                }) {
+                    self.messages[index].unread = false;
+                    if let Some(labels) = self.messages[index].label_ids.as_mut() {
+                        labels.retain(|label| label != "UNREAD");
+                    }
+                }
+            }
+            Err(error) => {
+                self.push_toast(
+                    format!("{error} Use Mark as read or reopen the email to retry."),
+                    ToastKind::Error,
+                    None,
+                );
+            }
+        }
+    }
+
     pub fn finish_demo_mail_mutation(&mut self, mail_id: &str, account_id: &str) {
         self.mail_mutations
             .remove(&(mail_id.to_string(), account_id.to_string()));
@@ -7198,8 +7258,21 @@ impl AppState {
     }
 
     pub fn finish_demo_mail_mutations(&mut self) -> bool {
-        if !self.demo_mode || self.mail_mutations.is_empty() {
+        if !self.demo_mode || (self.mail_mutations.is_empty() && self.pending_reads.is_empty()) {
             return false;
+        }
+        let pending_reads = self.pending_reads.iter().cloned().collect::<Vec<_>>();
+        for (mail_id, account_id) in pending_reads {
+            if let Some(remote_id) = self
+                .messages
+                .iter()
+                .find(|mail| mail.id == mail_id && mail.account_id == account_id)
+                .map(|mail| mail.remote_id.clone())
+            {
+                self.finish_opened_mail_read(&mail_id, &account_id, &remote_id, Ok(()));
+            } else {
+                self.pending_reads.remove(&(mail_id, account_id));
+            }
         }
         if let Some(batch) = self.bulk_mail_batch.as_mut() {
             for key in std::mem::take(&mut batch.pending) {
@@ -7259,6 +7332,7 @@ impl AppState {
                 BackendCommand::SaveMail(_)
                     | BackendCommand::SaveMailBulkAction { .. }
                     | BackendCommand::SaveMailReadBatch(_)
+                    | BackendCommand::MarkOpenedMailRead(_)
                     | BackendCommand::PrepareForward { .. }
             )
         });
@@ -8633,6 +8707,129 @@ mod tests {
     }
 
     #[test]
+    fn opened_read_is_coalesced_nonoptimistic_identity_checked_and_blocks_mutations() {
+        let mut state = AppState::demo();
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.unread && mail.direction != Some(MailDirection::Sent))
+            .expect("unread fixture")
+            .clone();
+        state.open_mail(&mail.id);
+        state.open_mail(&mail.id);
+        assert_eq!(
+            state
+                .pending_commands
+                .iter()
+                .filter(|command| matches!(command, BackendCommand::MarkOpenedMailRead(_)))
+                .count(),
+            1,
+            "a pending open-read is coalesced"
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|current| current.id == mail.id)
+                .is_some_and(|current| current.unread),
+            "read-on-open is not optimistic"
+        );
+        assert!(state.mail_mutation_busy(&mail.id));
+
+        state.finish_opened_mail_read(&mail.id, &mail.account_id, "stale-remote", Ok(()));
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|current| current.id == mail.id)
+                .is_some_and(|current| current.unread),
+            "a changed remote identity is not marked read"
+        );
+        state.finish_opened_mail_read(&mail.id, &mail.account_id, &mail.remote_id, Ok(()));
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|current| current.id == mail.id)
+                .is_some_and(|current| !current.unread)
+        );
+        assert!(!state.mail_mutation_busy(&mail.id));
+    }
+
+    #[test]
+    fn manual_mark_read_uses_the_same_nonoptimistic_pending_read_path() {
+        let mut state = AppState::demo();
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.unread && mail.direction != Some(MailDirection::Sent))
+            .expect("unread fixture")
+            .clone();
+        state.set_mail_unread(&mail.id, false);
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|current| current.id == mail.id)
+                .is_some_and(|current| current.unread),
+            "manual read waits for the provider"
+        );
+        assert_eq!(state.pending_reads.len(), 1);
+        assert!(state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::MarkOpenedMailRead(requested) if requested.id == mail.id
+        )));
+        assert!(!state.pending_commands.iter().any(|command| matches!(
+            command,
+            BackendCommand::SaveMail(requested) if requested.id == mail.id
+        )));
+        state.finish_opened_mail_read(&mail.id, &mail.account_id, &mail.remote_id, Ok(()));
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|current| current.id == mail.id)
+                .is_some_and(|current| !current.unread)
+        );
+    }
+
+    #[test]
+    fn opened_read_failure_uses_exact_retry_notice_and_can_be_retried() {
+        let mut state = AppState::demo();
+        let mail = state
+            .messages
+            .iter()
+            .find(|mail| mail.unread && mail.direction != Some(MailDirection::Sent))
+            .expect("unread fixture")
+            .clone();
+        state.open_mail(&mail.id);
+        state.finish_opened_mail_read(
+            &mail.id,
+            &mail.account_id,
+            &mail.remote_id,
+            Err("offline".into()),
+        );
+        assert_eq!(
+            state.toasts.last().map(|toast| toast.message.as_str()),
+            Some("offline Use Mark as read or reopen the email to retry.")
+        );
+        assert!(state.pending_reads.is_empty());
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|current| current.id == mail.id)
+                .is_some_and(|current| current.unread)
+        );
+        state.open_mail(&mail.id);
+        assert_eq!(
+            state.pending_reads.len(),
+            1,
+            "reopening retries after failure"
+        );
+    }
+
+    #[test]
     fn keyboard_navigation_archive_reader_escape_and_command_palette_work() {
         let mut state = AppState::demo();
         state.route = NavRoute::Mail(MailView::Inbox);
@@ -8651,9 +8848,18 @@ mod tests {
                 .messages
                 .iter()
                 .find(|mail| mail.id == first)
+                .is_some_and(|mail| mail.unread),
+            "read-on-open is not optimistic"
+        );
+        assert!(!state.pending_reads.is_empty());
+        state.finish_demo_mail_mutations();
+        assert!(
+            state
+                .messages
+                .iter()
+                .find(|mail| mail.id == first)
                 .is_some_and(|mail| !mail.unread)
         );
-        state.finish_demo_mail_mutations();
 
         assert!(state.handle_key_shortcut(key_text("e"), Mods::default()));
         assert!(

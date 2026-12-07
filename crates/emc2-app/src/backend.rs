@@ -315,6 +315,13 @@ pub enum BackendEvent {
         result: Result<(), String>,
         provider_attempted: bool,
     },
+    OpenedMailReadFinished {
+        mail_id: String,
+        account_id: String,
+        remote_id: String,
+        result: Result<(), String>,
+        refresh_failed: bool,
+    },
     ConversationExpansionFinished {
         mail_id: String,
         account_id: String,
@@ -1938,6 +1945,55 @@ impl BackendWorker {
         });
     }
 
+    async fn mark_opened_mail_read_with_event(&self, mail: Mail) -> Result<(), BackendError> {
+        let mail_id = mail.id.clone();
+        let account_id = mail.account_id.clone();
+        let remote_id = mail.remote_id.clone();
+        let result = self.mark_opened_mail_read(&mail).await;
+        let refresh_failed = result.as_ref().copied().unwrap_or(false);
+        self.sink.emit(BackendEvent::OpenedMailReadFinished {
+            mail_id,
+            account_id,
+            remote_id,
+            result: result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            refresh_failed,
+        });
+        result.map(|_| ())
+    }
+
+    async fn mark_opened_mail_read(&self, requested: &Mail) -> Result<bool, BackendError> {
+        let before = self
+            .store
+            .get_mail(&requested.id)?
+            .ok_or_else(|| BackendError("Message not found.".into()))?;
+        if before.account_id != requested.account_id {
+            return Err(BackendError("Message account changed.".into()));
+        }
+        if !before.unread {
+            return Ok(false);
+        }
+        let account = self
+            .store
+            .get_account(&before.account_id)?
+            .ok_or_else(|| BackendError("Account not found.".into()))?;
+        self.service
+            .transport()
+            .set_unread_remote(&account, &before, false)
+            .await?;
+        let mut updated = self.store.get_mail(&requested.id)?.ok_or_else(|| {
+            BackendError("Message changed or disappeared after the provider update.".into())
+        })?;
+        updated.unread = false;
+        if let Some(labels) = updated.label_ids.as_mut() {
+            labels.retain(|label| label != "UNREAD");
+        }
+        self.store.save_mail(&updated)?;
+        Ok(!self.publish_snapshot())
+    }
+
     async fn save_mail_with_event(&self, mail: Mail) -> Result<(), BackendError> {
         let mail_id = mail.id.clone();
         let account_id = mail.account_id.clone();
@@ -2290,6 +2346,9 @@ impl BackendWorker {
             }
             BackendCommand::SaveMailReadBatch(mails) => {
                 self.save_read_batch_with_events(mails).await
+            }
+            BackendCommand::MarkOpenedMailRead(mail) => {
+                self.mark_opened_mail_read_with_event(mail).await
             }
             BackendCommand::ExpandConversation {
                 mail_id,
@@ -7088,7 +7147,8 @@ mod tests {
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. }
-                | BackendEvent::SentSyncFinished { .. } => {}
+                | BackendEvent::SentSyncFinished { .. }
+                | BackendEvent::OpenedMailReadFinished { .. } => {}
             }
         }
         assert!(saw_connect);
@@ -7231,7 +7291,8 @@ mod tests {
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. }
-                | BackendEvent::SentSyncFinished { .. } => {}
+                | BackendEvent::SentSyncFinished { .. }
+                | BackendEvent::OpenedMailReadFinished { .. } => {}
             }
         }
 
@@ -7519,7 +7580,8 @@ mod tests {
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. }
-                | BackendEvent::SentSyncFinished { .. } => {}
+                | BackendEvent::SentSyncFinished { .. }
+                | BackendEvent::OpenedMailReadFinished { .. } => {}
             }
         }
 
@@ -7606,7 +7668,8 @@ mod tests {
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. }
-                | BackendEvent::SentSyncFinished { .. } => {}
+                | BackendEvent::SentSyncFinished { .. }
+                | BackendEvent::OpenedMailReadFinished { .. } => {}
             }
         }
 
@@ -8033,7 +8096,8 @@ mod tests {
                 | BackendEvent::ProviderSearchFinished { .. }
                 | BackendEvent::ConversationExpansionFinished { .. }
                 | BackendEvent::OfferTimesFinished { .. }
-                | BackendEvent::SentSyncFinished { .. } => {}
+                | BackendEvent::SentSyncFinished { .. }
+                | BackendEvent::OpenedMailReadFinished { .. } => {}
             }
         }
 
@@ -9491,6 +9555,50 @@ mod tests {
         assert!(merged.archived);
         assert_eq!(merged.direction, Some(MailDirection::Sent));
         assert_eq!(merged.pinned, None);
+    }
+
+    #[test]
+    fn backend_opened_read_waits_for_provider_and_preserves_absent_labels() {
+        let (store, dir) = synthetic_store("opened-read");
+        let transport = Arc::new(MockTransport::new());
+        let mut mail = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| mail.unread && mail.direction != Some(MailDirection::Sent))
+            .expect("unread fixture");
+        mail.label_ids = None;
+        store.save_mail(&mail).expect("save read fixture");
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        bridge
+            .send(BackendCommand::MarkOpenedMailRead(mail.clone()))
+            .expect("opened read command");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let finished = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "opened read timed out"
+            );
+            if let Some(event) = bridge.recv_event(Duration::from_secs(1))
+                && let BackendEvent::OpenedMailReadFinished { result, .. } = event
+            {
+                break result;
+            }
+        };
+        assert_eq!(finished, Ok(()));
+        assert!(transport.calls().iter().any(|call| matches!(
+            call,
+            MockCall::Unread { mail_id, unread: false } if mail_id == &mail.id
+        )));
+        let stored = store
+            .get_mail(&mail.id)
+            .expect("read mail")
+            .expect("mail stored");
+        assert!(!stored.unread);
+        assert_eq!(
+            stored.label_ids, None,
+            "absent labels stay absent like Electron"
+        );
     }
 
     #[test]

@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Read-on-open and manual Mark as read now use the Electron pending-read contract: the cached unread state is not changed optimistically, duplicate submissions are coalesced, Sent/bulk/mutation conflicts are enforced before submission, other mutations and selection controls stay locked while the provider write is pending, confirmation updates only the same account/message/remote identity and removes UNREAD without inventing labels, and failures or post-success refresh failures use the original retry/refresh notices. Reader controls expose “Marking as read…” and “Read update pending.” while the write is active.
+
 - Sent evidence synchronization is now implemented: Sent and All cached expose the original Fetch Sent control, Workbench coverage exposes the exact evidence disclosure and per-account fetch controls, Gmail imports bounded raw Sent pages, IMAP imports through a strictly unique selectable localized Sent folder with read-only mailbox identity/stability validation, imported evidence is encrypted with the Electron merge contract, success/failure coverage is persisted for conversation completeness notes, and the original success/partial-failure notices are used.
 
 - Conversation interaction now matches the Electron reader more closely: opening a conversation expands only the selected message by default, every other message exposes Select for actions and a message-scoped context menu, conversation rows support Enter/Left/Right/Up/Down/Home/End expand/collapse/focus behavior, and missing-message coverage is hidden behind the original disclosure with exact older/Sent, IMAP-reference and sent-import limitation notes.

@@ -885,6 +885,23 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             state.record_bulk_mail_result(&mail_id, &account_id, &result, provider_attempted);
             state.mail_mutations.remove(&(mail_id, account_id));
         }
+        BackendEvent::OpenedMailReadFinished {
+            mail_id,
+            account_id,
+            remote_id,
+            result,
+            refresh_failed,
+        } => {
+            state.finish_opened_mail_read(&mail_id, &account_id, &remote_id, result);
+            if refresh_failed {
+                push_backend_toast(
+                    state,
+                    ToastKind::Error,
+                    "Email marked as read. Inbox refresh failed. Refresh the inbox separately."
+                        .to_string(),
+                );
+            }
+        }
         BackendEvent::DraftSaveFinished {
             client_draft_id,
             result,
