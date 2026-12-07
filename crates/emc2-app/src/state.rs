@@ -1482,6 +1482,7 @@ pub struct BackupPreviewState {
 pub enum BackendCommand {
     SyncAll,
     SaveMail(Mail),
+    SaveMailReadBatch(Vec<Mail>),
     DeleteMail(String),
     SaveRule(Rule),
     DeleteRule(String),
@@ -3657,18 +3658,21 @@ impl AppState {
     pub fn bulk_archive(&mut self) {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         for id in &ids {
-            let mutation_busy = self.mail_mutation_busy(id);
-            let mut changed = false;
-            if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+            let mutation_busy = self.selected_mail_mutation_busy(id);
+            let mut saved = None;
+            if let Some(mail) = self
+                .messages
+                .iter_mut()
+                .find(|mail| selection_key_matches(mail, id))
                 && !mutation_busy
                 && !mail.archived
                 && !is_sent(mail)
             {
                 mail.archived = true;
-                changed = true;
+                saved = Some(mail.id.clone());
             }
-            if changed {
-                self.save_mail_command(id);
+            if let Some(mail_id) = saved {
+                self.save_mail_command(&mail_id);
             }
         }
         self.selected_mail_ids.clear();
@@ -3678,9 +3682,12 @@ impl AppState {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
         let now = self.now_ms();
         for id in &ids {
-            let mutation_busy = self.mail_mutation_busy(id);
-            let mut changed = false;
-            if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+            let mutation_busy = self.selected_mail_mutation_busy(id);
+            let mut saved = None;
+            if let Some(mail) = self
+                .messages
+                .iter_mut()
+                .find(|mail| selection_key_matches(mail, id))
                 && !mutation_busy
                 && mail.handled.is_none()
                 && !mail.archived
@@ -3693,10 +3700,10 @@ impl AppState {
                     agent_name: None,
                     reason: Some("Marked handled locally".into()),
                 });
-                changed = true;
+                saved = Some(mail.id.clone());
             }
-            if changed {
-                self.save_mail_command(id);
+            if let Some(mail_id) = saved {
+                self.save_mail_command(&mail_id);
             }
         }
         self.selected_mail_ids.clear();
@@ -3704,20 +3711,30 @@ impl AppState {
 
     pub fn bulk_mark_read(&mut self, unread: bool) {
         let ids: Vec<String> = self.selected_mail_ids.iter().cloned().collect();
+        let mut updated = Vec::new();
         for id in &ids {
-            let mutation_busy = self.mail_mutation_busy(id);
-            let mut changed = false;
-            if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+            let mutation_busy = self.selected_mail_mutation_busy(id);
+            let mut saved = None;
+            if let Some(mail) = self
+                .messages
+                .iter_mut()
+                .find(|mail| selection_key_matches(mail, id))
                 && !mutation_busy
                 && !is_sent(mail)
                 && mail.unread != unread
             {
                 mail.unread = unread;
-                changed = true;
+                saved = Some(mail.clone());
             }
-            if changed {
-                self.save_mail_command(id);
+            if let Some(mail) = saved {
+                self.mail_mutations
+                    .insert((mail.id.clone(), mail.account_id.clone()));
+                updated.push(mail);
             }
+        }
+        if !updated.is_empty() {
+            self.pending_commands
+                .push(BackendCommand::SaveMailReadBatch(updated));
         }
         self.selected_mail_ids.clear();
     }
@@ -3727,20 +3744,23 @@ impl AppState {
         let all_pinned = ids.iter().all(|id| {
             self.messages
                 .iter()
-                .find(|mail| mail.id == *id)
+                .find(|mail| selection_key_matches(mail, id))
                 .is_some_and(|mail| mail.pinned.unwrap_or(false))
         });
         for id in &ids {
-            let mutation_busy = self.mail_mutation_busy(id);
-            let mut changed = false;
-            if let Some(mail) = self.messages.iter_mut().find(|mail| mail.id == *id)
+            let mutation_busy = self.selected_mail_mutation_busy(id);
+            let mut saved = None;
+            if let Some(mail) = self
+                .messages
+                .iter_mut()
+                .find(|mail| selection_key_matches(mail, id))
                 && !mutation_busy
             {
                 mail.pinned = Some(!all_pinned);
-                changed = true;
+                saved = Some(mail.id.clone());
             }
-            if changed {
-                self.save_mail_command(id);
+            if let Some(mail_id) = saved {
+                self.save_mail_command(&mail_id);
             }
         }
     }
@@ -3846,6 +3866,19 @@ impl AppState {
             .and_then(|cursor| ids.iter().position(|id| id == cursor))
             .map_or(ids[0].clone(), |index| ids[index.saturating_sub(1)].clone());
         self.cursor_mail_id = Some(previous);
+    }
+
+    fn selected_mail_mutation_busy(&self, key: &str) -> bool {
+        if !self.pending_sends.is_empty() {
+            return true;
+        }
+        self.messages
+            .iter()
+            .find(|mail| selection_key_matches(mail, key))
+            .is_some_and(|mail| {
+                self.mail_mutations
+                    .contains(&(mail.id.clone(), mail.account_id.clone()))
+            })
     }
 
     pub fn undo_action_blocked(&self, action: &UndoAction) -> bool {
@@ -6571,8 +6604,12 @@ impl AppState {
             return false;
         }
         self.mail_mutations.clear();
-        self.pending_commands
-            .retain(|command| !matches!(command, BackendCommand::SaveMail(_)));
+        self.pending_commands.retain(|command| {
+            !matches!(
+                command,
+                BackendCommand::SaveMail(_) | BackendCommand::SaveMailReadBatch(_)
+            )
+        });
         true
     }
 
@@ -6698,6 +6735,21 @@ fn calendar_day(now: i64) -> (String, (i32, u32)) {
         format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()),
         (date.year(), date.month()),
     )
+}
+
+fn decode_selection_key_part(value: &str) -> String {
+    value
+        .replace("%1F", &'\u{1f}'.to_string())
+        .replace("%25", "%")
+}
+
+fn selection_key_matches(mail: &Mail, key: &str) -> bool {
+    if let Some((account, id)) = key.split_once('\u{1f}') {
+        mail.account_id == decode_selection_key_part(account)
+            && mail.id == decode_selection_key_part(id)
+    } else {
+        mail.id == decode_selection_key_part(key)
+    }
 }
 
 fn is_sent(mail: &Mail) -> bool {
@@ -7101,6 +7153,40 @@ mod tests {
         assert!(
             !state.toasts.iter().any(|current| current.id == toast.id),
             "a conflict consumes the undo receipt without retrying it"
+        );
+    }
+
+    #[test]
+    fn bulk_read_batches_changed_messages_and_skips_busy_or_unchanged_rows() {
+        let mut state = AppState::demo();
+        let first = state.messages[0].id.clone();
+        let second = state.messages[1].id.clone();
+        state.messages[0].unread = true;
+        state.messages[1].unread = true;
+        state.messages[2].unread = true;
+        let composite = format!("{}\u{1f}{first}", state.messages[0].account_id);
+        state.selected_mail_ids = [composite, second.clone(), state.messages[2].id.clone()]
+            .into_iter()
+            .collect();
+        state
+            .mail_mutations
+            .insert((second.clone(), state.messages[1].account_id.clone()));
+        state.bulk_mark_read(false);
+        assert!(state.selected_mail_ids.is_empty());
+        let batches: Vec<&[Mail]> = state
+            .pending_commands
+            .iter()
+            .filter_map(|command| match command {
+                BackendCommand::SaveMailReadBatch(mails) => Some(mails.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 2);
+        assert!(
+            batches[0]
+                .iter()
+                .all(|mail| !mail.unread && mail.id != second)
         );
     }
 

@@ -173,9 +173,15 @@ still require current test receipts before being claimed for a change:
   provider/local persistence finishes. Opening a message is not blocked by a
   pending mutation, but its read update and other archive/snooze/handled/pin/
   trash/inbox/read mutations wait for that mail action or active send enqueue;
-  bulk operations skip busy messages. The exact Electron random-ciphertext
-  record-version plus HMAC receipt token representation is still approximated
-  by in-memory semantic fingerprints.
+  bulk operations skip busy messages, and bulk selection resolves composite
+  account/message keys exactly. Bulk read/unread work groups by account and
+  uses Gmail `batchModify` or eligible IMAP Inbox UID batching; provider-
+  untouched rows fall back singly, while post-submission partial failures are
+  treated as unknown and are not retried automatically. The exact Electron
+  random-ciphertext record-version plus HMAC receipt token representation is
+  still approximated by in-memory semantic fingerprints, batch outcome review
+  UI is not yet pixel/behavior complete, and IMAP success confirmation is
+  limited by the protocol crate's command result surface.
 - MCP is loopback-only on the original fixed `127.0.0.1:32145/mcp` endpoint
   and off by default. The legacy/master token has no account access. Agent
   grants enforce exact account/tool scope, proposal digests and current

@@ -644,6 +644,23 @@ pub struct ProviderSearchFetch {
 
 pub type ProviderSearchKnown = Arc<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
 
+/// Messages returned as untouched were not submitted to the provider and must
+/// use the ordinary single-message path. Messages marked unknown may have been
+/// changed remotely; callers must never retry them automatically.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnreadBatchOutcome {
+    pub untouched_mail_ids: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct UnreadBatchFailure {
+    pub error: MailError,
+    pub untouched_mail_ids: Vec<String>,
+    pub unknown_mail_ids: Vec<String>,
+}
+
+pub type UnreadBatchResult = Result<UnreadBatchOutcome, UnreadBatchFailure>;
+
 fn provider_search_cancelled(cancel: &AtomicBool) -> MailResult<()> {
     if cancel.load(Ordering::Relaxed) {
         Err(MailError::InvalidInput("cancelled".into()))
@@ -749,6 +766,15 @@ pub trait MailTransport: Send + Sync {
         mail: &'a Mail,
         unread: bool,
     ) -> BoxFuture<'a, MailResult<()>>;
+    fn set_unread_remote_batch<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        mails: &'a [Mail],
+        _unread: bool,
+    ) -> BoxFuture<'a, UnreadBatchResult> {
+        let untouched_mail_ids = mails.iter().map(|mail| mail.id.clone()).collect();
+        Box::pin(async move { Ok(UnreadBatchOutcome { untouched_mail_ids }) })
+    }
     fn restore_remote<'a>(
         &'a self,
         _account: &'a StoredAccount,
@@ -917,6 +943,24 @@ impl ProviderPresets {
 pub struct SendResult {
     pub message_id: Option<String>,
     pub sent_copy_warning: Option<String>,
+}
+
+fn imap_batch_uid(mail: &Mail) -> Option<(String, u32)> {
+    if mail.archived
+        || mail.mailbox.is_some()
+        || matches!(mail.direction, Some(MailDirection::Sent))
+    {
+        return None;
+    }
+    let (validity, uid) = mail.remote_id.split_once(':')?;
+    if validity.is_empty() || !validity.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let parsed_uid = uid.parse::<u32>().ok()?;
+    if parsed_uid == 0 || uid != parsed_uid.to_string() {
+        return None;
+    }
+    Some((validity.to_string(), parsed_uid))
 }
 
 fn remote_parts(mail: &Mail) -> MailResult<(u32, u32)> {
@@ -2289,6 +2333,112 @@ impl MailTransport for ImapSmtpTransport {
             .map_err(|_| MailError::Join)?
         })
     }
+
+    fn set_unread_remote_batch<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mails: &'a [Mail],
+        unread: bool,
+    ) -> BoxFuture<'a, UnreadBatchResult> {
+        Box::pin(async move {
+            let (account, mails) = (account.clone(), mails.to_vec());
+            let join_unknown: Vec<String> = mails.iter().map(|mail| mail.id.clone()).collect();
+            tokio::task::spawn_blocking(move || {
+                let parsed: Vec<Option<(String, u32)>> = mails.iter().map(imap_batch_uid).collect();
+                let eligible: Vec<(usize, String, u32)> = parsed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, parts)| {
+                        parts
+                            .as_ref()
+                            .map(|(validity, uid)| (index, validity.clone(), *uid))
+                    })
+                    .collect();
+                let initially_untouchable: Vec<String> = parsed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, parts)| parts.is_none())
+                    .map(|(index, _)| mails[index].id.clone())
+                    .collect();
+                let initially_attempted: Vec<String> = eligible
+                    .iter()
+                    .map(|(index, _, _)| mails[*index].id.clone())
+                    .collect();
+                let mut session = match imap_session(&account) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        return Err(UnreadBatchFailure {
+                            error,
+                            untouched_mail_ids: initially_untouchable,
+                            unknown_mail_ids: initially_attempted,
+                        });
+                    }
+                };
+                let result = (|| {
+                    let selected = match select_mailbox(&mut session, "INBOX") {
+                        Ok(selected) => selected,
+                        Err(error) => {
+                            return Err(UnreadBatchFailure {
+                                error,
+                                untouched_mail_ids: initially_untouchable.clone(),
+                                unknown_mail_ids: initially_attempted.clone(),
+                            });
+                        }
+                    };
+                    let current_validity =
+                        selected.uid_validity.map(|validity| validity.to_string());
+                    let mut untouched = initially_untouchable.clone();
+                    let mut candidates = Vec::new();
+                    for (index, validity, uid) in &eligible {
+                        if current_validity.as_ref() == Some(validity) {
+                            candidates.push((*index, *uid));
+                        } else {
+                            untouched.push(mails[*index].id.clone());
+                        }
+                    }
+                    if candidates.is_empty() {
+                        return Ok(UnreadBatchOutcome {
+                            untouched_mail_ids: untouched,
+                        });
+                    }
+                    let set = candidates
+                        .iter()
+                        .map(|(_, uid)| uid.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    match session.uid_store(
+                        set,
+                        if unread {
+                            "-FLAGS.SILENT (\\Seen)"
+                        } else {
+                            "+FLAGS.SILENT (\\Seen)"
+                        },
+                    ) {
+                        Ok(_) => Ok(UnreadBatchOutcome {
+                            untouched_mail_ids: untouched,
+                        }),
+                        Err(error) => Err(UnreadBatchFailure {
+                            error: MailError::transport(error),
+                            untouched_mail_ids: untouched,
+                            unknown_mail_ids: candidates
+                                .iter()
+                                .map(|(index, _)| mails[*index].id.clone())
+                                .collect(),
+                        }),
+                    }
+                })();
+                let _ = session.logout();
+                result
+            })
+            .await
+            .map_err(|_| UnreadBatchFailure {
+                error: MailError::Join,
+                untouched_mail_ids: Vec::new(),
+                unknown_mail_ids: join_unknown,
+            })?
+        })
+    }
+
     fn restore_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -3889,6 +4039,69 @@ impl GmailTransport {
             Err(Self::api_error(response.status(), "modify"))
         }
     }
+
+    async fn batch_modify_unread(
+        &self,
+        account: &StoredAccount,
+        mails: &[Mail],
+        unread: bool,
+    ) -> UnreadBatchResult {
+        let untouched = || mails.iter().map(|mail| mail.id.clone()).collect::<Vec<_>>();
+        if mails
+            .iter()
+            .any(|mail| mail.account_id != account.account.id || mail.remote_id.is_empty())
+        {
+            return Err(UnreadBatchFailure {
+                error: MailError::InvalidInput("mail does not belong to account".into()),
+                untouched_mail_ids: untouched(),
+                unknown_mail_ids: Vec::new(),
+            });
+        }
+        let token = match self.access_token(account).await {
+            Ok(token) => token,
+            Err(error) => {
+                return Err(UnreadBatchFailure {
+                    error,
+                    untouched_mail_ids: Vec::new(),
+                    unknown_mail_ids: untouched(),
+                });
+            }
+        };
+        let ids: Vec<&str> = mails.iter().map(|mail| mail.remote_id.as_str()).collect();
+        let body = if unread {
+            serde_json::json!({"ids":ids,"addLabelIds":["UNREAD"]})
+        } else {
+            serde_json::json!({"ids":ids,"removeLabelIds":["UNREAD"]})
+        };
+        let response = match self
+            .client
+            .post(self.gmail_url("gmail/v1/users/me/messages/batchModify"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(UnreadBatchFailure {
+                    error: MailError::transport(error),
+                    untouched_mail_ids: Vec::new(),
+                    unknown_mail_ids: untouched(),
+                });
+            }
+        };
+        if response.status().is_success() {
+            Ok(UnreadBatchOutcome {
+                untouched_mail_ids: Vec::new(),
+            })
+        } else {
+            Err(UnreadBatchFailure {
+                error: Self::api_error(response.status(), "batch modify"),
+                untouched_mail_ids: Vec::new(),
+                unknown_mail_ids: untouched(),
+            })
+        }
+    }
 }
 impl Default for GmailTransport {
     fn default() -> Self {
@@ -4284,6 +4497,14 @@ impl MailTransport for GmailTransport {
             }
         })
     }
+    fn set_unread_remote_batch<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mails: &'a [Mail],
+        unread: bool,
+    ) -> BoxFuture<'a, UnreadBatchResult> {
+        Box::pin(async move { self.batch_modify_unread(account, mails, unread).await })
+    }
     fn restore_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -4469,6 +4690,19 @@ impl MailTransport for LiveTransport {
             }
         })
     }
+    fn set_unread_remote_batch<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mails: &'a [Mail],
+        unread: bool,
+    ) -> BoxFuture<'a, UnreadBatchResult> {
+        Box::pin(async move {
+            match self {
+                Self::Gmail(inner) => inner.set_unread_remote_batch(account, mails, unread).await,
+                Self::Imap(inner) => inner.set_unread_remote_batch(account, mails, unread).await,
+            }
+        })
+    }
     fn restore_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -4597,6 +4831,7 @@ pub enum MockCall {
     Sync { account_id: String, limit: usize },
     Archive { mail_id: String },
     Unread { mail_id: String, unread: bool },
+    UnreadBatch { mail_ids: Vec<String>, unread: bool },
     Trash { mail_id: String },
     Send { account_id: String, subject: String },
 }
@@ -4614,6 +4849,19 @@ struct MockState {
     attachment_cancel_gate: bool,
     move_identity: RemoteMoveIdentity,
     provider_search_fetch: Option<ProviderSearchFetch>,
+    unread_batch: MockUnreadBatch,
+}
+
+#[derive(Clone, Default)]
+enum MockUnreadBatch {
+    #[default]
+    Success,
+    Untouched(Vec<String>),
+    Failure {
+        error: String,
+        untouched: Vec<String>,
+        unknown: Vec<String>,
+    },
 }
 impl MockTransport {
     pub fn new() -> Self {
@@ -4628,6 +4876,7 @@ impl MockTransport {
                 attachment_cancel_gate: false,
                 move_identity: RemoteMoveIdentity::default(),
                 provider_search_fetch: None,
+                unread_batch: MockUnreadBatch::Success,
             }),
         }
     }
@@ -4676,6 +4925,24 @@ impl MockTransport {
             .lock()
             .expect("mock transport lock")
             .provider_search_fetch = Some(fetch);
+    }
+
+    pub fn set_unread_batch_untouched(&self, mail_ids: Vec<String>) {
+        self.inner.lock().expect("mock transport lock").unread_batch =
+            MockUnreadBatch::Untouched(mail_ids);
+    }
+
+    pub fn set_unread_batch_failure(
+        &self,
+        error: &str,
+        untouched: Vec<String>,
+        unknown: Vec<String>,
+    ) {
+        self.inner.lock().expect("mock transport lock").unread_batch = MockUnreadBatch::Failure {
+            error: error.to_string(),
+            untouched,
+            unknown,
+        };
     }
 
     pub fn calls(&self) -> Vec<MockCall> {
@@ -4790,6 +5057,41 @@ impl MailTransport for MockTransport {
             Ok(())
         })
     }
+    fn set_unread_remote_batch<'a>(
+        &'a self,
+        _account: &'a StoredAccount,
+        mails: &'a [Mail],
+        unread: bool,
+    ) -> BoxFuture<'a, UnreadBatchResult> {
+        Box::pin(async move {
+            let behavior = {
+                let mut state = self.state();
+                state.calls.push(MockCall::UnreadBatch {
+                    mail_ids: mails.iter().map(|mail| mail.id.clone()).collect(),
+                    unread,
+                });
+                state.unread_batch.clone()
+            };
+            match behavior {
+                MockUnreadBatch::Success => Ok(UnreadBatchOutcome {
+                    untouched_mail_ids: Vec::new(),
+                }),
+                MockUnreadBatch::Untouched(untouched_mail_ids) => {
+                    Ok(UnreadBatchOutcome { untouched_mail_ids })
+                }
+                MockUnreadBatch::Failure {
+                    error,
+                    untouched,
+                    unknown,
+                } => Err(UnreadBatchFailure {
+                    error: MailError::transport(error),
+                    untouched_mail_ids: untouched,
+                    unknown_mail_ids: unknown,
+                }),
+            }
+        })
+    }
+
     fn restore_remote<'a>(
         &'a self,
         _account: &'a StoredAccount,
@@ -5443,6 +5745,40 @@ mod tests {
     }
 
     #[test]
+    fn imap_batch_eligibility_matches_plain_nonzero_inbox_uids() {
+        let mut mail = Mail::new(
+            "local",
+            "a",
+            "777:42",
+            "Sender",
+            "sender@example.org",
+            "owner@example.com",
+            "Subject",
+            "Preview",
+            "Body",
+            1,
+        );
+        assert_eq!(imap_batch_uid(&mail), Some(("777".to_string(), 42)));
+        mail.remote_id = "777:042".into();
+        assert_eq!(imap_batch_uid(&mail), None);
+        mail.remote_id = "777:0".into();
+        assert_eq!(imap_batch_uid(&mail), None);
+        mail.remote_id = "777:42".into();
+        mail.archived = true;
+        assert_eq!(imap_batch_uid(&mail), None);
+        mail.archived = false;
+        mail.mailbox = Some(emc2_core::MailMailbox {
+            path: "Archive".into(),
+            uid_validity: "777".into(),
+            uid: 42,
+        });
+        assert_eq!(imap_batch_uid(&mail), None);
+        mail.mailbox = None;
+        mail.direction = Some(MailDirection::Sent);
+        assert_eq!(imap_batch_uid(&mail), None);
+    }
+
+    #[test]
     fn copyuid_response_requires_the_single_source_and_positive_destination() {
         let response = b"* OK [COPYUID 777 42 108] copy completed
 ";
@@ -5705,6 +6041,88 @@ mod tests {
             stream.next().await.expect("cancellation item"),
             Err(MailError::Cancelled)
         ));
+    }
+
+    #[tokio::test]
+    async fn gmail_read_batch_posts_exact_batch_modify_shape() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept test request");
+                let request = test_http::read_test_request(&mut stream);
+                let target = request.split_whitespace().nth(1).unwrap_or_default();
+                let body = if target == "/token" {
+                    r#"{"access_token":"synthetic-access"}"#
+                } else if target == "/gmail/v1/users/me/messages/batchModify" {
+                    "{}"
+                } else {
+                    panic!("unexpected Google test endpoint {target}")
+                };
+                test_http::write_test_response(&mut stream, body);
+                requests.push(request);
+            }
+            requests
+        });
+        let base = format!("http://{address}");
+        let endpoints = GoogleEndpoints::new(format!("{base}/token"), &base, &base);
+        let transport = GmailTransport::with_endpoints(
+            Some(GoogleOAuthConfig {
+                client_id: "synthetic-client".into(),
+                client_secret: None,
+            }),
+            endpoints,
+        );
+        let mut account = account();
+        account.account.provider = Provider::Gmail;
+        account.credentials.refresh_token = Some("synthetic-refresh".into());
+        let mail = |id: &str| {
+            Mail::new(
+                id,
+                "a",
+                format!("{id}-remote"),
+                "Sender",
+                "sender@example.org",
+                "owner@example.com",
+                "Subject",
+                "Preview",
+                "Body",
+                1,
+            )
+        };
+        let mails = vec![mail("one"), mail("two")];
+        let outcome = transport
+            .set_unread_remote_batch(&account, &mails, false)
+            .await
+            .expect("loopback Gmail batch succeeds");
+        assert!(outcome.untouched_mail_ids.is_empty());
+        let requests = server.join().expect("test server completes");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].starts_with("POST /gmail/v1/users/me/messages/batchModify "),
+            "{}",
+            requests[1]
+        );
+        let body = requests[1]
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("batch request body");
+        let body: serde_json::Value = serde_json::from_str(body).expect("batch JSON");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "ids": ["one-remote", "two-remote"],
+                "removeLabelIds": ["UNREAD"],
+            })
+        );
+        assert!(
+            !body
+                .as_object()
+                .expect("object")
+                .contains_key("addLabelIds")
+        );
     }
 
     #[test]

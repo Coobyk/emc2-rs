@@ -728,6 +728,20 @@ impl MailTransport for SerializingTransport {
         })
     }
 
+    fn set_unread_remote_batch<'a>(
+        &'a self,
+        account: &'a StoredAccount,
+        mails: &'a [Mail],
+        unread: bool,
+    ) -> emc2_mail::provider::BoxFuture<'a, emc2_mail::provider::UnreadBatchResult> {
+        Box::pin(async move {
+            let _permit = self.gate.lock().await;
+            self.inner
+                .set_unread_remote_batch(account, mails, unread)
+                .await
+        })
+    }
+
     fn restore_remote<'a>(
         &'a self,
         account: &'a StoredAccount,
@@ -1812,21 +1826,203 @@ impl BackendWorker {
         }
     }
 
+    fn emit_mail_save_completion(
+        &self,
+        mail_id: String,
+        account_id: String,
+        result: &Result<(), BackendError>,
+    ) {
+        self.sink.emit(BackendEvent::MailSaveFinished {
+            mail_id,
+            account_id,
+            result: result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+        });
+    }
+
+    async fn save_mail_with_event(&self, mail: Mail) -> Result<(), BackendError> {
+        let mail_id = mail.id.clone();
+        let account_id = mail.account_id.clone();
+        let result = self.save_mail_provider_backed(mail).await;
+        self.emit_mail_save_completion(mail_id, account_id, &result);
+        result
+    }
+
+    fn commit_read_batch_local(&self, before: &Mail, unread: bool) -> Result<(), BackendError> {
+        let mut updated = self.store.get_mail(&before.id)?.ok_or_else(|| {
+            BackendError("Message changed or disappeared after the provider update.".into())
+        })?;
+        if updated.account_id != before.account_id || updated.remote_id != before.remote_id {
+            return Err(BackendError(
+                "Cached message identity changed after the provider update.".into(),
+            ));
+        }
+        updated.unread = unread;
+        let mut labels = updated.label_ids.unwrap_or_default();
+        labels.retain(|label| label != "UNREAD");
+        if unread {
+            labels.push("UNREAD".into());
+            labels.sort();
+            labels.dedup();
+        }
+        updated.label_ids = Some(labels);
+        self.store.save_mail(&updated)?;
+        Ok(())
+    }
+
+    async fn finish_read_batch_candidate(&self, before: &Mail, unread: bool, fallback: bool) {
+        let result = if fallback {
+            let mut requested = before.clone();
+            requested.unread = unread;
+            self.save_mail_provider_backed(requested).await
+        } else {
+            self.commit_read_batch_local(before, unread)
+        };
+        self.emit_mail_save_completion(before.id.clone(), before.account_id.clone(), &result);
+    }
+
+    async fn save_read_batch_with_events(&self, requested: Vec<Mail>) -> Result<(), BackendError> {
+        let Some(first) = requested.first() else {
+            return Err(BackendError("Choose at least one message.".into()));
+        };
+        let unread = first.unread;
+        if requested.len() > 200 {
+            return Err(BackendError("Choose at most 200 messages.".into()));
+        }
+        if requested.iter().any(|mail| mail.unread != unread) {
+            return Err(BackendError(
+                "Batch read state must be identical for every message.".into(),
+            ));
+        }
+        let mut seen_ids = HashSet::new();
+        if requested
+            .iter()
+            .any(|mail| !seen_ids.insert(mail.id.as_str()))
+        {
+            return Err(BackendError("Choose each message once.".into()));
+        }
+        let mut groups: Vec<(String, Vec<Mail>)> = Vec::new();
+        for mail in requested {
+            match self.store.get_mail(&mail.id) {
+                Ok(Some(before))
+                    if before.account_id == mail.account_id
+                        && before.remote_id == mail.remote_id =>
+                {
+                    if before.unread == unread {
+                        self.emit_mail_save_completion(
+                            before.id.clone(),
+                            before.account_id.clone(),
+                            &Ok(()),
+                        );
+                    } else {
+                        if let Some((_, group)) = groups
+                            .iter_mut()
+                            .find(|(account_id, _)| account_id == &before.account_id)
+                        {
+                            group.push(before);
+                        } else {
+                            groups.push((before.account_id.clone(), vec![before]));
+                        }
+                    }
+                }
+                Ok(Some(_)) => {
+                    let result = Err(BackendError(
+                        "Cached message identity changed. Refresh before acting.".into(),
+                    ));
+                    self.emit_mail_save_completion(mail.id, mail.account_id, &result);
+                }
+                Ok(None) => {
+                    let result = Err(BackendError("Message not found.".into()));
+                    self.emit_mail_save_completion(mail.id, mail.account_id, &result);
+                }
+                Err(error) => {
+                    let result = Err(BackendError::from(error));
+                    self.emit_mail_save_completion(mail.id, mail.account_id, &result);
+                }
+            }
+        }
+        for (account_id, pending) in groups {
+            let account = match self.store.get_account(&account_id) {
+                Ok(Some(account)) => account,
+                Ok(None) => {
+                    for before in &pending {
+                        let result = Err(BackendError("Account not found.".into()));
+                        self.emit_mail_save_completion(
+                            before.id.clone(),
+                            before.account_id.clone(),
+                            &result,
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    let error_text = error.to_string();
+                    for before in &pending {
+                        let result = Err(BackendError(error_text.clone()));
+                        self.emit_mail_save_completion(
+                            before.id.clone(),
+                            before.account_id.clone(),
+                            &result,
+                        );
+                    }
+                    continue;
+                }
+            };
+            match self
+                .service
+                .transport()
+                .set_unread_remote_batch(&account, &pending, unread)
+                .await
+            {
+                Ok(outcome) => {
+                    let untouched: HashSet<&str> = outcome
+                        .untouched_mail_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    for before in &pending {
+                        self.finish_read_batch_candidate(
+                            before,
+                            unread,
+                            untouched.contains(before.id.as_str()),
+                        )
+                        .await;
+                    }
+                }
+                Err(failure) => {
+                    let untouched: HashSet<&str> = failure
+                        .untouched_mail_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let error_text = failure.error.to_string();
+                    for before in &pending {
+                        if untouched.contains(before.id.as_str()) {
+                            self.finish_read_batch_candidate(before, unread, true).await;
+                        } else {
+                            // The batch request may have partially committed. These rows are
+                            // deliberately not retried through the single-message path.
+                            let result = Err(BackendError(error_text.clone()));
+                            self.emit_mail_save_completion(
+                                before.id.clone(),
+                                before.account_id.clone(),
+                                &result,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_command(&mut self, command: BackendCommand) {
         let result = match command {
-            BackendCommand::SaveMail(mail) => {
-                let mail_id = mail.id.clone();
-                let account_id = mail.account_id.clone();
-                let result = self.save_mail_provider_backed(mail).await;
-                self.sink.emit(BackendEvent::MailSaveFinished {
-                    mail_id,
-                    account_id,
-                    result: result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|error| error.to_string()),
-                });
-                result
+            BackendCommand::SaveMail(mail) => self.save_mail_with_event(mail).await,
+            BackendCommand::SaveMailReadBatch(mails) => {
+                self.save_read_batch_with_events(mails).await
             }
             BackendCommand::RetrieveAttachment {
                 mail_id,
@@ -8487,6 +8683,173 @@ mod tests {
                 .label_ids
                 .as_deref()
                 .is_none_or(|labels| labels.contains(&"INBOX".to_string()))
+        );
+    }
+
+    fn seed_read_batch_pair(store: &MailStore, prefix: &str) -> Vec<Mail> {
+        let template = store
+            .list_mails()
+            .expect("mail")
+            .into_iter()
+            .find(|mail| !mail.archived)
+            .expect("inbox mail");
+        let mut output = Vec::new();
+        for index in 1..=2 {
+            let mut mail = template.clone();
+            mail.id = format!("{prefix}-{index}");
+            mail.remote_id = format!("{prefix}-remote-{index}");
+            mail.message_id = Some(format!("<{prefix}-{index}@example.org>"));
+            mail.thread_id = Some(format!("{prefix}-thread-{index}"));
+            mail.unread = true;
+            mail.archived = false;
+            mail.direction = None;
+            store.save_mail(&mail).expect("save batch mail");
+            output.push(mail);
+        }
+        output
+    }
+
+    #[test]
+    fn read_batch_uses_one_provider_call_and_commits_each_message() {
+        let (store, dir) = synthetic_store("read-batch-success");
+        let transport = Arc::new(MockTransport::new());
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let mails = seed_read_batch_pair(&store, "batch-success");
+        let requested: Vec<Mail> = mails
+            .iter()
+            .cloned()
+            .map(|mut mail| {
+                mail.unread = false;
+                mail
+            })
+            .collect();
+        bridge
+            .send(BackendCommand::SaveMailReadBatch(requested))
+            .expect("batch command accepted");
+        wait_until(
+            || {
+                mails.iter().all(|mail| {
+                    store
+                        .get_mail(&mail.id)
+                        .expect("read mail")
+                        .is_some_and(|current| !current.unread)
+                })
+            },
+            "read batch did not commit",
+        );
+        let calls = transport.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| matches!(call, emc2_mail::MockCall::UnreadBatch { .. }))
+                .count(),
+            1,
+            "expected exactly one provider batch call: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, emc2_mail::MockCall::Unread { .. })),
+            "successful batch rows used the single-message path: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn read_batch_untouched_rows_fall_back_without_touching_batch_successes() {
+        let (store, dir) = synthetic_store("read-batch-untouched");
+        let transport = Arc::new(MockTransport::new());
+        let mails = seed_read_batch_pair(&store, "batch-untouched");
+        transport.set_unread_batch_untouched(vec![mails[0].id.clone()]);
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let requested: Vec<Mail> = mails
+            .iter()
+            .cloned()
+            .map(|mut mail| {
+                mail.unread = false;
+                mail
+            })
+            .collect();
+        bridge
+            .send(BackendCommand::SaveMailReadBatch(requested))
+            .expect("batch command accepted");
+        wait_until(
+            || {
+                mails.iter().all(|mail| {
+                    store
+                        .get_mail(&mail.id)
+                        .expect("read mail")
+                        .is_some_and(|current| !current.unread)
+                })
+            },
+            "untouched fallback did not finish",
+        );
+        let calls = transport.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| matches!(call, emc2_mail::MockCall::UnreadBatch { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| matches!(
+                    call,
+                    emc2_mail::MockCall::Unread { mail_id, unread: false }
+                        if *mail_id == mails[0].id
+                ))
+                .count(),
+            1,
+            "only the untouched row used the single-message path: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn read_batch_unknown_rows_are_not_retried_after_a_partial_batch_failure() {
+        let (store, dir) = synthetic_store("read-batch-unknown");
+        let transport = Arc::new(MockTransport::new());
+        let mails = seed_read_batch_pair(&store, "batch-unknown");
+        transport.set_unread_batch_failure(
+            "connection dropped after batch submission",
+            vec![mails[0].id.clone()],
+            vec![mails[1].id.clone()],
+        );
+        let bridge = BackendBridge::with_shared_store(Arc::clone(&store), dir, transport.clone());
+        let requested: Vec<Mail> = mails
+            .iter()
+            .cloned()
+            .map(|mut mail| {
+                mail.unread = false;
+                mail
+            })
+            .collect();
+        bridge
+            .send(BackendCommand::SaveMailReadBatch(requested))
+            .expect("batch command accepted");
+        wait_until(
+            || {
+                store
+                    .get_mail(&mails[0].id)
+                    .expect("read mail")
+                    .is_some_and(|current| !current.unread)
+            },
+            "untouched fallback did not finish",
+        );
+        assert!(
+            store
+                .get_mail(&mails[1].id)
+                .expect("read mail")
+                .is_some_and(|current| current.unread),
+            "unknown row must not be guessed or retried locally"
+        );
+        let calls = transport.calls();
+        assert!(
+            !calls.iter().any(|call| matches!(
+                call,
+                emc2_mail::MockCall::Unread { mail_id, .. } if *mail_id == mails[1].id
+            )),
+            "unknown row was retried through the single-message path: {calls:?}"
         );
     }
 

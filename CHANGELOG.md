@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Bulk read/unread actions now use the Electron provider batching contract: messages are grouped by account, Gmail uses one `batchModify` request, IMAP batches only plain nonzero Inbox UIDs without archive/mailbox bindings, untouched messages fall back to the single-message path, and post-submission partial failures mark rows unknown without guessing or retrying them. Composite bulk-selection keys now resolve to the exact account/message identity for every bulk action.
+
 - Mail actions now follow the Electron pending-mutation interlock more closely: opening mail can still happen while a read update is pending, but archive/snooze/handled/pin/trash/inbox/read mutations wait for that mail action or active send enqueue to finish, bulk operations skip busy messages, and demo/headless scenes complete synthetic mutations through the same state path.
 
 - Local archive/handled/snooze Undo receipts now bind account identity and the post-action mail fingerprint, stay disabled or blocked while the original mutation/sync/modal work is pending, preserve the receipt while busy and consume it without reverting after an intervening write, while backend completion events keep reader action busy state active until provider/local persistence finishes.
