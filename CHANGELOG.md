@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Generic native dialogs now use the original 24 px padding, borderless 17 px title row and close-button metrics; the command palette uses the original 540 px width, instant opening, viewport-bounded results, grouped row ordering/metrics, hover selection, shortcuts and listbox semantics. Dialog panels also clamp to the original viewport width and 90dvh maximum height.
+
 - Native dialog entrances now reproduce the Electron 420 ms multi-stop spring keyframes, and the composer uses the exact layered desktop shadow plus asymmetric Send corner radii.
 
 - Composer keyboard shortcuts now follow Electron scoping: mail mutations stay blocked while composing, search/privacy/settings/sidebar remain available, and compose/help/history shortcuts save and close before continuing.

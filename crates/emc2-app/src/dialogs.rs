@@ -7,13 +7,13 @@ use emc2_core::{
 };
 use rune::{
     Align, Anim, Beat, Color, Curve, Easing, El, Key, Link, ScrollSpec, Sequence, Side, Span,
-    Transition, Tx, col, el, rich, row, spacer, text,
+    TextStyle, Transition, Tx, col, el, rich, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Select,
     SelectAppearance, State, TextArea, TextInput,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::compose;
@@ -23,6 +23,10 @@ use crate::state::{
     MailView, MenuAnchor, NavRoute, SavedViewEditKind, SettingsSection, ToastKind, WorkView,
 };
 use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL};
+
+thread_local! {
+    static DIALOG_VIEWPORT: Cell<(f32, f32)> = const { Cell::new((1100.0, 800.0)) };
+}
 
 const DIALOG_SPRING_BEATS: &[Beat] = &[
     Beat::new(0.0)
@@ -81,6 +85,19 @@ const DIALOG_SPRING_BEATS: &[Beat] = &[
         .translate(0.0, -0.016)
         .easing(Easing::LINEAR),
     Beat::new(0.42)
+        .opacity(1.0)
+        .scale(1.0)
+        .translate(0.0, 0.0)
+        .easing(Easing::LINEAR),
+];
+
+const COMMAND_INSTANT_BEATS: &[Beat] = &[
+    Beat::new(0.0)
+        .opacity(1.0)
+        .scale(1.0)
+        .translate(0.0, 0.0)
+        .easing(Easing::LINEAR),
+    Beat::new(0.000001)
         .opacity(1.0)
         .scale(1.0)
         .translate(0.0, 0.0)
@@ -202,13 +219,15 @@ pub(crate) fn dialog_frame_with_close(
     close: fn(&mut AppState),
     body: El,
 ) -> El {
+    let viewport = DIALOG_VIEWPORT.with(Cell::get);
+    let width = width.min((viewport.0 - 48.0).max(0.0));
     let panel = col()
         .key(key)
         .role("dialog")
         .label(title)
         .w(width)
         .max_w(width)
-        .max_h(680.0)
+        .max_h((viewport.1 * 0.9).max(0.0))
         .radius(14.0)
         .fill(theme.surface.alpha(0.82))
         .border(1.0, theme.line_2)
@@ -218,22 +237,29 @@ pub(crate) fn dialog_frame_with_close(
             Color::BLACK.alpha(if theme.is_dark { 0.55 } else { 0.18 }),
         )
         .backdrop_blur(16.0)
+        .padding(24.0)
         .transition(Transition::none())
-        .sequence(Sequence::new(DIALOG_SPRING_BEATS))
+        .sequence(Sequence::new(if key == "command-palette" {
+            COMMAND_INSTANT_BEATS
+        } else {
+            DIALOG_SPRING_BEATS
+        }))
         .clip_rounded(14.0)
         .child(
             row()
                 .key("dialog-header")
                 .w_full()
-                .h(44.0)
-                .pl(16.0)
-                .pr(10.0)
                 .center_y()
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme.line_subtle)
+                .pb(14.0)
                 .child(
                     text(title)
                         .key("dialog-title")
-                        .font(kit.ty.ui_medium)
+                        .font(TextStyle {
+                            size: theme.scaled(17.0),
+                            weight: 500.0,
+                            tracking: theme.scaled(-0.425),
+                            ..kit.ty.ui_medium
+                        })
                         .color(theme.text)
                         .grow(1.0)
                         .shrink()
@@ -890,6 +916,7 @@ fn execute_palette_action(s: &mut AppState, action: PaletteAction) {
 
 fn command_row(command: PaletteCommand, active: bool, theme: &Emc2Theme, kit: &Kit) -> El {
     let action = command.action.clone();
+    let row_id = command.id.clone();
     let disabled = command.disabled_reason.is_some();
     let mut item = row()
         .key(format!("command-{}", command.id))
@@ -900,53 +927,53 @@ fn command_row(command: PaletteCommand, active: bool, theme: &Emc2Theme, kit: &K
         .focusable(!disabled)
         .hit()
         .w_full()
-        .min_h(34.0)
         .px(10.0)
+        .py(9.0)
         .center_y()
-        .gap(8.0)
+        .gap(16.0)
         .radius(RADIUS_CONTROL)
-        .hover(theme.hover)
         .child(
-            col()
+            text(command.title)
+                .key("command-title")
+                .font(kit.ty.ui)
+                .color(if disabled {
+                    theme.text_faint
+                } else {
+                    theme.text
+                })
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .child(
-                    text(command.title)
-                        .key("command-title")
-                        .font(kit.ty.ui)
-                        .color(if disabled {
-                            theme.text_faint
-                        } else {
-                            theme.text
-                        })
-                        .truncate(),
-                )
-                .child(
-                    text(command.section)
-                        .key("command-section")
-                        .font(kit.ty.text_xsmall)
-                        .color(theme.text_faint),
-                ),
-        );
-    if let Some(reason) = command.disabled_reason {
-        item = item.description(reason.clone()).child(
-            text(reason)
-                .key("command-disabled-reason")
-                .font(kit.ty.text_xsmall)
-                .color(theme.text_faint)
                 .truncate(),
         );
-    } else {
-        item = item.child(
-            text("↵")
-                .key("command-enter")
+    let mut side = row().key("command-side").center_y().gap(10.0);
+    if let Some(reason) = command.disabled_reason {
+        item = item.description(reason.clone());
+        side = side.child(
+            text(reason)
+                .key("command-reason")
                 .font(kit.ty.text_xsmall)
+                .color(theme.text_faint)
+                .shrink()
+                .truncate(),
+        );
+    }
+    if let Some(shortcut) = command.shortcut {
+        side = side.child(
+            text(shortcut)
+                .key("command-shortcut")
+                .font(kit.ty.mono)
                 .color(theme.text_faint),
         );
     }
+    item = item.child(side);
     if active {
         item = item.fill(theme.selected);
+    }
+    if !disabled {
+        item = item.on_hover(move |_s: &mut AppState| {
+            PALETTE_ACTIVE.with(|active| *active.borrow_mut() = Some(row_id.clone()));
+        });
     }
     item.on_press(move |s: &mut AppState| {
         if !disabled {
@@ -961,7 +988,16 @@ fn filtered_palette_commands(state: &AppState) -> Vec<PaletteCommand> {
         .into_iter()
         .filter_map(|command| palette_rank(&command, &query).map(|rank| (rank, command)))
         .collect::<Vec<_>>();
-    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.sort_by_key(|(rank, command)| {
+        (
+            *rank,
+            if command.section == "Selected email" {
+                0
+            } else {
+                1
+            },
+        )
+    });
     ranked.into_iter().map(|(_, command)| command).collect()
 }
 
@@ -1003,53 +1039,77 @@ fn execute_active_palette_command(s: &mut AppState) {
     }
 }
 
-fn command_palette(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
+fn command_palette(
+    state: &AppState,
+    theme: &Emc2Theme,
+    kit: &Kit,
+    viewport_size: (f32, f32),
+) -> El {
     let commands = filtered_palette_commands(state);
     let active = active_palette_command(state).map(|command| command.id);
     let list = if commands.is_empty() {
-        col().key("command-results").w_full().padding(12.0).child(
-            text("No matching commands")
-                .key("command-empty")
-                .font(kit.ty.ui)
-                .color(theme.text_muted),
-        )
-    } else {
-        let mut groups = col()
+        col()
             .key("command-results")
             .w_full()
-            .max_h(360.0)
-            .padding(6.0)
-            .gap(2.0)
+            .px(10.0)
+            .py(12.0)
+            .child(
+                text("No matching commands")
+                    .key("command-empty")
+                    .font(kit.ty.text_xsmall)
+                    .color(theme.text_faint),
+            )
+    } else {
+        let mut results = col()
+            .key("command-results")
+            .role("listbox")
+            .label("Commands")
+            .w_full()
+            .max_h((viewport_size.1 * 0.5).min(360.0))
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             });
-        let mut last = "";
-        for command in commands {
-            if command.section != last {
-                last = command.section;
-                groups = groups.child(
-                    text(command.section)
-                        .key(format!(
-                            "command-group-{}",
-                            command.section.replace(' ', "-")
-                        ))
-                        .font(kit.ty.text_xsmall_medium)
-                        .color(theme.text_faint)
-                        .px(10.0)
-                        .pt(7.0)
-                        .pb(2.0),
-                );
+        let mut first_group = true;
+        for section in ["Selected email", "Navigation"] {
+            let section_commands = commands
+                .iter()
+                .filter(|command| command.section == section)
+                .collect::<Vec<_>>();
+            if section_commands.is_empty() {
+                continue;
             }
-            let is_active = active.as_deref() == Some(command.id.as_str());
-            groups = groups.child(command_row(command, is_active, theme, kit));
+            let mut group = col()
+                .key(format!("command-group-{}", section.replace(' ', "-")))
+                .role("group")
+                .label(section)
+                .w_full();
+            if first_group {
+                first_group = false;
+            } else {
+                group = group.mt(6.0).border_sides([1.0, 0.0, 0.0, 0.0], theme.line);
+            }
+            group = group.child(
+                text(section)
+                    .key("command-group-label")
+                    .font(kit.ty.small)
+                    .color(theme.text_faint)
+                    .px(10.0)
+                    .pt(8.0)
+                    .pb(2.0),
+            );
+            let active = active.clone();
+            for command in section_commands {
+                let is_active = active.as_deref() == Some(command.id.as_str());
+                group = group.child(command_row(command.clone(), is_active, theme, kit));
+            }
+            results = results.child(group);
         }
-        groups
+        results
     };
     let body = col()
         .key("command-palette-body")
         .w_full()
-        .padding(10.0)
-        .gap(8.0)
+        .gap(10.0)
         .child(
             TextInput::new(&state.command_palette_edit)
                 .width(None)
@@ -1076,7 +1136,7 @@ fn command_palette(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
                 .autofocus(),
         )
         .child(list);
-    dialog_frame("command-palette", "Commands", 560.0, theme, kit, body)
+    dialog_frame("command-palette", "Commands", 540.0, theme, kit, body)
 }
 fn snooze_presets(now_ms: i64) -> [(&'static str, i64); 3] {
     [
@@ -1647,7 +1707,6 @@ fn teach_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     let mut body = col()
         .key("teach-body")
         .w_full()
-        .padding(14.0)
         .gap(12.0)
         .child(
             col()
@@ -1985,7 +2044,6 @@ fn calendar_event_dialog(
     let mut body = col()
         .key("event-editor-body")
         .w_full()
-        .padding(14.0)
         .gap(10.0)
         .child(event_input_field(
             &form.title,
@@ -2287,7 +2345,6 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
         let mut chooser = col()
             .key("connect-provider-chooser")
             .w_full()
-            .padding(14.0)
             .gap(9.0)
             .child(
                 text("Choose the kind of account to connect.")
@@ -2359,7 +2416,6 @@ fn connect_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit, layer: &mut Ve
     let mut body = col()
         .key("connect-body")
         .w_full()
-        .padding(14.0)
         .gap(10.0)
         .child(input_field(
             &form.email,
@@ -2861,7 +2917,7 @@ fn shortcuts_dialog(theme: &Emc2Theme, kit: &Kit) -> El {
         theme,
         kit,
     );
-    let body = col().key("shortcuts-body").w_full().padding(14.0).child(
+    let body = col().key("shortcuts-body").w_full().child(
         row()
             .key("shortcuts-columns")
             .w_full()
@@ -2985,7 +3041,6 @@ fn unsubscribe_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: &
     let body = col()
         .key("unsubscribe-body")
         .w_full()
-        .padding(14.0)
         .gap(12.0)
         .child(
             col()
@@ -3393,7 +3448,6 @@ fn trash_confirmation_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme,
     let mut body = col()
         .key("trash-confirmation-body")
         .w_full()
-        .padding(14.0)
         .gap(12.0)
         .child(
             text("Move this email to your provider’s Trash? It will be removed from this inbox. This does not permanently delete it.")
@@ -3791,7 +3845,6 @@ fn disconnect_dialog(account_id: &str, state: &AppState, theme: &Emc2Theme, kit:
     let body = col()
         .key("disconnect-dialog-content")
         .w_full()
-        .padding(16.0)
         .gap(16.0)
         .child(
             text(message)
@@ -3843,7 +3896,7 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
             480.0,
             theme,
             kit,
-            col().padding(16.0).child(
+            col().child(
                 text("This email is no longer cached.")
                     .font(kit.ty.text_small)
                     .color(theme.text_secondary),
@@ -3917,7 +3970,7 @@ fn gmail_labels_dialog(mail_id: &str, state: &AppState, theme: &Emc2Theme, kit: 
         }
     }
     let save_mail_id = mail_id.to_string();
-    let body = col().w_full().padding(16.0).gap(14.0).child(list).child(
+    let body = col().w_full().gap(14.0).child(list).child(
         row()
             .w_full()
             .center_y()
@@ -4013,11 +4066,7 @@ fn saved_view_dialog(state: &AppState, theme: &Emc2Theme, kit: &Kit) -> El {
     if state.privacy_mode {
         input = input.secure().revealed(false);
     }
-    let mut body = col()
-        .key("saved-view-editor-body")
-        .w_full()
-        .padding(16.0)
-        .gap(12.0);
+    let mut body = col().key("saved-view-editor-body").w_full().gap(12.0);
     if deleting {
         body = body.child(
             text("Delete this saved view? Cached mail and drafts stay on this device.")
@@ -4070,7 +4119,6 @@ fn delete_contact_dialog(contact_id: &str, theme: &Emc2Theme, kit: &Kit) -> El {
         col()
             .key("delete-contact-body")
             .w_full()
-            .padding(16.0)
             .gap(12.0)
             .child(
                 text("Delete this contact from this device?")
@@ -4115,7 +4163,6 @@ fn close_confirmation_dialog(theme: &Emc2Theme, kit: &Kit) -> El {
     let body = col()
         .key("close-confirmation-body")
         .w_full()
-        .padding(16.0)
         .gap(12.0)
         .child(
             text("Unsaved draft or event changes are still being preserved. Closing now can lose work that has not finished saving.")
@@ -4166,6 +4213,7 @@ pub fn view_overlays(
     kit: &Kit,
     viewport_size: (f32, f32),
 ) -> Vec<El> {
+    DIALOG_VIEWPORT.with(|viewport| viewport.set(viewport_size));
     let mut overlays = Vec::new();
     if let Some(composer) = compose::view_composer_overlay(state, theme, kit, viewport_size) {
         overlays.push(composer);
@@ -4173,7 +4221,7 @@ pub fn view_overlays(
     if let Some(dialog) = &state.dialog {
         let mut dialog_layer = Vec::new();
         let element = match dialog {
-            DialogKind::CommandPalette => command_palette(state, theme, kit),
+            DialogKind::CommandPalette => command_palette(state, theme, kit, viewport_size),
             DialogKind::Snooze(mail_id) => snooze_dialog(mail_id, state, theme, kit, viewport_size),
             DialogKind::Teach => teach_dialog(state, theme, kit),
             DialogKind::ConnectAccount => connect_dialog(state, theme, kit, &mut dialog_layer),
@@ -4409,6 +4457,23 @@ mod tests {
             BackendCommand::RemoveAccount(command_id) if command_id == &id
         )));
         assert!(rt.state.dialog.is_none());
+    }
+
+    #[test]
+    fn command_palette_opens_without_dialog_entrance_animation() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::CommandPalette);
+        let rt = runtime_unsettled(state);
+        let (scale, rect, target) = rt
+            .elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("command-palette"))
+            .map(|element| (element.scale, element.rect, element.target))
+            .expect("command palette panel");
+        assert_eq!(scale, 1.0);
+        assert!((rect[0] - target[0]).abs() < 0.001);
+        assert!((rect[1] - target[1]).abs() < 0.001);
+        assert!((target[2] - 540.0).abs() < 0.001);
     }
 
     #[test]
