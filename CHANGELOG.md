@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Account rename and inbox-autopilot saves are no longer optimistic: the canonical snapshot carries the confirmed value back, the rename form stays open until the scoped outcome arrives, closes only on success, and shows the exact inline error "Could not rename account. Try again." on failure, matching the Electron AccountNameForm behavior.
+
 - Scoped settings and account operations now publish their exact Electron success copy only after the backend confirms the scoped command succeeded: "Account disconnected.", "Account name saved.", "Inbox autopilot saved.", "Rule removed. Local sorting reapplied." and "Connection settings saved." The scope-finished marker carries the outcome of the immediately preceding command through the sequential worker, so failures surface only the error notice. Move to Trash now refuses while syncing and for archived non-Gmail mail without a Message-ID inside the action itself, matching the Electron `moveToTrash` guard.
 
 - Settings forms now disable their scoped controls while their background action scope is busy, matching the Electron `pending(section) = busy || scopeBusy(...)` wiring: connection inputs and save, backup export/preview/import, inbox-autopilot category switches and rule removal, privacy word editing, MCP enable/sending/token controls, compose signature/template actions, and the branding logo scan all inert during conflicting scoped work.

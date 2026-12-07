@@ -107,6 +107,13 @@ fn settings_ui_mut<R>(f: impl FnOnce(&mut SettingsUiState) -> R) -> R {
     SETTINGS_UI.with(|ui| f(&mut ui.borrow_mut()))
 }
 
+pub(crate) fn close_rename_form() {
+    settings_ui_mut(|ui| {
+        ui.renaming_account = None;
+        ui.rename_revealed = false;
+    });
+}
+
 pub(crate) fn reset_settings_ui() {
     settings_ui_mut(|ui| *ui = SettingsUiState::default());
 }

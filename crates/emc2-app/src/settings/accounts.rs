@@ -186,29 +186,20 @@ fn account_row(
                     .on_press(move |s: &mut AppState| {
                         match validate_account_name(&s.connect_form.name.text) {
                             Ok(value) => {
-                                if let Some(item) =
-                                    s.accounts.iter_mut().find(|item| item.id == save_id)
-                                {
-                                    item.name = if value.is_empty() {
-                                        None
-                                    } else {
-                                        Some(value.clone())
-                                    };
-                                }
-                                s.perform_scoped_with_copy(
+                                if s.perform_scoped_with_copy(
                                     crate::state::ActionScope::Account(save_id.clone()),
                                     BackendCommand::RenameAccount {
                                         account_id: save_id.clone(),
                                         name: if value.is_empty() { None } else { Some(value) },
                                     },
                                     "Account name saved.",
-                                );
-                                s.connect_form.name.replace_text("");
-                                s.connect_form.error = None;
-                                settings_ui_mut(|ui| {
-                                    ui.renaming_account = None;
-                                    ui.rename_revealed = false;
-                                });
+                                ) {
+                                    // The canonical snapshot carries the saved
+                                    // name back; the form stays open until the
+                                    // scoped outcome arrives.
+                                    s.pending_rename_account = Some(save_id.clone());
+                                    s.connect_form.error = None;
+                                }
                             }
                             Err(error) => s.connect_form.error = Some(error),
                         }

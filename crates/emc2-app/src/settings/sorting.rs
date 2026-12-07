@@ -41,7 +41,6 @@ fn save_inbox_autopilot(s: &mut AppState, settings: emc2_core::InboxAutopilotSet
     if settings.validate().is_err() {
         return;
     }
-    s.inbox_autopilot = settings.clone();
     s.perform_scoped_with_copy(
         crate::state::ActionScope::Settings(crate::state::SettingsScopeSection::Sorting),
         BackendCommand::SaveInboxAutopilotSettings(settings),
@@ -349,7 +348,10 @@ mod tests {
                 if settings.enabled
                     && settings.tabs == vec![InboxTab::Newsletters, InboxTab::Promotions]
         )));
-        assert!(rt.state.inbox_autopilot.enabled);
+        assert!(
+            !rt.state.inbox_autopilot.enabled,
+            "autopilot saves are not optimistic; the snapshot carries the change back"
+        );
     }
 
     #[test]
@@ -361,10 +363,29 @@ mod tests {
         });
         rt.frame(0.0);
         click_key(&mut rt, "inbox-autopilot-tab-switch-promotions");
-        assert_eq!(rt.state.inbox_autopilot.tabs, vec![InboxTab::Newsletters]);
+        assert!(
+            rt.state.pending_commands.iter().any(|command| matches!(
+                command,
+                BackendCommand::SaveInboxAutopilotSettings(settings)
+                    if settings.tabs == vec![InboxTab::Newsletters]
+            )),
+            "the tab toggle submits the validated narrowing"
+        );
+        assert_eq!(
+            rt.state.inbox_autopilot.tabs,
+            vec![InboxTab::Newsletters, InboxTab::Promotions],
+            "autopilot saves are not optimistic"
+        );
         let command_count = rt.state.pending_commands.len();
         click_key(&mut rt, "inbox-autopilot-tab-switch-newsletters");
-        assert_eq!(rt.state.inbox_autopilot.tabs, vec![InboxTab::Newsletters]);
-        assert_eq!(rt.state.pending_commands.len(), command_count);
+        assert_eq!(
+            rt.state.inbox_autopilot.tabs,
+            vec![InboxTab::Newsletters, InboxTab::Promotions]
+        );
+        assert_eq!(
+            rt.state.pending_commands.len(),
+            command_count,
+            "a scoped save in flight blocks further autopilot toggles"
+        );
     }
 }

@@ -753,6 +753,18 @@ fn apply_backend_event(state: &mut AppState, event: BackendEvent) -> bool {
             if ok && let Some(copy) = copy {
                 push_backend_toast(state, ToastKind::Success, copy);
             }
+            if let crate::state::ActionScope::Account(account_id) = &scope
+                && state.pending_rename_account.as_deref() == Some(account_id.as_str())
+            {
+                state.pending_rename_account = None;
+                if ok {
+                    state.connect_form.name.replace_text("");
+                    state.connect_form.error = None;
+                    crate::settings::close_rename_form();
+                } else {
+                    state.connect_form.error = Some("Could not rename account. Try again.".into());
+                }
+            }
         }
         BackendEvent::ConnectAccountFinished { error } => {
             state.connect_form.pending = false;
