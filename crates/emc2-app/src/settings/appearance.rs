@@ -697,6 +697,8 @@ mod tests {
     }
 
     fn click_key(rt: &mut rune::Runtime<AppState>, key: &str) {
+        rt.settle_all();
+        rt.frame(0.0);
         let (x, y) = rt
             .find(key)
             .unwrap_or_else(|| panic!("missing clickable element {key}"));

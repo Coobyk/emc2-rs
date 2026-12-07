@@ -5,7 +5,9 @@ use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Utc};
 use emc2_core::{
     Draft, DraftAttachment, OutboxState, compose_link, missed_schedule, valid_compose_markup,
 };
-use rune::{Align, Color, Current, Cursor, El, FileDialogOptions, Phase, Side, col, el, row, text};
+use rune::{
+    Align, Color, Current, Cursor, El, FileDialogOptions, Phase, Shadow, Side, col, el, row, text,
+};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
     TextArea, TextInput,
@@ -2412,7 +2414,7 @@ fn composer_footer(state: &AppState, theme: &Emc2Theme, kit: &Kit, desktop: bool
                     .build(kit)
                     .key("compose-send")
                     .h(34.0)
-                    .radius(10.0)
+                    .corners([3.0, 10.0, 10.0, 3.0])
                     .fill(theme.primary_fill),
             )
             .child(text_button_disabled(
@@ -3135,7 +3137,27 @@ fn composer_panel(
         .radius(radius)
         .fill(theme.surface)
         .border(if desktop { 1.0 } else { 0.0 }, theme.line_2)
-        .shadow(6.0, 14.0, Color::BLACK.alpha(0.18))
+        .box_shadow(Shadow {
+            y: 8.0,
+            blur: 10.0,
+            spread: 1.0,
+            color: Color::BLACK.alpha(0.14),
+            ..Shadow::default()
+        })
+        .box_shadow(Shadow {
+            y: 3.0,
+            blur: 14.0,
+            spread: 2.0,
+            color: Color::BLACK.alpha(0.12),
+            ..Shadow::default()
+        })
+        .box_shadow(Shadow {
+            y: 5.0,
+            blur: 5.0,
+            spread: -3.0,
+            color: Color::BLACK.alpha(0.2),
+            ..Shadow::default()
+        })
         .clip_rounded(radius);
     let default_box = default_composer_box(viewport_size);
     let docked_box = compose

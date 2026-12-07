@@ -6,8 +6,8 @@ use emc2_core::{
     unsubscribe_url,
 };
 use rune::{
-    Align, Anim, Color, Curve, Easing, El, Key, Link, ScrollSpec, Side, Span, Spring, Transition,
-    Tx, col, el, rich, row, spacer, text,
+    Align, Anim, Beat, Color, Curve, Easing, El, Key, Link, ScrollSpec, Sequence, Side, Span,
+    Transition, Tx, col, el, rich, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Select,
@@ -23,6 +23,69 @@ use crate::state::{
     MailView, MenuAnchor, NavRoute, SavedViewEditKind, SettingsSection, ToastKind, WorkView,
 };
 use crate::theme::{AppearanceMode, Emc2Theme, FOOTER_HEIGHT, RADIUS_CONTROL};
+
+const DIALOG_SPRING_BEATS: &[Beat] = &[
+    Beat::new(0.0)
+        .opacity(0.0)
+        .scale(0.98)
+        .translate(0.0, 8.0)
+        .easing(Easing::LINEAR),
+    Beat::new(0.01008)
+        .opacity(0.06)
+        .scale(0.9812)
+        .translate(0.0, 7.52)
+        .easing(Easing::LINEAR),
+    Beat::new(0.02226)
+        .opacity(0.23)
+        .scale(0.9846)
+        .translate(0.0, 6.16)
+        .easing(Easing::LINEAR),
+    Beat::new(0.03906)
+        .opacity(0.48)
+        .scale(0.9896)
+        .translate(0.0, 4.16)
+        .easing(Easing::LINEAR),
+    Beat::new(0.05796)
+        .opacity(0.71)
+        .scale(0.9942)
+        .translate(0.0, 2.32)
+        .easing(Easing::LINEAR),
+    Beat::new(0.07812)
+        .opacity(0.87)
+        .scale(0.9974)
+        .translate(0.0, 1.04)
+        .easing(Easing::LINEAR),
+    Beat::new(0.09996)
+        .opacity(0.96)
+        .scale(0.9992)
+        .translate(0.0, 0.32)
+        .easing(Easing::LINEAR),
+    Beat::new(0.12474)
+        .opacity(1.0)
+        .scale(1.0001)
+        .translate(0.0, -0.04)
+        .easing(Easing::LINEAR),
+    Beat::new(0.1512)
+        .opacity(1.0)
+        .scale(1.0004)
+        .translate(0.0, -0.16)
+        .easing(Easing::LINEAR),
+    Beat::new(0.189)
+        .opacity(1.0)
+        .scale(1.00024)
+        .translate(0.0, -0.096)
+        .easing(Easing::LINEAR),
+    Beat::new(0.252)
+        .opacity(1.0)
+        .scale(1.00004)
+        .translate(0.0, -0.016)
+        .easing(Easing::LINEAR),
+    Beat::new(0.42)
+        .opacity(1.0)
+        .scale(1.0)
+        .translate(0.0, 0.0)
+        .easing(Easing::LINEAR),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TeachConditionChoice {
@@ -155,8 +218,8 @@ pub(crate) fn dialog_frame_with_close(
             Color::BLACK.alpha(if theme.is_dark { 0.55 } else { 0.18 }),
         )
         .backdrop_blur(16.0)
-        .transition(Transition::scale(0.98).combined(Transition::offset(0.0, 8.0)))
-        .transition_motion(Spring::new(0.42, 0.186), Anim::INSTANT)
+        .transition(Transition::none())
+        .sequence(Sequence::new(DIALOG_SPRING_BEATS))
         .clip_rounded(14.0)
         .child(
             row()
@@ -4160,13 +4223,22 @@ mod tests {
         )
     }
 
-    fn runtime(state: AppState) -> Runtime<AppState> {
+    fn runtime_unsettled(state: AppState) -> Runtime<AppState> {
         let mut rt = Runtime::new(state, overlays_view, (1100.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
     }
 
+    fn runtime(state: AppState) -> Runtime<AppState> {
+        let mut rt = runtime_unsettled(state);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    }
+
     fn click<S: 'static>(rt: &mut Runtime<S>, key: &str) {
+        rt.settle_all();
+        rt.frame(0.0);
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing key {key}"));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -4177,6 +4249,37 @@ mod tests {
         rt.elements()
             .iter()
             .any(|element| element.key.as_deref() == Some(key) && !element.exiting)
+    }
+
+    #[test]
+    fn dialog_entrance_uses_the_original_multistop_spring_keyframes() {
+        let mut state = AppState::demo();
+        state.dialog = Some(DialogKind::Shortcuts);
+        let mut rt = runtime_unsettled(state);
+        fn panel(rt: &Runtime<AppState>) -> Option<(f32, f32, f32)> {
+            rt.elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some("shortcuts-dialog"))
+                .map(|element| (element.opacity, element.scale, element.rect[1]))
+        }
+        let (initial_opacity, initial_scale, initial_y) = panel(&rt).expect("dialog panel");
+        assert!(initial_opacity < 0.01);
+        assert!((initial_scale - 0.98).abs() < 0.001);
+
+        rt.frame(0.01008);
+        let (opacity, scale, _) = panel(&rt).expect("dialog panel");
+        assert!((opacity - 0.06).abs() < 0.015);
+        assert!((scale - 0.9812).abs() < 0.002);
+
+        rt.frame(0.11466);
+        let (opacity, scale, overshoot_y) = panel(&rt).expect("dialog panel");
+        assert!((opacity - 1.0).abs() < 0.001);
+        assert!(scale > 1.0);
+        assert!(overshoot_y < initial_y - 8.0 + 0.2);
+
+        rt.frame(0.3);
+        let (_, settled_scale, _) = panel(&rt).expect("dialog panel");
+        assert!((settled_scale - 1.0).abs() < 0.001);
     }
 
     #[test]

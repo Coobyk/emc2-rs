@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Native dialog entrances now reproduce the Electron 420 ms multi-stop spring keyframes, and the composer uses the exact layered desktop shadow plus asymmetric Send corner radii.
+
 - Composer keyboard shortcuts now follow Electron scoping: mail mutations stay blocked while composing, search/privacy/settings/sidebar remain available, and compose/help/history shortcuts save and close before continuing.
 
 - Composer footers now use the original Keep draft semantics, hide that control in the desktop floating window, and preserve viewport-clamped resize state across further drags.
