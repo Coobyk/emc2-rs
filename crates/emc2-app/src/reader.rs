@@ -268,6 +268,9 @@ fn reader_action_groups(
             },
             |s: &mut AppState| s.close_reader(),
         )
+        // Electron labels the control "Back to mail list" while the visible
+        // text stays "Back".
+        .label("Back to mail list")
         .mr(6.0),
     );
 

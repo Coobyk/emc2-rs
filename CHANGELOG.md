@@ -14,6 +14,8 @@ unversioned history without treating it as a release record.
 
 ## Unreleased
 
+- Reader back control now carries the original "Back to mail list" accessible label while keeping the short visible text.
+
 - Time-picker hour columns now use 12-hour AM/PM labels in locales whose browsers show a 12-hour clock (en-US and kin), detected from POSIX locale variables; 24-hour locales keep the zero-padded column.
 
 - Collapsed conversation rows reserve the Electron "Select for actions" footprint (20px/6px asymmetric padding), so the message time no longer collides with the action link.
